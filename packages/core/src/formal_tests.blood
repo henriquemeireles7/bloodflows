@@ -1,0 +1,461 @@
+namespace bloodflows.core
+
+priv fn assert_theorem_failed(report: FormalVerificationReport, target: FormalTheoremId) {
+    assert !report.ok
+    let found = false
+    for th in report.theorems {
+        if th.theorem == target && !th.passed {
+            found = true
+        }
+    }
+    assert found
+}
+
+test "exact-ms deadline settlement, clock regression, hop limit, and available actions" {
+    let .Ok(compiled) = try compile_workflow(sample_approval_spec()) else { assert false; return }
+    let store = MemoryWorkflowStore.new()
+    let _ = try create_workflow_instance(compiled, mut store, make_create_req("wf-clk", "proj-alpha", "c1", 100i64, false))
+    let .Ok(sub) = try transition_workflow(
+        compiled,
+        mut store,
+        TransitionRequest {
+            instance_id: "wf-clk",
+            project_id: "proj-alpha",
+            action: "submit",
+            actor_id: "Alice",
+            actor_role: "creator",
+            idempotency_key: "s1",
+            expected_rev: 1i64,
+            expected_version: .Some(1i64),
+            now_ms: 1000i64,
+        },
+    ) else { assert false; return }
+
+    let acts_before = available_workflow_actions(compiled, sub.instance, "Bob", "approver", 1999i64)
+    assert acts_before.len() == 3u64
+    let acts_after = available_workflow_actions(compiled, sub.instance, "Bob", "approver", 2000i64)
+    assert acts_after.is_empty()
+
+    let backdate = TransitionRequest {
+        instance_id: "wf-clk",
+        project_id: "proj-alpha",
+        action: "reject",
+        actor_id: "Bob",
+        actor_role: "approver",
+        idempotency_key: "r-back",
+        expected_rev: 2i64,
+        expected_version: .Some(2i64),
+        now_ms: 999i64,
+    }
+    assert_err_code(try transition_workflow(compiled, mut store, backdate), .ClockRegression)
+
+    let .Ok(before) = try read_and_settle_instance(compiled, mut store, "proj-alpha", "wf-clk", 1999i64) else {
+        assert false
+        return
+    }
+    assert before is .Some(b) && b.state == "in_review"
+
+    let .Ok(swept) = try sweep_overdue_workflows(compiled, mut store, "proj-alpha", 2000i64, 10u64) else {
+        assert false
+        return
+    }
+    assert swept.len() == 1u64 && swept[0u64].state == "expired" && swept[0u64].updated_at == 2000i64
+
+    let hop_err = try evaluate_clock_step(compiled, sub.instance, 2000i64, MAX_CLOCK_HOPS)
+    assert_err_code(hop_err, .ClockHopLimit)
+}
+
+test "transactional undo-log rollback restores clean store state" {
+    let .Ok(compiled) = try compile_workflow(sample_approval_spec()) else { assert false; return }
+    let store = MemoryWorkflowStore.new()
+    let _ = try create_workflow_instance(compiled, mut store, make_create_req("wf-rb", "proj-alpha", "c1", 100i64, false))
+    store.begin_tx()
+    let .Some(cur) = store.get_instance("proj-alpha", "wf-rb") else { assert false; return }
+    let bumped = WorkflowInstance { state: "in_review", rev: 2i64, ..cur.clone() }
+    assert store.update_instance_cas(bumped, 1i64)
+    store.append_event(WorkflowEvent {
+        seq: 2i64,
+        instance_id: "wf-rb",
+        project_id: "proj-alpha",
+        workflow_id: "approval_demo",
+        from_state: .Some("draft"),
+        to_state: "in_review",
+        action: "submit",
+        actor_id: "Alice",
+        actor_role: "creator",
+        rev: 2i64,
+        version: 1i64,
+        idempotency_key: "rb-1",
+        note: .None,
+        by_clock: false,
+        at: 110i64,
+    })
+    store.rollback_tx()
+    let .Some(after) = store.get_instance("proj-alpha", "wf-rb") else { assert false; return }
+    assert after.state == "draft" && after.rev == 1i64
+    assert store.list_events(ListEventsQuery { project_id: "proj-alpha", instance_id: "wf-rb" }).len() == 1u64
+}
+
+test "outbox canonical payload, test-mode guard, tamper detection, and retry to DLQ" {
+    let .Ok(compiled) = try compile_workflow(sample_approval_spec()) else { assert false; return }
+    let store = MemoryWorkflowStore.new()
+    let _ = try create_workflow_instance(compiled, mut store, make_create_req("wf-ob", "proj-alpha", "c1", 100i64, true))
+    let .Ok(sub) = try transition_workflow(
+        compiled,
+        mut store,
+        TransitionRequest {
+            instance_id: "wf-ob",
+            project_id: "proj-alpha",
+            action: "submit",
+            actor_id: "Alice",
+            actor_role: "creator",
+            idempotency_key: "s1",
+            expected_rev: 1i64,
+            expected_version: .Some(1i64),
+            now_ms: 200i64,
+        },
+    ) else { assert false; return }
+    assert sub.outbox_enqueued.len() == 1u64
+    let ob = sub.outbox_enqueued[0u64]
+    assert !is_outbox_tampered(ob, "proj-alpha")
+    assert ob.payload_json.contains("\"mode\":\"test\"")
+
+    let .Ok(test_out) = try drain_workflow_outbox(
+        mut store,
+        "proj-alpha",
+        200i64,
+        10u64,
+        100i64,
+        false,
+        { (_item: WorkflowOutboxItem) -> Result<(), str> => .Err("should_not_run_in_test_mode") },
+    ) else { assert false; return }
+    assert test_out.delivered == 1u64 && test_out.retried == 0u64
+
+    let tampered = WorkflowOutboxItem {
+        id: "tampered-1",
+        status: .Pending,
+        payload_json: "{\"projectId\":\"other\"}",
+        ..ob.clone()
+    }
+    store.update_outbox(tampered)
+    let .Ok(t_out) = try drain_workflow_outbox(
+        mut store,
+        "proj-alpha",
+        200i64,
+        10u64,
+        100i64,
+        true,
+        { (_item: WorkflowOutboxItem) -> Result<(), str> => .Ok(()) },
+    ) else { assert false; return }
+    assert t_out.dead_lettered == 1u64
+
+    let retry_item = WorkflowOutboxItem {
+        id: "retry-1",
+        status: .Pending,
+        attempts: 0i64,
+        max_attempts: 2i64,
+        next_attempt_at: 300i64,
+        ..ob
+    }
+    store.update_outbox(retry_item)
+    let .Ok(r1) = try drain_workflow_outbox(
+        mut store,
+        "proj-alpha",
+        300i64,
+        10u64,
+        50i64,
+        true,
+        { (_item: WorkflowOutboxItem) -> Result<(), str> => .Err("temp_fail") },
+    ) else { assert false; return }
+    assert r1.retried == 1u64
+
+    let .Ok(r2) = try drain_workflow_outbox(
+        mut store,
+        "proj-alpha",
+        400i64,
+        10u64,
+        50i64,
+        true,
+        { (_item: WorkflowOutboxItem) -> Result<(), str> => .Err("perm_fail") },
+    ) else { assert false; return }
+    assert r2.dead_lettered == 1u64
+    assert store.list_dead_letter_outbox("proj-alpha", 10u64).len() == 2u64
+}
+
+test "PII and secret scrubbing, canonical metadata JSON, and rate limiter" {
+    let s1 = "sk_"
+    s1.push("live_abc123")
+    assert contains_pii_or_secret(s1)
+    let s2 = "ghp_"
+    s2.push("00000000000000000000")
+    assert contains_pii_or_secret(s2)
+    assert contains_pii_or_secret("user password=hunter")
+    assert contains_pii_or_secret("ssn 123-45-6789")
+    assert contains_pii_or_secret("card 1111222233334444")
+    assert contains_pii_or_secret("contact alice@example.com")
+    assert !contains_pii_or_secret("Invoice INV-2026-0042 approved")
+    assert_err_code(try assert_safe_note(.Some("my secret=abc")), .PiiOrSecretDetected)
+
+    let bad_meta: Map<str, str> = Map.new()
+    bad_meta.insert("__proto__", "polluted")
+    assert_err_code(try assert_safe_metadata(bad_meta), .InvalidInput)
+
+    let good_meta: Map<str, str> = Map.new()
+    good_meta.insert("z_key", "last")
+    good_meta.insert("a_key", "first")
+    assert canonical_map_json(good_meta) == "{\"a_key\":\"first\",\"z_key\":\"last\"}"
+
+    let .Ok(rl) = try WorkflowRateLimiter.new(1000i64, 2u64, 2u64) else { assert false; return }
+    assert (try rl.check("proj-alpha", "tok-1", 100i64)).is_ok()
+    assert (try rl.check("proj-alpha", "tok-1", 200i64)).is_ok()
+    assert_err_code(try rl.check("proj-alpha", "tok-1", 300i64), .RateLimited)
+    assert (try rl.check("proj-alpha", "tok-1", 1200i64)).is_ok()
+}
+
+test "formal BFS verifier proves clean spec and catches safety bugs plus TLA export" {
+    let clean = sample_approval_spec()
+    let rep = formally_verify_workflow(clean, 25000u64)
+    assert rep.ok && rep.theorems.len() == 9u64 && rep.unreachable_states.is_empty()
+    assert rep.explored_configurations > 0u64 && rep.explored_transitions > 0u64
+
+    let tla = export_tla_plus_spec(clean)
+    assert tla.contains("MODULE Workflow_approval_demo")
+    assert tla.contains("TerminalAbsorbing")
+
+    let unreach = WorkflowSpec {
+        states: ["start", "done", "orphan"],
+        initial_state: "start",
+        terminal_states: ["done"],
+        approval_terminal_states: [],
+        roles: ["user"],
+        transitions: [
+            WorkflowTransitionSpec { from: "start", action: "finish", to: "done", allowed_roles: ["user"] },
+            WorkflowTransitionSpec { from: "orphan", action: "finish", to: "done", allowed_roles: ["user"] },
+        ],
+        deadlines: [],
+        policy: WorkflowPolicy {},
+        ..clean.clone()
+    }
+    assert_theorem_failed(formally_verify_workflow(unreach, 25000u64), .ReachabilityCompleteness)
+
+    let rev_deadlock = WorkflowSpec {
+        states: ["a", "b", "done"],
+        initial_state: "a",
+        terminal_states: ["done"],
+        approval_terminal_states: [],
+        roles: ["user"],
+        transitions: [
+            WorkflowTransitionSpec { from: "a", action: "next", to: "b", allowed_roles: ["user"] },
+            WorkflowTransitionSpec { from: "a", action: "finish", to: "done", allowed_roles: ["user"] },
+            WorkflowTransitionSpec { from: "b", action: "revise", to: "a", allowed_roles: ["user"], counts_as_revision: true },
+        ],
+        deadlines: [],
+        policy: WorkflowPolicy { max_revisions: .Some(1i64) },
+        ..clean.clone()
+    }
+    assert_theorem_failed(formally_verify_workflow(rev_deadlock, 25000u64), .DeadlockFreedom)
+
+    let self_app = WorkflowSpec {
+        states: ["start", "approved"],
+        initial_state: "start",
+        terminal_states: ["approved"],
+        approval_terminal_states: ["approved"],
+        roles: ["user"],
+        transitions: [
+            WorkflowTransitionSpec { from: "start", action: "approve", to: "approved", allowed_roles: ["user"] },
+        ],
+        deadlines: [],
+        policy: WorkflowPolicy { allow_self_approval: false },
+        ..clean.clone()
+    }
+    assert_theorem_failed(formally_verify_workflow(self_app, 25000u64), .SeparationOfDutiesSafety)
+
+    let cyc = WorkflowSpec {
+        states: ["a", "b", "done"],
+        initial_state: "a",
+        terminal_states: ["done"],
+        approval_terminal_states: [],
+        roles: ["user"],
+        transitions: [
+            WorkflowTransitionSpec { from: "a", action: "to_b", to: "b", allowed_roles: ["user"] },
+            WorkflowTransitionSpec { from: "b", action: "to_a", to: "a", allowed_roles: ["user"] },
+            WorkflowTransitionSpec { from: "b", action: "finish", to: "done", allowed_roles: ["user"] },
+        ],
+        deadlines: [],
+        policy: WorkflowPolicy { allow_cycles: false },
+        ..clean.clone()
+    }
+    assert_theorem_failed(formally_verify_workflow(cyc, 25000u64), .CycleBoundedness)
+
+    let hold_leak = WorkflowSpec {
+        states: ["start", "approved"],
+        initial_state: "start",
+        terminal_states: ["approved"],
+        approval_terminal_states: ["approved"],
+        roles: ["user"],
+        transitions: [
+            WorkflowTransitionSpec {
+                from: "start",
+                action: "approve",
+                to: "approved",
+                allowed_roles: ["user"],
+                allowed_while_held: true,
+            },
+        ],
+        deadlines: [],
+        policy: WorkflowPolicy { freeze_on_payment_hold: true },
+        ..clean.clone()
+    }
+    assert_theorem_failed(formally_verify_workflow(hold_leak, 25000u64), .PaymentHoldFreezeSafety)
+
+    let liveness_trap = WorkflowSpec {
+        states: ["start", "loop_a", "loop_b", "done"],
+        initial_state: "start",
+        terminal_states: ["done"],
+        approval_terminal_states: [],
+        roles: ["user"],
+        transitions: [
+            WorkflowTransitionSpec { from: "start", action: "finish", to: "done", allowed_roles: ["user"] },
+            WorkflowTransitionSpec { from: "start", action: "enter_trap", to: "loop_a", allowed_roles: ["user"] },
+            WorkflowTransitionSpec { from: "loop_a", action: "ping", to: "loop_b", allowed_roles: ["user"] },
+            WorkflowTransitionSpec { from: "loop_b", action: "pong", to: "loop_a", allowed_roles: ["user"] },
+        ],
+        deadlines: [],
+        policy: WorkflowPolicy { allow_cycles: true },
+        ..clean.clone()
+    }
+    assert_theorem_failed(formally_verify_workflow(liveness_trap, 25000u64), .TerminalReachabilityLiveness)
+
+    let bad_clock_app = WorkflowSpec {
+        states: ["in_review", "approved"],
+        initial_state: "in_review",
+        terminal_states: ["approved"],
+        approval_terminal_states: ["approved"],
+        roles: ["system"],
+        transitions: [
+            WorkflowTransitionSpec {
+                from: "in_review",
+                action: "auto_ok",
+                to: "approved",
+                allowed_roles: ["system"],
+                by_clock: true,
+            },
+        ],
+        deadlines: [WorkflowDeadlineSpec { state: "in_review", after_ms: 500i64, action: "auto_ok" }],
+        policy: WorkflowPolicy { requires_explicit_approval: true, on_timeout: .Expire },
+        ..clean.clone()
+    }
+    assert_theorem_failed(formally_verify_workflow(bad_clock_app, 25000u64), .PolicyConsistency)
+}
+
+test "allowed_while_held, revision cap, list_instances pagination, and count_by_state" {
+    let .Ok(compiled) = try compile_workflow(sample_approval_spec()) else { assert false; return }
+    let store = MemoryWorkflowStore.new()
+    let _ = try create_workflow_instance(compiled, mut store, make_create_req("wf-p1", "proj-alpha", "c1", 100i64, false))
+    let _ = try create_workflow_instance(compiled, mut store, make_create_req("wf-p2", "proj-alpha", "c2", 200i64, false))
+    let _ = try create_workflow_instance(compiled, mut store, make_create_req("wf-p3", "proj-alpha", "c3", 300i64, false))
+
+    let page1 = store.list_instances(ListInstancesQuery { project_id: "proj-alpha", limit: 2u64 })
+    assert page1.len() == 2u64 && page1[0u64].id == "wf-p3" && page1[1u64].id == "wf-p2"
+    let page2 = store.list_instances(ListInstancesQuery {
+        project_id: "proj-alpha",
+        cursor_updated_at: .Some(page1[1u64].updated_at),
+        cursor_id: .Some(page1[1u64].id.clone()),
+        limit: 2u64,
+    })
+    assert page2.len() == 1u64 && page2[0u64].id == "wf-p1"
+
+    let _ = try transition_workflow(
+        compiled,
+        mut store,
+        TransitionRequest {
+            instance_id: "wf-p1",
+            project_id: "proj-alpha",
+            action: "submit",
+            actor_id: "Alice",
+            actor_role: "creator",
+            idempotency_key: "sub1",
+            expected_rev: 1i64,
+            expected_version: .Some(1i64),
+            now_ms: 310i64,
+        },
+    )
+    let _ = try transition_workflow(
+        compiled,
+        mut store,
+        TransitionRequest {
+            instance_id: "wf-p1",
+            project_id: "proj-alpha",
+            action: "request_changes",
+            actor_id: "Bob",
+            actor_role: "approver",
+            idempotency_key: "rc1",
+            expected_rev: 2i64,
+            expected_version: .Some(2i64),
+            now_ms: 320i64,
+        },
+    )
+    let _ = try transition_workflow(
+        compiled,
+        mut store,
+        TransitionRequest {
+            instance_id: "wf-p1",
+            project_id: "proj-alpha",
+            action: "submit",
+            actor_id: "Alice",
+            actor_role: "creator",
+            idempotency_key: "sub2",
+            expected_rev: 3i64,
+            expected_version: .Some(2i64),
+            now_ms: 330i64,
+        },
+    )
+    let rev_cap = TransitionRequest {
+        instance_id: "wf-p1",
+        project_id: "proj-alpha",
+        action: "request_changes",
+        actor_id: "Bob",
+        actor_role: "approver",
+        idempotency_key: "rc2",
+        expected_rev: 4i64,
+        expected_version: .Some(3i64),
+        now_ms: 340i64,
+    }
+    assert_err_code(try transition_workflow(compiled, mut store, rev_cap), .GuardFailed)
+
+    let _ = try set_workflow_hold(
+        compiled,
+        mut store,
+        HoldRequest {
+            instance_id: "wf-p1",
+            project_id: "proj-alpha",
+            actor_id: "fin-1",
+            actor_role: "finance",
+            idempotency_key: "hp1",
+            expected_rev: 4i64,
+            hold: true,
+            reason: .Some("dispute"),
+            now_ms: 350i64,
+        },
+    )
+    let .Ok(rej) = try transition_workflow(
+        compiled,
+        mut store,
+        TransitionRequest {
+            instance_id: "wf-p1",
+            project_id: "proj-alpha",
+            action: "reject",
+            actor_id: "Bob",
+            actor_role: "approver",
+            idempotency_key: "rej1",
+            expected_rev: 5i64,
+            expected_version: .Some(3i64),
+            now_ms: 360i64,
+        },
+    ) else { assert false; return }
+    assert rej.instance.state == "rejected"
+
+    let counts = store.count_by_state("proj-alpha", .Some("approval_demo"))
+    assert (counts.lookup("draft") ?? 0u64) == 2u64
+    assert (counts.lookup("rejected") ?? 0u64) == 1u64
+}

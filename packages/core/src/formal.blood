@@ -1,0 +1,413 @@
+namespace bloodflows.core
+
+@derive(Copy, Eq, Hash, Show)
+pub enum FormalTheoremId {
+    PolicyConsistency,
+    ReachabilityCompleteness,
+    DeadlockFreedom,
+    TerminalReachabilityLiveness,
+    TerminalAbsorptionSafety,
+    ExplicitApprovalClockSafety,
+    SeparationOfDutiesSafety,
+    PaymentHoldFreezeSafety,
+    CycleBoundedness,
+}
+
+pub fn theorem_key(t: FormalTheoremId) -> str {
+    match t {
+        .PolicyConsistency => "policy_consistency",
+        .ReachabilityCompleteness => "reachability_completeness",
+        .DeadlockFreedom => "deadlock_freedom",
+        .TerminalReachabilityLiveness => "terminal_reachability_liveness",
+        .TerminalAbsorptionSafety => "terminal_absorption_safety",
+        .ExplicitApprovalClockSafety => "explicit_approval_clock_safety",
+        .SeparationOfDutiesSafety => "separation_of_duties_safety",
+        .PaymentHoldFreezeSafety => "payment_hold_freeze_safety",
+        .CycleBoundedness => "cycle_boundedness",
+    }
+}
+
+@derive(Eq, Show)
+pub struct FormalCounterexample {
+    pub theorem: FormalTheoremId,
+    pub summary: str,
+    pub trace: Vec<str>,
+}
+
+@derive(Eq, Show)
+pub struct FormalTheoremResult {
+    pub theorem: FormalTheoremId,
+    pub passed: bool,
+    pub detail: str,
+    pub counterexample: Option<FormalCounterexample>,
+}
+
+@derive(Eq, Show)
+pub struct FormalVerificationReport {
+    pub workflow_id: str,
+    pub workflow_name: str,
+    pub ok: bool,
+    pub explored_configurations: u64,
+    pub explored_transitions: u64,
+    pub reachable_states: Vec<str>,
+    pub unreachable_states: Vec<str>,
+    pub theorems: Vec<FormalTheoremResult>,
+}
+
+@derive(Copy, Eq, Show)
+priv struct ConfigNode {
+    state_idx: u64,
+    revisions_used: u64,
+    retries_used: u64,
+    held: bool,
+}
+
+priv struct ParentLink {
+    prev: u64,
+    label: str,
+}
+
+priv struct ExplorationState {
+    visited: Map<u64, ConfigNode>,
+    parent_by_key: Map<u64, ParentLink>,
+    reverse_adj: Map<u64, Vec<u64>>,
+    queue: Vec<ConfigNode>,
+    key_queue: Vec<u64>,
+    state_to_idx: Map<str, u64>,
+    approval_terminals: Set<str>,
+    max_configs: u64,
+    max_rev_cap: u64,
+    max_retry_cap: u64,
+    can_hold: bool,
+    strict_clock_approval: bool,
+    explored_transitions: u64,
+    deadlock: Option<FormalCounterexample>,
+    terminal_absorption: Option<FormalCounterexample>,
+    explicit_clock: Option<FormalCounterexample>,
+    hold_freeze: Option<FormalCounterexample>,
+}
+
+priv fn encode_config(state_idx: u64, rev: u64, ret: u64, held: bool) -> u64 {
+    let held_bit = if held { 1u64 } else { 0u64 }
+    (state_idx << 14u64) | ((rev & 63u64) << 8u64) | ((ret & 63u64) << 2u64) | held_bit
+}
+
+priv fn rebuild_trace(
+    key: u64,
+    parent_by_key: Map<u64, ParentLink>,
+    initial_state: str,
+) -> Vec<str> {
+    let steps: Vec<str> = []
+    let cur = key
+    let guard = 0u64
+    while guard < 10000u64 {
+        guard = guard + 1u64
+        let .Some(link) = parent_by_key.lookup(cur) else { break }
+        steps.push(link.label.clone())
+        cur = link.prev
+    }
+    steps.push("INIT:$initial_state")
+    steps.reverse()
+    steps
+}
+
+priv fn record_reverse_edge(mut reverse_adj: Map<u64, Vec<u64>>, target_key: u64, source_key: u64) {
+    let list = reverse_adj.lookup(target_key) ?? []
+    list.push(source_key)
+    reverse_adj.insert(target_key, move list)
+}
+
+priv fn is_edge_blocked(
+    spec: WorkflowSpec,
+    cur: ConfigNode,
+    tr: WorkflowTransitionSpec,
+    can_hold: bool,
+) -> bool {
+    if tr.counts_as_revision {
+        if spec.policy.max_revisions is .Some(mr) && cur.revisions_used.to_i64() >= mr {
+            return true
+        }
+    }
+    if tr.counts_as_retry {
+        if spec.policy.max_retries is .Some(mt) && cur.retries_used.to_i64() >= mt {
+            return true
+        }
+    }
+    cur.held && can_hold && !tr.allowed_while_held
+}
+
+priv fn check_edge_safety(
+    spec: WorkflowSpec,
+    mut ex: ExplorationState,
+    cur: ConfigNode,
+    cur_key: u64,
+    tr: WorkflowTransitionSpec,
+) {
+    if cur.held && ex.can_hold && tr.allowed_while_held && ex.approval_terminals.contains(tr.to) {
+        if ex.hold_freeze.is_none() {
+            let trace = rebuild_trace(cur_key, ex.parent_by_key, spec.initial_state)
+            trace.push("HOLD:${tr.action}->${tr.to}")
+            ex.hold_freeze = .Some(FormalCounterexample {
+                theorem: .PaymentHoldFreezeSafety,
+                summary: "Transition \"${tr.action}\" reaches approval terminal \"${tr.to}\" while payment hold is active.",
+                trace,
+            })
+        }
+    }
+    if ex.strict_clock_approval && tr.by_clock && ex.approval_terminals.contains(tr.to) {
+        if ex.explicit_clock.is_none() {
+            let trace = rebuild_trace(cur_key, ex.parent_by_key, spec.initial_state)
+            trace.push("CLOCK:${tr.action}->${tr.to}")
+            ex.explicit_clock = .Some(FormalCounterexample {
+                theorem: .ExplicitApprovalClockSafety,
+                summary: "Clock transition \"${tr.action}\" enters approval terminal \"${tr.to}\" despite explicit-approval or money-gate policy.",
+                trace,
+            })
+        }
+    }
+}
+
+priv fn step_single_edge(
+    spec: WorkflowSpec,
+    mut ex: ExplorationState,
+    cur: ConfigNode,
+    cur_key: u64,
+    tr: WorkflowTransitionSpec,
+) {
+    check_edge_safety(spec, mut ex, cur, cur_key, tr)
+    ex.explored_transitions = ex.explored_transitions + 1u64
+    let to_idx = ex.state_to_idx.lookup(tr.to) ?? 0u64
+    let next_rev = if tr.counts_as_revision {
+        std.num.min(cur.revisions_used + 1u64, ex.max_rev_cap)
+    } else {
+        cur.revisions_used
+    }
+    let next_ret = if tr.counts_as_retry {
+        std.num.min(cur.retries_used + 1u64, ex.max_retry_cap)
+    } else {
+        cur.retries_used
+    }
+    let nk = encode_config(to_idx, next_rev, next_ret, cur.held)
+    record_reverse_edge(mut ex.reverse_adj, nk, cur_key)
+    if !ex.visited.contains(nk) && ex.visited.len() < ex.max_configs {
+        let next_node = ConfigNode {
+            state_idx: to_idx,
+            revisions_used: next_rev,
+            retries_used: next_ret,
+            held: cur.held,
+        }
+        let prefix = if tr.by_clock { "clock:" } else { "" }
+        ex.visited.insert(nk, next_node)
+        ex.parent_by_key.insert(nk, ParentLink { prev: cur_key, label: "$prefix${tr.action}->${tr.to}" })
+        ex.queue.push(next_node)
+        ex.key_queue.push(nk)
+    }
+}
+
+priv fn explore_hold_toggle(mut ex: ExplorationState, cur: ConfigNode, cur_key: u64) {
+    if !ex.can_hold {
+        return
+    }
+    let next_held = !cur.held
+    let tk = encode_config(cur.state_idx, cur.revisions_used, cur.retries_used, next_held)
+    record_reverse_edge(mut ex.reverse_adj, tk, cur_key)
+    if !ex.visited.contains(tk) && ex.visited.len() < ex.max_configs {
+        let toggled = ConfigNode {
+            state_idx: cur.state_idx,
+            revisions_used: cur.revisions_used,
+            retries_used: cur.retries_used,
+            held: next_held,
+        }
+        let lbl = if next_held { "__hold__" } else { "__release_hold__" }
+        ex.visited.insert(tk, toggled)
+        ex.parent_by_key.insert(tk, ParentLink { prev: cur_key, label: lbl })
+        ex.queue.push(toggled)
+        ex.key_queue.push(tk)
+    }
+}
+
+priv fn expand_config_node(
+    spec: WorkflowSpec,
+    compiled: CompiledWorkflow,
+    mut ex: ExplorationState,
+    cur: ConfigNode,
+    cur_key: u64,
+) {
+    let cur_state = spec.states[cur.state_idx]
+    let edges = compiled.transitions_by_state.lookup(cur_state) ?? []
+    if compiled.terminals.contains(cur_state) {
+        if !edges.is_empty() && ex.terminal_absorption.is_none() {
+            let first_tr = spec.transitions[edges[0u64]]
+            let trace = rebuild_trace(cur_key, ex.parent_by_key, spec.initial_state)
+            trace.push("${first_tr.action}->${first_tr.to}")
+            ex.terminal_absorption = .Some(FormalCounterexample {
+                theorem: .TerminalAbsorptionSafety,
+                summary: "Terminal state \"$cur_state\" has enabled outgoing edge \"${first_tr.action}\".",
+                trace,
+            })
+        }
+        return
+    }
+    let enabled = 0u64
+    for tr_idx in edges {
+        let tr = spec.transitions[tr_idx]
+        if is_edge_blocked(spec, cur, tr, ex.can_hold) {
+            continue
+        }
+        enabled = enabled + 1u64
+        step_single_edge(spec, mut ex, cur, cur_key, tr)
+    }
+    explore_hold_toggle(mut ex, cur, cur_key)
+    if !cur.held && enabled == 0u64 && ex.deadlock.is_none() {
+        ex.deadlock = .Some(FormalCounterexample {
+            theorem: .DeadlockFreedom,
+            summary: "Non-terminal configuration ($cur_state|rev=${cur.revisions_used}|ret=${cur.retries_used}) has zero enabled transitions.",
+            trace: rebuild_trace(cur_key, ex.parent_by_key, spec.initial_state),
+        })
+    }
+}
+
+priv fn explore_state_space(
+    spec: WorkflowSpec,
+    compiled: CompiledWorkflow,
+    max_configs: u64,
+) -> ExplorationState {
+    let state_to_idx: Map<str, u64> = Map.new()
+    for i in 0u64..spec.states.len() {
+        state_to_idx.insert(spec.states[i].clone(), i)
+    }
+    let init_idx = state_to_idx.lookup(spec.initial_state) ?? 0u64
+    let initial = ConfigNode { state_idx: init_idx, revisions_used: 0u64, retries_used: 0u64, held: false }
+    let init_key = encode_config(init_idx, 0u64, 0u64, false)
+    let visited: Map<u64, ConfigNode> = Map.new()
+    visited.insert(init_key, initial)
+    let approval_terminals: Set<str> = Set.new()
+    for a in spec.approval_terminal_states {
+        approval_terminals.insert(a.clone())
+    }
+    let max_rev_raw = match spec.policy.max_revisions {
+        .Some(m) => std.num.max(m, 0i64).to_u64(),
+        .None => 2u64,
+    }
+    let max_ret_raw = match spec.policy.max_retries {
+        .Some(m) => std.num.max(m, 0i64).to_u64(),
+        .None => 2u64,
+    }
+    let ex = ExplorationState {
+        visited,
+        parent_by_key: Map.new(),
+        reverse_adj: Map.new(),
+        queue: [initial],
+        key_queue: [init_key],
+        state_to_idx,
+        approval_terminals,
+        max_configs,
+        max_rev_cap: std.num.min(max_rev_raw, 63u64),
+        max_retry_cap: std.num.min(max_ret_raw, 63u64),
+        can_hold: spec.policy.freeze_on_payment_hold,
+        strict_clock_approval: spec.policy.requires_explicit_approval || spec.policy.money_gated,
+        explored_transitions: 0u64,
+        deadlock: .None,
+        terminal_absorption: .None,
+        explicit_clock: .None,
+        hold_freeze: .None,
+    }
+    let head = 0u64
+    while head < ex.queue.len() && ex.visited.len() <= max_configs {
+        let cur = ex.queue[head]
+        let cur_key = ex.key_queue[head]
+        head = head + 1u64
+        expand_config_node(spec, compiled, mut ex, cur, cur_key)
+    }
+    ex
+}
+
+priv fn failed_policy_report(
+    spec: WorkflowSpec,
+    policy_theorem: FormalTheoremResult,
+) -> FormalVerificationReport {
+    FormalVerificationReport {
+        workflow_id: spec.id.clone(),
+        workflow_name: spec.name.clone(),
+        ok: false,
+        explored_configurations: 0u64,
+        explored_transitions: 0u64,
+        reachable_states: [],
+        unreachable_states: spec.states.clone(),
+        theorems: [policy_theorem.clone()],
+    }
+}
+
+pub fn formally_verify_workflow(
+    spec: WorkflowSpec,
+    max_configurations: u64,
+) -> FormalVerificationReport {
+    let issues = validate_workflow_spec(spec)
+    let policy_theorem = build_policy_theorem(issues.view_of())
+    if !issues.is_empty() {
+        return failed_policy_report(spec, policy_theorem)
+    }
+    let .Ok(compiled) = try compile_workflow(spec) else {
+        return failed_policy_report(spec, policy_theorem)
+    }
+    let cap = if max_configurations == 0u64 { 25000u64 } else { max_configurations }
+    let ex = explore_state_space(spec, compiled, cap)
+    let reachable_flag = Vec.filled(spec.states.len(), false)
+    for node in ex.queue {
+        reachable_flag[node.state_idx] = true
+    }
+    let reachable_states: Vec<str> = []
+    let unreachable_states: Vec<str> = []
+    for i in 0u64..spec.states.len() {
+        if reachable_flag[i] {
+            reachable_states.push(spec.states[i].clone())
+        } else {
+            unreachable_states.push(spec.states[i].clone())
+        }
+    }
+    let clock_detail = if ex.strict_clock_approval {
+        "Proved no clock transition enters an approval terminal."
+    } else {
+        "Explicit approval clock restriction not active."
+    }
+    let hold_detail = if ex.can_hold {
+        "Proved no approval transition is reachable while held."
+    } else {
+        "Payment-hold freeze not active."
+    }
+    let theorems: Vec<FormalTheoremResult> = [
+        policy_theorem,
+        build_reachability_theorem(spec, unreachable_states.view_of()),
+        build_optional_ce_theorem(
+            .DeadlockFreedom,
+            ex.deadlock,
+            "Zero deadlocks across ${ex.visited.len()} explored configurations.",
+        ),
+        check_terminal_liveness(spec, compiled, ex),
+        build_optional_ce_theorem(
+            .TerminalAbsorptionSafety,
+            ex.terminal_absorption,
+            "All ${spec.terminal_states.len()} terminal states are strictly absorbing.",
+        ),
+        build_optional_ce_theorem(.ExplicitApprovalClockSafety, ex.explicit_clock, clock_detail),
+        check_separation_of_duties(spec, compiled, ex.approval_terminals),
+        build_optional_ce_theorem(.PaymentHoldFreezeSafety, ex.hold_freeze, hold_detail),
+        check_cycle_boundedness(spec, compiled),
+    ]
+    let all_ok = true
+    for th in theorems {
+        if !th.passed {
+            all_ok = false
+        }
+    }
+    FormalVerificationReport {
+        workflow_id: spec.id.clone(),
+        workflow_name: spec.name.clone(),
+        ok: all_ok,
+        explored_configurations: ex.visited.len(),
+        explored_transitions: ex.explored_transitions,
+        reachable_states,
+        unreachable_states,
+        theorems,
+    }
+}

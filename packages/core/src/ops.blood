@@ -1,0 +1,555 @@
+namespace bloodflows.core
+
+pub fn is_outbox_tampered(item: WorkflowOutboxItem, project_id: str) -> bool {
+    if item.project_id != project_id || !item.payload_json.starts_with("{") {
+        return true
+    }
+    let proj_tok = "\"projectId\":"
+    proj_tok.push(std.json.encode(project_id))
+    if !item.payload_json.contains(proj_tok) {
+        return true
+    }
+    let mode_val = if item.is_test_mode { "test" } else { "live" }
+    let mode_tok = "\"mode\":"
+    mode_tok.push(std.json.encode(mode_val))
+    !item.payload_json.contains(mode_tok)
+}
+
+priv fn truncate_utf8_safe(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes {
+        return s.clone()
+    }
+    let end = s.floor_char_boundary(max_bytes)
+    s[0u64..end].clone()
+}
+
+pub fn compute_outbox_retry(
+    item: WorkflowOutboxItem,
+    now_ms: i64,
+    base_backoff_ms: i64,
+    err_msg: str,
+) -> WorkflowOutboxItem {
+    let attempts = item.attempts + 1i64
+    let msg = truncate_utf8_safe(err_msg, 300u64)
+    if attempts >= item.max_attempts {
+        return WorkflowOutboxItem {
+            status: .DeadLetter,
+            attempts,
+            last_error: .Some(msg),
+            updated_at: now_ms,
+            ..item.clone()
+        }
+    }
+    let exp = std.num.clamp(attempts - 1i64, 0i64, 20i64)
+    let mult = 1i64 << exp
+    let backoff = std.num.max(base_backoff_ms, 1i64) * mult
+    WorkflowOutboxItem {
+        status: .Pending,
+        attempts,
+        next_attempt_at: now_ms + backoff,
+        last_error: .Some(msg),
+        updated_at: now_ms,
+        ..item.clone()
+    }
+}
+
+priv fn simulate_virtual_state(
+    compiled: CompiledWorkflow,
+    instance: WorkflowInstance,
+    now_ms: i64,
+) -> str {
+    let vstate = instance.state.clone()
+    let vdue = instance.due_at
+    let hops = 0u64
+    while hops < MAX_CLOCK_HOPS {
+        let .Some(d) = vdue else { break }
+        if now_ms < d {
+            break
+        }
+        if compiled.spec.policy.freeze_on_payment_hold && instance.held_at.is_some() {
+            break
+        }
+        let .Some(dl_idx) = compiled.deadlines_by_state.lookup(vstate) else { break }
+        let dl = compiled.spec.deadlines[dl_idx]
+        let .Some(tr_idx) = compiled.transitions_by_pair.lookup(make_pair_key(vstate, dl.action)) else {
+            break
+        }
+        let tr = compiled.spec.transitions[tr_idx]
+        if !tr.by_clock {
+            break
+        }
+        vstate = tr.to.clone()
+        vdue = compute_due_at(compiled, tr.to, d)
+        hops = hops + 1u64
+    }
+    vstate
+}
+
+priv fn is_action_enabled_for_actor(
+    compiled: CompiledWorkflow,
+    tr: WorkflowTransitionSpec,
+    instance: WorkflowInstance,
+    actor_role: str,
+    norm_actor: str,
+) -> bool {
+    if tr.by_clock || !tr.allowed_roles.contains(actor_role) {
+        return false
+    }
+    if compiled.spec.policy.freeze_on_payment_hold && instance.held_at.is_some() && !tr.allowed_while_held {
+        return false
+    }
+    if tr.counts_as_revision {
+        if compiled.spec.policy.max_revisions is .Some(mr) && instance.revisions_used >= mr {
+            return false
+        }
+    }
+    if tr.counts_as_retry {
+        if compiled.spec.policy.max_retries is .Some(mt) && instance.retries_used >= mt {
+            return false
+        }
+    }
+    for prior in tr.forbid_same_actor_as {
+        if instance.actors_by_action.lookup(prior) is .Some(prev) && ascii_lower_str(prev) == norm_actor {
+            return false
+        }
+    }
+    true
+}
+
+pub fn available_workflow_actions(
+    compiled: CompiledWorkflow,
+    instance: WorkflowInstance,
+    actor_id: str,
+    actor_role: str,
+    now_ms: i64,
+) -> Vec<AvailableAction> {
+    let vstate = simulate_virtual_state(compiled, instance, now_ms)
+    if compiled.terminals.contains(vstate) {
+        return []
+    }
+    let .Some(indices) = compiled.transitions_by_state.lookup(vstate) else { return [] }
+    let norm_actor = ascii_lower_str(actor_id)
+    let out: Vec<AvailableAction> = []
+    for idx in indices {
+        let tr = compiled.spec.transitions[idx]
+        if !is_action_enabled_for_actor(compiled, tr, instance, actor_role, norm_actor) {
+            continue
+        }
+        let lbl = if tr.label.is_empty() { tr.action.replace("_", " ") } else { tr.label.clone() }
+        out.push(AvailableAction {
+            action: tr.action.clone(),
+            label: lbl,
+            to_state: tr.to.clone(),
+            requires_version_match: compiled.spec.policy.require_version_match,
+            requires_money_approval: compiled.spec.policy.money_gated && tr.requires_money_approval,
+        })
+    }
+    out
+}
+
+priv fn try_replay_idem(
+    store: MemoryWorkflowStore,
+    project_id: str,
+    instance_id: str,
+    idempotency_key: str,
+    req_hash: str,
+) -> Option<TransitionResult> fails { WorkflowError } {
+    let .Some(prev) = store.get_idempotency(project_id, instance_id, idempotency_key) else {
+        return .None
+    }
+    if !prev.request_hash.is_empty() && prev.request_hash != req_hash {
+        fail wf_error(
+            .IdempotencyConflict,
+            409u16,
+            "Idempotency key \"$idempotency_key\" already used for a different request",
+            "Mismatched idempotency replay is refused.",
+            "Generate a fresh idempotency_key for each distinct action.",
+        )
+    }
+    let .Some(inst) = store.get_instance(project_id, instance_id) else { return .None }
+    let .Some(ev) = store.get_event(project_id, instance_id, prev.event_seq) else { return .None }
+    let outbox = store.get_outbox_by_ids(project_id, prev.outbox_ids.view_of())
+    .Some(TransitionResult {
+        instance: inst,
+        event: ev,
+        outbox_enqueued: outbox,
+        settled_count: 0u64,
+        replayed: true,
+    })
+}
+
+priv struct SettleOutcome {
+    instance: WorkflowInstance,
+    settled_count: u64,
+    outbox: Vec<WorkflowOutboxItem>,
+}
+
+priv fn settle_in_tx(
+    compiled: CompiledWorkflow,
+    mut store: MemoryWorkflowStore,
+    initial: WorkflowInstance,
+    now_ms: i64,
+) -> SettleOutcome fails { WorkflowError } {
+    let current = initial.clone()
+    let count = 0u64
+    let outbox: Vec<WorkflowOutboxItem> = []
+    while true {
+        let .Some(step) = evaluate_clock_step(compiled, current, now_ms, count)? else { break }
+        if !store.update_instance_cas(step.instance, current.rev) {
+            fail wf_error(
+                .StaleRevision,
+                409u16,
+                "Concurrent update during clock settlement",
+                "Another writer updated this workflow first.",
+                "Reload and retry.",
+            )
+        }
+        store.append_event(step.event)
+        if !step.outbox.is_empty() {
+            store.enqueue_outbox(step.outbox.view_of())
+            for item in move step.outbox {
+                outbox.push(move item)
+            }
+        }
+        current = step.instance
+        count = count + 1u64
+    }
+    SettleOutcome { instance: current, settled_count: count, outbox }
+}
+
+priv fn create_in_tx(
+    mut store: MemoryWorkflowStore,
+    req: CreateInstanceRequest,
+    computed: ComputedCreate,
+) -> TransitionResult fails { WorkflowError } {
+    if try_replay_idem(store, req.project_id, req.id, req.idempotency_key, computed.idem.request_hash)? is .Some(rep) {
+        return rep
+    }
+    if !store.insert_instance(computed.instance) {
+        fail wf_error(
+            .AlreadyExists,
+            409u16,
+            "Workflow instance \"${req.id}\" already exists",
+            "Duplicate create with a different idempotency_key is refused.",
+            "Use a unique id or reuse the original idempotency_key.",
+        )
+    }
+    store.append_event(computed.event)
+    store.save_idempotency(req.project_id, req.id, req.idempotency_key, computed.idem)
+    TransitionResult {
+        instance: computed.instance.clone(),
+        event: computed.event.clone(),
+        outbox_enqueued: [],
+        settled_count: 0u64,
+        replayed: false,
+    }
+}
+
+pub fn create_workflow_instance(
+    compiled: CompiledWorkflow,
+    mut store: MemoryWorkflowStore,
+    req: CreateInstanceRequest,
+) -> TransitionResult fails { WorkflowError } {
+    let computed = evaluate_create(compiled, req)?
+    store.begin_tx()
+    match try create_in_tx(mut store, req, computed) {
+        .Ok(res) => {
+            store.commit_tx()
+            res
+        },
+        .Err(e) => {
+            store.rollback_tx()
+            fail e
+        },
+    }
+}
+
+pub fn read_and_settle_instance(
+    compiled: CompiledWorkflow,
+    mut store: MemoryWorkflowStore,
+    project_id: str,
+    instance_id: str,
+    now_ms: i64,
+) -> Option<WorkflowInstance> fails { WorkflowError } {
+    assert_valid_project_id(project_id)?
+    assert_valid_identifier("instance_id", instance_id, MAX_INSTANCE_ID_LENGTH)?
+    assert_valid_timestamp(now_ms)?
+    let .Some(peek) = store.get_instance(project_id, instance_id) else { return .None }
+    if peek.workflow_id != compiled.spec.id {
+        return .None
+    }
+    let .Some(due) = peek.due_at else { return .Some(peek) }
+    if now_ms < due || (compiled.spec.policy.freeze_on_payment_hold && peek.held_at.is_some()) {
+        return .Some(peek)
+    }
+    store.begin_tx()
+    match try settle_in_tx(compiled, mut store, peek, now_ms) {
+        .Ok(outcome) => {
+            store.commit_tx()
+            .Some(outcome.instance)
+        },
+        .Err(e) => {
+            store.rollback_tx()
+            fail e
+        },
+    }
+}
+
+priv fn load_instance_for_wf(
+    compiled: CompiledWorkflow,
+    store: MemoryWorkflowStore,
+    project_id: str,
+    instance_id: str,
+) -> WorkflowInstance fails { WorkflowError } {
+    let .Some(loaded) = store.get_instance(project_id, instance_id) else {
+        fail wf_error(
+            .NotFound,
+            404u16,
+            "Workflow instance \"$instance_id\" not found",
+            "Unknown instance or wrong project.",
+            "Verify instance_id and project_id.",
+        )
+    }
+    if loaded.workflow_id != compiled.spec.id {
+        fail wf_error(
+            .NotFound,
+            404u16,
+            "Workflow instance \"$instance_id\" not found",
+            "Instance belongs to a different workflow.",
+            "Verify workflow_id and instance_id.",
+        )
+    }
+    loaded
+}
+
+priv fn transition_in_tx(
+    compiled: CompiledWorkflow,
+    mut store: MemoryWorkflowStore,
+    req: TransitionRequest,
+) -> TransitionResult fails { WorkflowError } {
+    let req_hash = transition_request_hash(req)
+    if try_replay_idem(store, req.project_id, req.instance_id, req.idempotency_key, req_hash)? is .Some(rep) {
+        return rep
+    }
+    let loaded = load_instance_for_wf(compiled, store, req.project_id, req.instance_id)?
+    if req.now_ms < loaded.updated_at {
+        fail wf_error(
+            .ClockRegression,
+            409u16,
+            "Timestamp ${req.now_ms} predates updated_at ${loaded.updated_at}",
+            "Monotonic timestamps prevent backdating.",
+            "Pass a current epoch timestamp.",
+        )
+    }
+    let settled = settle_in_tx(compiled, mut store, loaded, req.now_ms)?
+    let settled_ids: Vec<str> = []
+    for ob in settled.outbox {
+        settled_ids.push(ob.id.clone())
+    }
+    let step = evaluate_transition(compiled, settled.instance, req, settled_ids.view_of())?
+    if !store.update_instance_cas(step.instance, settled.instance.rev) {
+        fail wf_error(
+            .StaleRevision,
+            409u16,
+            "Concurrent workflow update detected",
+            "Another request committed first.",
+            "Reload and retry.",
+        )
+    }
+    store.append_event(step.event)
+    if !step.outbox.is_empty() {
+        store.enqueue_outbox(step.outbox.view_of())
+    }
+    let all_outbox = settled.outbox
+    for item in move step.outbox {
+        all_outbox.push(move item)
+    }
+    store.save_idempotency(req.project_id, req.instance_id, req.idempotency_key, step.idem)
+    TransitionResult {
+        instance: step.instance,
+        event: step.event,
+        outbox_enqueued: all_outbox,
+        settled_count: settled.settled_count,
+        replayed: false,
+    }
+}
+
+pub fn transition_workflow(
+    compiled: CompiledWorkflow,
+    mut store: MemoryWorkflowStore,
+    req: TransitionRequest,
+) -> TransitionResult fails { WorkflowError } {
+    validate_transition_request_inputs(req)?
+    let _ = assert_safe_note(req.note)?
+    let _ = assert_safe_metadata(req.metadata_patch)?
+    store.begin_tx()
+    match try transition_in_tx(compiled, mut store, req) {
+        .Ok(res) => {
+            store.commit_tx()
+            res
+        },
+        .Err(e) => {
+            store.rollback_tx()
+            fail e
+        },
+    }
+}
+
+priv fn hold_in_tx(
+    compiled: CompiledWorkflow,
+    mut store: MemoryWorkflowStore,
+    req: HoldRequest,
+) -> WorkflowInstance fails { WorkflowError } {
+    let req_hash = hold_request_hash(req)
+    if store.get_idempotency(req.project_id, req.instance_id, req.idempotency_key) is .Some(prev) {
+        if !prev.request_hash.is_empty() && prev.request_hash != req_hash {
+            fail wf_error(
+                .IdempotencyConflict,
+                409u16,
+                "Idempotency key \"${req.idempotency_key}\" already used for a different hold action",
+                "Mismatched replay is refused.",
+                "Use a fresh idempotency_key.",
+            )
+        }
+        if store.get_instance(req.project_id, req.instance_id) is .Some(existing) {
+            return existing
+        }
+    }
+    let current = load_instance_for_wf(compiled, store, req.project_id, req.instance_id)?
+    let computed = evaluate_hold(compiled, current, req)?
+    if !store.update_instance_cas(computed.instance, current.rev) {
+        fail wf_error(
+            .StaleRevision,
+            409u16,
+            "Concurrent update while toggling hold",
+            "Another writer committed first.",
+            "Reload and retry.",
+        )
+    }
+    store.append_event(computed.event)
+    store.save_idempotency(req.project_id, req.instance_id, req.idempotency_key, computed.idem)
+    computed.instance
+}
+
+pub fn set_workflow_hold(
+    compiled: CompiledWorkflow,
+    mut store: MemoryWorkflowStore,
+    req: HoldRequest,
+) -> WorkflowInstance fails { WorkflowError } {
+    let _ = validate_hold_request_inputs(req)?
+    store.begin_tx()
+    match try hold_in_tx(compiled, mut store, req) {
+        .Ok(inst) => {
+            store.commit_tx()
+            inst
+        },
+        .Err(e) => {
+            store.rollback_tx()
+            fail e
+        },
+    }
+}
+
+pub fn sweep_overdue_workflows(
+    compiled: CompiledWorkflow,
+    mut store: MemoryWorkflowStore,
+    project_id: str,
+    now_ms: i64,
+    limit: u64,
+) -> Vec<WorkflowInstance> fails { WorkflowError } {
+    assert_valid_project_id(project_id)?
+    assert_valid_timestamp(now_ms)?
+    let candidates = store.list_overdue(project_id, compiled.spec.id, now_ms, limit)
+    let settled: Vec<WorkflowInstance> = []
+    for c in candidates {
+        if compiled.spec.policy.freeze_on_payment_hold && c.held_at.is_some() {
+            continue
+        }
+        store.begin_tx()
+        let .Some(live) = store.get_instance(project_id, c.id) else {
+            store.commit_tx()
+            continue
+        }
+        if live.workflow_id != compiled.spec.id {
+            store.commit_tx()
+            continue
+        }
+        match try settle_in_tx(compiled, mut store, live, now_ms) {
+            .Ok(outcome) => {
+                store.commit_tx()
+                if outcome.settled_count > 0u64 {
+                    settled.push(move outcome.instance)
+                }
+            },
+            .Err(e) => {
+                store.rollback_tx()
+                fail e
+            },
+        }
+    }
+    settled
+}
+
+pub fn drain_workflow_outbox(
+    mut store: MemoryWorkflowStore,
+    project_id: str,
+    now_ms: i64,
+    limit: u64,
+    base_backoff_ms: i64,
+    allow_test_mode: bool,
+    deliver: WorkflowOutboxItem -> Result<(), str>,
+) -> OutboxDeliveryOutcome fails { WorkflowError } {
+    assert_valid_project_id(project_id)?
+    assert_valid_timestamp(now_ms)?
+    let due = store.list_due_outbox(project_id, now_ms, limit)
+    let delivered = 0u64
+    let retried = 0u64
+    let dead_lettered = 0u64
+    for item in due {
+        if is_outbox_tampered(item, project_id) {
+            store.update_outbox(WorkflowOutboxItem {
+                status: .DeadLetter,
+                attempts: item.max_attempts,
+                last_error: .Some("tampered_outbox_payload"),
+                updated_at: now_ms,
+                ..item.clone()
+            })
+            dead_lettered = dead_lettered + 1u64
+            continue
+        }
+        if item.is_test_mode && !allow_test_mode {
+            store.update_outbox(WorkflowOutboxItem {
+                status: .Delivered,
+                attempts: item.attempts + 1i64,
+                last_error: .None,
+                updated_at: now_ms,
+                ..item.clone()
+            })
+            delivered = delivered + 1u64
+            continue
+        }
+        match deliver(item) {
+            .Ok(()) => {
+                store.update_outbox(WorkflowOutboxItem {
+                    status: .Delivered,
+                    attempts: item.attempts + 1i64,
+                    last_error: .None,
+                    updated_at: now_ms,
+                    ..item.clone()
+                })
+                delivered = delivered + 1u64
+            },
+            .Err(msg) => {
+                let next_item = compute_outbox_retry(item, now_ms, base_backoff_ms, msg)
+                let is_dlq = next_item.status == .DeadLetter
+                store.update_outbox(next_item)
+                if is_dlq {
+                    dead_lettered = dead_lettered + 1u64
+                } else {
+                    retried = retried + 1u64
+                }
+            },
+        }
+    }
+    OutboxDeliveryOutcome { delivered, retried, dead_lettered }
+}
