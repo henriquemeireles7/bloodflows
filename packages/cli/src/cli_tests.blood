@@ -1,0 +1,145 @@
+namespace bloodflows.cli
+
+test "cli help, version, and unknown command handling" {
+    provide { std.sys.Host } {
+        let h = run_cli(["--help"])
+        assert h.exit_code == 0u8
+        assert h.stdout.contains("bloodflows 0.1.0")
+        assert h.stdout.contains("MODE B")
+
+        let v = run_cli(["--version"])
+        assert v.exit_code == 0u8
+        assert v.stdout == "bloodflows 0.1.0\n"
+
+        let bad = run_cli(["nonexistent_cmd"])
+        assert bad.exit_code == 1u8
+        assert bad.stderr.contains("Unknown command")
+    }
+}
+
+test "cli list and find cover all 30 blueprints plus explicit-approval preset" {
+    provide { std.sys.Host } {
+        let all_res = run_cli(["list"])
+        assert all_res.exit_code == 0u8
+        assert all_res.stdout.contains("quotation")
+        assert all_res.stdout.contains("challenge_streak")
+        assert all_res.stdout.contains("approval:explicit")
+        assert all_res.stdout.contains("Total: 31 workflows")
+
+        let cat_res = run_cli(["list", "--category", "money_commerce", "--json"])
+        assert cat_res.exit_code == 0u8
+        assert cat_res.stdout.starts_with("[")
+        assert cat_res.stdout.contains("\"quotation\"")
+        assert cat_res.stdout.contains("\"refund\"")
+        assert !cat_res.stdout.contains("\"challenge_streak\"")
+
+        let find_res = run_cli(["find", "money", "refund"])
+        assert find_res.exit_code == 0u8
+        assert find_res.stdout.contains("refund")
+
+        let preset_find = run_cli(["find", "explicit"])
+        assert preset_find.exit_code == 0u8
+        assert preset_find.stdout.contains("approval:explicit")
+    }
+}
+
+test "cli formal --all verifies all 31 workflows and exports TLA+" {
+    provide { std.sys.Host } {
+        let res = run_cli(["formal", "--all"])
+        assert res.exit_code == 0u8
+        assert res.stdout.contains("Formal summary: 31/31 workflows passed")
+
+        let single = run_cli(["formal", "quotation", "--json"])
+        assert single.exit_code == 0u8
+        assert single.stdout.contains("\"ok\":true")
+        assert single.stdout.contains("\"theorems_passed\":9")
+
+        let tla = run_cli(["formal", "--tla", "quotation"])
+        assert tla.exit_code == 0u8
+        assert tla.stdout.contains("MODULE Workflow_quotation")
+        assert tla.stdout.contains("TerminalAbsorbing")
+    }
+}
+
+test "cli verify --all, verify --sqlite, and doctor pass cleanly" {
+    provide { std.sys.Host } {
+        let ver = run_cli(["verify", "--all", "--json"])
+        assert ver.exit_code == 0u8
+        assert ver.stdout.contains("\"ok\":true")
+        assert ver.stdout.contains("\"store_mode\":\"memory\"")
+        assert ver.stdout.contains("\"passed\":31")
+        assert ver.stdout.contains("\"total\":31")
+
+        let ver_sql = run_cli(["verify", "quotation", "--sqlite", "--json"])
+        assert ver_sql.exit_code == 0u8
+        assert ver_sql.stdout.contains("\"ok\":true")
+        assert ver_sql.stdout.contains("\"store_mode\":\"sqlite\"")
+        assert ver_sql.stdout.contains("\"classes_passed\":8")
+
+        let doc = run_cli(["doctor", "--json"])
+        assert doc.exit_code == 0u8
+        assert doc.stdout.contains("\"ok\":true")
+        assert doc.stdout.contains("\"engine_ok\":true")
+        assert doc.stdout.contains("\"money_gate_fail_closed\":true")
+        assert doc.stdout.contains("\"sqlite_ok\":true")
+        assert doc.stdout.contains("\"formal_passed\":31")
+        assert doc.stdout.contains("\"registry_ok\":true")
+    }
+}
+
+test "cli registry outputs deterministic bloodflows.registry.v1 JSON" {
+    provide { std.sys.Host } {
+        let r1 = run_cli(["registry"])
+        let r2 = run_cli(["registry"])
+        assert r1.exit_code == 0u8
+        assert r1.stdout == r2.stdout
+        assert r1.stdout.contains("\"schema\": \"bloodflows.registry.v1\"")
+        assert r1.stdout.contains("\"bloodflows.core\"")
+        assert r1.stdout.contains("\"bloodflows.blueprints\"")
+        assert r1.stdout.contains("\"bloodflows.adapters\"")
+        assert r1.stdout.contains("\"mode_b_file\": \"quotation.blood\"")
+        assert r1.stdout.contains("\"mode_b_file\": \"approval_explicit.blood\"")
+    }
+}
+
+test "cli Mode B init and add scaffold valid Blood files into TempDir" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bf-cli-modeb-")?
+        let root = td.path()
+        defer std.test.TempDir.close_quiet(move td)
+        let out_dir = std.path.join(root, "src/flows")
+
+        let init_res = run_cli(["init", "--out", out_dir.clone(), "--namespace", "my_app.flows"])
+        assert init_res.exit_code == 0u8
+        assert std.sys.Fs.exists(std.path.join(out_dir, "flow_runtime.blood"))?
+        assert std.sys.Fs.exists(std.path.join(out_dir, "bloodflows.json"))?
+
+        let add_res = run_cli(["add", "quotation", "refund", "approval:explicit", "--out", out_dir.clone()])
+        assert add_res.exit_code == 0u8
+        let rt_txt = std.sys.Fs.read_text(std.path.join(out_dir, "flow_runtime.blood"))?
+        assert rt_txt.contains("namespace my_app.flows")
+        assert rt_txt.contains("pub fn transition(")
+        assert rt_txt.contains("MoneyGateBlocked")
+
+        let q_txt = std.sys.Fs.read_text(std.path.join(out_dir, "quotation.blood"))?
+        assert q_txt.contains("namespace my_app.flows")
+        assert q_txt.contains("pub fn quotation_spec() -> FlowSpec")
+        assert q_txt.contains("money_gated: true")
+
+        let r_txt = std.sys.Fs.read_text(std.path.join(out_dir, "refund.blood"))?
+        assert r_txt.contains("pub fn refund_spec() -> FlowSpec")
+
+        let ae_txt = std.sys.Fs.read_text(std.path.join(out_dir, "approval_explicit.blood"))?
+        assert ae_txt.contains("pub fn approval_explicit_spec() -> FlowSpec")
+
+        let cfg_txt = std.sys.Fs.read_text(std.path.join(out_dir, "bloodflows.json"))?
+        assert cfg_txt.contains("\"namespace\": \"my_app.flows\"")
+        assert cfg_txt.contains("\"quotation\"")
+        assert cfg_txt.contains("\"refund\"")
+        assert cfg_txt.contains("\"approval:explicit\"")
+
+        let bad_add = run_cli(["add", "does_not_exist", "--out", out_dir.clone()])
+        assert bad_add.exit_code == 1u8
+        assert bad_add.stderr.contains("Unknown workflow id")
+    }
+}

@@ -1,0 +1,95 @@
+namespace bloodflows.cli
+
+fn append_str_array_json(mut out: str, items: [str]) {
+    out.push("[")
+    for i in 0u64..items.len {
+        if i > 0u64 {
+            out.push(", ")
+        }
+        out.push(std.json.encode(items[i]))
+    }
+    out.push("]")
+}
+
+priv fn append_packages_json(mut out: str) {
+    out.push("  \"packages\": [\n")
+    out.push("    {\n")
+    out.push("      \"name\": \"bloodflows.core\",\n")
+    out.push("      \"path\": \"packages/core\",\n")
+    out.push("      \"caps\": [],\n")
+    out.push("      \"description\": \"Pure headless transactional workflow engine, optimistic locking, idempotency replay, deadlines, outbox, and bounded BFS formal model checker\"\n")
+    out.push("    },\n")
+    out.push("    {\n")
+    out.push("      \"name\": \"bloodflows.blueprints\",\n")
+    out.push("      \"path\": \"packages/blueprints\",\n")
+    out.push("      \"caps\": [],\n")
+    out.push("      \"description\": \"30 formally verified business workflow blueprints across 5 domains plus explicit-approval preset and O(1) catalog\"\n")
+    out.push("    },\n")
+    out.push("    {\n")
+    out.push("      \"name\": \"bloodflows.adapters\",\n")
+    out.push("      \"path\": \"packages/adapters\",\n")
+    out.push("      \"caps\": [\".Fs\", \".Clock\", \".Random\", \".Stdio\"],\n")
+    out.push("      \"description\": \"SQLite WAL persistent store adapter, transactional outbox runner bridge, bloodui view-model adapters, and 8-class chaos verification suite\"\n")
+    out.push("    }\n")
+    out.push("  ],\n")
+}
+
+priv fn append_workflow_registry_item(mut out: str, entry: CatalogEntry, is_last: bool) {
+    let sp = entry.spec
+    let mg = if sp.policy.money_gated { "true" } else { "false" }
+    let ex = if sp.policy.requires_explicit_approval { "true" } else { "false" }
+    let cat = bloodflows.core.category_key(sp.category)
+    let mat = bloodflows.core.maturity_key(sp.maturity)
+    let rf = bloodflows.core.risk_family_key(sp.risk_family)
+    let mode_b_file = "${entry.mode_b_stem}.blood"
+
+    out.push("    {\n")
+    out.push("      \"num\": ${sp.num},\n")
+    out.push("      \"id\": ${std.json.encode(entry.canonical_id)},\n")
+    out.push("      \"name\": ${std.json.encode(sp.name)},\n")
+    out.push("      \"category\": ${std.json.encode(cat)},\n")
+    out.push("      \"maturity\": ${std.json.encode(mat)},\n")
+    out.push("      \"risk_family\": ${std.json.encode(rf)},\n")
+    out.push("      \"money_gated\": $mg,\n")
+    out.push("      \"requires_explicit_approval\": $ex,\n")
+    out.push("      \"summary\": ${std.json.encode(sp.summary)},\n")
+    out.push("      \"initial_state\": ${std.json.encode(sp.initial_state)},\n")
+    out.push("      \"terminal_states\": ")
+    append_str_array_json(mut out, sp.terminal_states.view_of())
+    out.push(",\n")
+    out.push("      \"states\": ")
+    append_str_array_json(mut out, sp.states.view_of())
+    out.push(",\n")
+    out.push("      \"roles\": ")
+    append_str_array_json(mut out, sp.roles.view_of())
+    out.push(",\n")
+    out.push("      \"transition_count\": ${sp.transitions.len()},\n")
+    out.push("      \"deadline_count\": ${sp.deadlines.len()},\n")
+    out.push("      \"mode_b_file\": ${std.json.encode(mode_b_file)}\n")
+    if is_last {
+        out.push("    }\n")
+    } else {
+        out.push("    },\n")
+    }
+}
+
+pub fn generate_registry_json() -> str {
+    let entries = all_catalog_entries()
+    let out = "{\n"
+    out.push("  \"schema\": \"bloodflows.registry.v1\",\n")
+    out.push("  \"version\": \"0.1.0\",\n")
+    out.push("  \"repository\": \"https://github.com/henriquemeireles7/bloodflows.git\",\n")
+    out.push("  \"license\": \"MIT\",\n")
+    append_packages_json(mut out)
+    out.push("  \"workflows\": [\n")
+    for i in 0u64..entries.len() {
+        append_workflow_registry_item(mut out, entries[i], i + 1u64 == entries.len())
+    }
+    out.push("  ]\n")
+    out.push("}\n")
+    out
+}
+
+pub fn cmd_registry() -> CliOutput {
+    ok_out(generate_registry_json())
+}

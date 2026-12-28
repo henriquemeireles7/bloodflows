@@ -1,0 +1,107 @@
+namespace bloodflows.cli
+
+pub struct CliOutput {
+    pub exit_code: u8,
+    pub stdout: str,
+    pub stderr: str,
+}
+
+pub fn ok_out(stdout: str) -> CliOutput {
+    CliOutput {
+        exit_code: 0u8,
+        stdout: stdout.clone(),
+        stderr: "",
+    }
+}
+
+pub fn err_out(stderr: str) -> CliOutput {
+    CliOutput {
+        exit_code: 1u8,
+        stdout: "",
+        stderr: stderr.clone(),
+    }
+}
+
+pub fn cli_version() -> str {
+    "bloodflows 0.1.0"
+}
+
+pub fn usage_text() -> str {
+    let out = "bloodflows 0.1.0 — Headless transactional workflow engine & 30 business blueprints\n\n"
+    out.push("USAGE:\n")
+    out.push("  bloodflows <command> [options]\n\n")
+    out.push("CATALOG & VERIFICATION:\n")
+    out.push("  list [--category <cat>] [--json]         List all 30 blueprints + explicit-approval preset\n")
+    out.push("  find <query...> [--json]                 Search blueprints by keyword, state, or risk family\n")
+    out.push("  formal [--all | <id>] [--tla <id>] [--json]\n")
+    out.push("                                           Run bounded BFS formal model checker (9 theorems) or export TLA+\n")
+    out.push("  verify [--all | <id>] [--sqlite] [--json]\n")
+    out.push("                                           Run 8-class runtime verification suite\n")
+    out.push("  doctor [--json]                          Run live engine, money-gate, formal, and registry self-checks\n")
+    out.push("  registry                                 Print deterministic machine-readable registry.json\n\n")
+    out.push("MODE B — SHADCN-STYLE SELECTIVE SCAFFOLD:\n")
+    out.push("  init [--out <dir>] [--namespace <ns>] [--force]\n")
+    out.push("                                           Scaffold zero-dep flow_runtime.blood + bloodflows.json\n")
+    out.push("  add <id>... [--out <dir>] [--namespace <ns>] [--force]\n")
+    out.push("                                           Copy customizable <id>.blood blueprints into your project\n\n")
+    out.push("OTHER:\n")
+    out.push("  version | --version                      Print CLI version\n")
+    out.push("  help | --help                            Show this help\n")
+    out
+}
+
+pub fn run_cli(args: [str]) -> CliOutput needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if args.len == 0u64 {
+        return ok_out(usage_text())
+    }
+    let cmd = args[0u64]
+    let rest: Vec<str> = []
+    for i in 1u64..args.len {
+        rest.push(args[i].clone())
+    }
+    if cmd == "help" || cmd == "--help" || cmd == "-h" {
+        return ok_out(usage_text())
+    }
+    if cmd == "version" || cmd == "--version" || cmd == "-V" {
+        return ok_out("${cli_version()}\n")
+    }
+    if cmd == "list" {
+        return cmd_list(rest.view_of())
+    }
+    if cmd == "find" {
+        return cmd_find(rest.view_of())
+    }
+    if cmd == "formal" {
+        return cmd_formal(rest.view_of())
+    }
+    if cmd == "verify" {
+        return cmd_verify(rest.view_of())
+    }
+    if cmd == "doctor" {
+        return cmd_doctor(rest.view_of())
+    }
+    if cmd == "registry" {
+        return cmd_registry()
+    }
+    if cmd == "init" {
+        return cmd_init(rest.view_of())
+    }
+    if cmd == "add" {
+        return cmd_add(rest.view_of())
+    }
+    err_out("Unknown command \"$cmd\". Run 'bloodflows --help' for usage.\n")
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let out = run_cli(args.view_of())
+        if !out.stdout.is_empty() {
+            let _ = try std.sys.Stdio.write_out(std.bytes.of_str(out.stdout))
+        }
+        if !out.stderr.is_empty() {
+            let _ = try std.sys.Stdio.write_err_bytes(std.bytes.of_str(out.stderr))
+        }
+        out.exit_code
+    }
+}

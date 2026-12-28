@@ -1,0 +1,12 @@
+Package {
+    name: "bloodflows.cli"
+    version: "0.1.0"
+    entry: "bloodflows.cli.main"
+    caps: [.Fs, .Env, .Stdio, .Clock, .Random]
+    test_caps: [.Fs, .Env, .Stdio, .Clock, .Random]
+    deps: [
+        Dep { name: "bloodflows.core", caps: [] }
+        Dep { name: "bloodflows.blueprints", caps: [] }
+        Dep { name: "bloodflows.adapters", caps: [.Fs, .Clock, .Random, .Stdio] }
+    ]
+}
