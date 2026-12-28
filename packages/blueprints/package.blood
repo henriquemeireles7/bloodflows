@@ -3,5 +3,7 @@ Package {
     version: "0.1.0"
     caps: []
     test_caps: []
-    deps: []
+    deps: [
+        Dep { name: "bloodflows.core", caps: [] }
+    ]
 }

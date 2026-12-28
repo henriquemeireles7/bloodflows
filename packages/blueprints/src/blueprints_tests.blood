@@ -1,6 +1,371 @@
 namespace bloodflows.blueprints
 
+priv fn assert_err_code<T>(
+    res: Result<T, bloodflows.core.WorkflowError>,
+    want: bloodflows.core.WorkflowErrorCode,
+) {
+    match res {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.code == want,
+    }
+}
+
+priv fn assert_all_theorems_pass(spec: bloodflows.core.WorkflowSpec) {
+    let report = bloodflows.core.formally_verify_workflow(spec, 25000u64)
+    assert report.ok
+    assert report.unreachable_states.is_empty()
+    assert report.theorems.len() == 9u64
+    for th in report.theorems {
+        assert th.passed
+    }
+}
+
+priv fn step_ok(
+    compiled: bloodflows.core.CompiledWorkflow,
+    mut store: bloodflows.core.MemoryWorkflowStore,
+    req: bloodflows.core.TransitionRequest,
+) -> bloodflows.core.TransitionResult {
+    let .Ok(res) = try bloodflows.core.transition_workflow(compiled, mut store, req) else {
+        assert false
+        return bloodflows.core.TransitionResult {
+            instance: bloodflows.core.WorkflowInstance {
+                id: "",
+                project_id: "",
+                workflow_id: "",
+                state: "",
+                rev: 0i64,
+                version: 0i64,
+                revisions_used: 0i64,
+                retries_used: 0i64,
+                due_at: .None,
+                held_at: .None,
+                hold_reason: .None,
+                is_test_mode: false,
+                actors_by_action: Map.new(),
+                metadata: Map.new(),
+                created_at: 0i64,
+                updated_at: 0i64,
+            },
+            event: bloodflows.core.WorkflowEvent {
+                seq: 0i64,
+                instance_id: "",
+                project_id: "",
+                workflow_id: "",
+                from_state: .None,
+                to_state: "",
+                action: "",
+                actor_id: "",
+                actor_role: "",
+                rev: 0i64,
+                version: 0i64,
+                idempotency_key: "",
+                note: .None,
+                by_clock: false,
+                at: 0i64,
+            },
+            outbox_enqueued: [],
+            settled_count: 0u64,
+            replayed: false,
+        }
+    }
+    res
+}
+
+priv fn assert_money_gate_enforced(
+    compiled: bloodflows.core.CompiledWorkflow,
+    mut store: bloodflows.core.MemoryWorkflowStore,
+    instance_id: str,
+    action: str,
+    human_actor: str,
+    human_role: str,
+    expected_rev: i64,
+    expected_version: Option<i64>,
+    now_ms: i64,
+    want_state: str,
+) -> bloodflows.core.TransitionResult {
+    let blocked_req = bloodflows.core.TransitionRequest {
+        instance_id: instance_id.clone(),
+        project_id: "proj-money",
+        action: action.clone(),
+        actor_id: human_actor.clone(),
+        actor_role: human_role.clone(),
+        idempotency_key: "mg-block-$instance_id-$action",
+        expected_rev,
+        expected_version,
+        now_ms,
+        money_approved: false,
+    }
+    assert_err_code(
+        try bloodflows.core.transition_workflow(compiled, mut store, blocked_req),
+        .MoneyGateBlocked,
+    )
+
+    let approved_req = bloodflows.core.TransitionRequest {
+        instance_id: instance_id.clone(),
+        project_id: "proj-money",
+        action: action.clone(),
+        actor_id: human_actor.clone(),
+        actor_role: human_role.clone(),
+        idempotency_key: "mg-allow-$instance_id-$action",
+        expected_rev,
+        expected_version,
+        now_ms: now_ms + 1i64,
+        money_approved: true,
+    }
+    let res = step_ok(compiled, mut store, approved_req)
+    assert res.instance.state == want_state
+    res
+}
+
+priv fn create_inst(
+    compiled: bloodflows.core.CompiledWorkflow,
+    mut store: bloodflows.core.MemoryWorkflowStore,
+    id: str,
+    actor_id: str,
+    actor_role: str,
+    now_ms: i64,
+) {
+    let req = bloodflows.core.CreateInstanceRequest {
+        id: id.clone(),
+        project_id: "proj-money",
+        actor_id: actor_id.clone(),
+        actor_role: actor_role.clone(),
+        idempotency_key: "create-$id",
+        now_ms,
+    }
+    let .Ok(_) = try bloodflows.core.create_workflow_instance(compiled, mut store, req) else {
+        assert false
+        return
+    }
+}
+
+priv fn step_req(
+    instance_id: str,
+    action: str,
+    actor_id: str,
+    actor_role: str,
+    idem: str,
+    expected_rev: i64,
+    expected_version: Option<i64>,
+    now_ms: i64,
+) -> bloodflows.core.TransitionRequest {
+    bloodflows.core.TransitionRequest {
+        instance_id: instance_id.clone(),
+        project_id: "proj-money",
+        action: action.clone(),
+        actor_id: actor_id.clone(),
+        actor_role: actor_role.clone(),
+        idempotency_key: idem.clone(),
+        expected_rev,
+        expected_version,
+        now_ms,
+    }
+}
+
 test "bootstrap package_name and version" {
     assert package_name() == "bloodflows.blueprints"
     assert version() == "0.1.0"
+}
+
+test "catalog has 30 unique sequential workflows and O(1) lookups" {
+    let specs = all_workflows()
+    let ids = all_workflow_ids()
+    assert specs.len() == 30u64
+    assert ids.len() == 30u64
+
+    let seen: Set<str> = Set.new()
+    let cat = BlueprintCatalog.new()
+    assert cat.all().len() == 30u64
+
+    for i in 0u64..30u64 {
+        let wf = specs[i]
+        let expected_num = i + 1u64
+        assert wf.num == expected_num
+        assert wf.id == ids[i]
+        assert !seen.contains(wf.id)
+        seen.insert(wf.id.clone())
+
+        let .Ok(by_id) = try get_workflow_spec(wf.id) else { assert false; return }
+        assert by_id == wf
+
+        let .Some(by_num) = get_workflow_by_number(expected_num) else { assert false; return }
+        assert by_num == wf
+
+        let .Ok(cat_by_id) = try cat.get_by_id(wf.id) else { assert false; return }
+        assert cat_by_id == wf
+
+        let .Some(cat_by_num) = cat.get_by_number(expected_num) else { assert false; return }
+        assert cat_by_num == wf
+    }
+
+    assert_err_code(try get_workflow_spec("does_not_exist"), .NotFound)
+    assert_err_code(try cat.get_by_id("does_not_exist"), .NotFound)
+    assert get_workflow_by_number(0u64).is_none()
+    assert get_workflow_by_number(31u64).is_none()
+    assert cat.get_by_number(0u64).is_none()
+    assert cat.get_by_number(31u64).is_none()
+}
+
+test "explicit approval presets resolve via top-level and catalog" {
+    let cat = BlueprintCatalog.new()
+    let expected = explicit_approval_workflow()
+    assert expected.id == "approval"
+    assert expected.num == 7u64
+    assert expected.policy.requires_explicit_approval
+    assert expected.policy.on_timeout == .Pause
+
+    let .Some(p1) = get_workflow_preset("approval:explicit") else { assert false; return }
+    assert p1 == expected
+    let .Some(p2) = get_workflow_preset("approval:zeny-build") else { assert false; return }
+    assert p2 == expected
+    assert get_workflow_preset("approval:unknown").is_none()
+
+    let .Some(c1) = cat.get_preset("approval:explicit") else { assert false; return }
+    assert c1 == expected
+    let .Some(c2) = cat.get_preset("approval:zeny-build") else { assert false; return }
+    assert c2 == expected
+    assert cat.get_preset("approval:unknown").is_none()
+}
+
+test "find_workflows multi-term search and category maturity risk filters" {
+    let cat = BlueprintCatalog.new()
+
+    assert find_workflows("").len() == 30u64
+    assert find_workflows("   \t  ").len() == 30u64
+    assert cat.find("").len() == 30u64
+    assert find_workflows("nonexistent_xyz_token").is_empty()
+    assert cat.find("nonexistent_xyz_token").is_empty()
+
+    let money_hits = find_workflows("money")
+    assert money_hits.len() >= 8u64
+    assert cat.find("MONEY").len() == money_hits.len()
+
+    let approval_hits = find_workflows("approval")
+    assert !approval_hits.is_empty()
+    let found_approval = false
+    for wf in approval_hits {
+        if wf.id == "approval" {
+            found_approval = true
+        }
+    }
+    assert found_approval
+
+    let refund_hits = find_workflows("05 REFUND founder")
+    assert refund_hits.len() == 1u64
+    assert refund_hits[0u64].id == "refund"
+
+    let streak_hits = cat.find("streak grace_used")
+    assert streak_hits.len() == 1u64
+    assert streak_hits[0u64].id == "challenge_streak"
+
+    assert list_workflows_by_category(.MoneyCommerce).len() == 6u64
+    assert list_workflows_by_category(.DecisionsDelivery).len() == 6u64
+    assert list_workflows_by_category(.PeopleTrust).len() == 6u64
+    assert list_workflows_by_category(.ContentAsync).len() == 6u64
+    assert list_workflows_by_category(.GrowthRetention).len() == 6u64
+
+    let proven = list_workflows_by_maturity(.Proven)
+    let blueprint = list_workflows_by_maturity(.Blueprint)
+    assert proven.len() + blueprint.len() == 30u64
+    assert proven.len() > 0u64 && blueprint.len() > 0u64
+
+    let rf_total = list_workflows_by_risk_family(.Money).len()
+        + list_workflows_by_risk_family(.Async).len()
+        + list_workflows_by_risk_family(.Public).len()
+        + list_workflows_by_risk_family(.Realtime).len()
+        + list_workflows_by_risk_family(.Standard).len()
+    assert rf_total == 30u64
+    assert list_workflows_by_risk_family(.Money).len() == 7u64
+}
+
+test "all 30 blueprints and explicit approval preset pass formal verification" {
+    for wf in all_workflows() {
+        assert_all_theorems_pass(wf)
+    }
+    assert_all_theorems_pass(explicit_approval_workflow())
+}
+
+test "all money workflows default fail-closed with money_gated policy" {
+    let money_count = 0u64
+    for wf in all_workflows() {
+        if wf.risk_family == .Money || wf.category == .MoneyCommerce {
+            money_count = money_count + 1u64
+            assert wf.policy.money_gated
+            assert wf.policy.on_timeout != .AutoApprove
+            let has_money_tr = false
+            for tr in wf.transitions {
+                if tr.requires_money_approval {
+                    has_money_tr = true
+                }
+            }
+            assert has_money_tr
+        }
+    }
+    assert money_count == 8u64
+}
+
+test "money workflows fail closed at runtime without explicit human money approval: money commerce" {
+    let store = bloodflows.core.MemoryWorkflowStore.new()
+
+    let .Ok(c_quote) = try bloodflows.core.compile_workflow(quotation_workflow()) else { assert false; return }
+    create_inst(c_quote, mut store, "q1", "seller-1", "seller", 1000i64)
+    let _ = step_ok(c_quote, mut store, step_req("q1", "send", "seller-1", "seller", "q1-send", 1i64, .Some(1i64), 1010i64))
+    let _ = assert_money_gate_enforced(c_quote, mut store, "q1", "accept", "cust-1", "customer", 2i64, .Some(1i64), 1020i64, "accepted")
+
+    let .Ok(c_order) = try bloodflows.core.compile_workflow(order_workflow()) else { assert false; return }
+    create_inst(c_order, mut store, "o1", "cust-1", "customer", 1000i64)
+    let sys_order = bloodflows.core.TransitionRequest {
+        instance_id: "o1",
+        project_id: "proj-money",
+        action: "mark_paid",
+        actor_id: "sys-1",
+        actor_role: "system",
+        idempotency_key: "o1-sys",
+        expected_rev: 1i64,
+        now_ms: 1005i64,
+        money_approved: true,
+    }
+    assert_err_code(try bloodflows.core.transition_workflow(c_order, mut store, sys_order), .MoneyGateBlocked)
+    let _ = assert_money_gate_enforced(c_order, mut store, "o1", "mark_paid", "fin-1", "finance", 1i64, .None, 1010i64, "paid")
+
+    let .Ok(c_pay) = try bloodflows.core.compile_workflow(payment_workflow()) else { assert false; return }
+    create_inst(c_pay, mut store, "p1", "sys-1", "system", 1000i64)
+    let _ = assert_money_gate_enforced(c_pay, mut store, "p1", "settle", "fin-1", "finance", 1i64, .None, 1010i64, "settled")
+
+    let .Ok(c_sub) = try bloodflows.core.compile_workflow(subscription_workflow()) else { assert false; return }
+    create_inst(c_sub, mut store, "s1", "cust-1", "customer", 1000i64)
+    let _ = assert_money_gate_enforced(c_sub, mut store, "s1", "activate", "cust-1", "customer", 1i64, .None, 1010i64, "active")
+}
+
+test "money workflows fail closed at runtime without explicit human money approval: refund payout dispute referral" {
+    let store = bloodflows.core.MemoryWorkflowStore.new()
+
+    let .Ok(c_ref) = try bloodflows.core.compile_workflow(refund_workflow()) else { assert false; return }
+    create_inst(c_ref, mut store, "r1", "cust-1", "customer", 1000i64)
+    let _ = step_ok(c_ref, mut store, step_req("r1", "check_eligibility", "sup-1", "support", "r1-chk", 1i64, .None, 1010i64))
+    let _ = assert_money_gate_enforced(c_ref, mut store, "r1", "approve", "founder-1", "founder", 2i64, .None, 1020i64, "approved")
+
+    let .Ok(c_pay) = try bloodflows.core.compile_workflow(commission_payout_workflow()) else { assert false; return }
+    create_inst(c_pay, mut store, "cp1", "sys-1", "system", 1000i64)
+    let _ = step_ok(c_pay, mut store, step_req("cp1", "start_hold_window", "sys-1", "system", "cp1-h", 1i64, .None, 1010i64))
+    let release_at = 1010i64 + 14i64 * DAY_MS
+    let .Ok(settled) = try bloodflows.core.read_and_settle_instance(c_pay, mut store, "proj-money", "cp1", release_at) else { assert false; return }
+    assert settled is .Some(st) && st.state == "eligible"
+    let rsv = assert_money_gate_enforced(c_pay, mut store, "cp1", "reserve_payout", "fin-1", "finance", 3i64, .None, release_at + 10i64, "reserved")
+    let _ = assert_money_gate_enforced(c_pay, mut store, "cp1", "mark_paid", "founder-1", "founder", rsv.instance.rev, .None, release_at + 20i64, "paid")
+
+    let .Ok(c_disp) = try bloodflows.core.compile_workflow(dispute_chargeback_workflow()) else { assert false; return }
+    create_inst(c_disp, mut store, "d1", "sys-1", "system", 1000i64)
+    let _ = step_ok(c_disp, mut store, step_req("d1", "request_evidence", "sys-1", "system", "d1-req", 1i64, .None, 1010i64))
+    let _ = step_ok(c_disp, mut store, step_req("d1", "submit_evidence", "fin-1", "finance", "d1-sub", 2i64, .None, 1020i64))
+    let _ = step_ok(c_disp, mut store, step_req("d1", "enter_review", "sys-1", "system", "d1-rev", 3i64, .None, 1030i64))
+    let _ = assert_money_gate_enforced(c_disp, mut store, "d1", "mark_won", "fin-1", "finance", 4i64, .None, 1040i64, "won")
+
+    let .Ok(c_refr) = try bloodflows.core.compile_workflow(referral_workflow()) else { assert false; return }
+    create_inst(c_refr, mut store, "rf1", "referrer-1", "referrer", 1000i64)
+    let _ = step_ok(c_refr, mut store, step_req("rf1", "record_click", "sys-1", "system", "rf1-clk", 1i64, .None, 1010i64))
+    let _ = step_ok(c_refr, mut store, step_req("rf1", "sign_up", "referee-2", "referee", "rf1-su", 2i64, .None, 1020i64))
+    let _ = step_ok(c_refr, mut store, step_req("rf1", "start_qualifying", "sys-1", "system", "rf1-sq", 3i64, .None, 1030i64))
+    let _ = step_ok(c_refr, mut store, step_req("rf1", "qualify", "sys-1", "system", "rf1-q", 4i64, .None, 1040i64))
+    let _ = assert_money_gate_enforced(c_refr, mut store, "rf1", "grant_reward", "fin-1", "finance", 5i64, .None, 1050i64, "rewarded")
 }
