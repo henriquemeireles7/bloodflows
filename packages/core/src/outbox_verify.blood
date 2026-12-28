@@ -1,0 +1,104 @@
+namespace bloodflows.core
+
+priv fn decode_json_key(raw_key: str) -> Option<str> {
+    if !raw_key.contains("\\") {
+        return .Some(raw_key.clone())
+    }
+    let quoted = "\""
+    quoted.push(raw_key)
+    quoted.push("\"")
+    let cur = std.json.Cursor.new(quoted)
+    try { .Some(cur.as_str()?) } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+priv struct OutboxPayloadClaims {
+    project_id: Option<str>,
+    mode: Option<str>,
+    instance_id: Option<str>,
+    workflow_id: Option<str>,
+}
+
+priv fn record_outbox_claim(
+    key: str,
+    val: std.json.Cursor,
+    mut claims: OutboxPayloadClaims,
+) -> bool {
+    if key == "projectId" || key == "mode" || key == "instanceId" || key == "workflowId" {
+        let s = try { val.as_str()? } catch {
+            std.json.Bad { .. } => return false
+        }
+        if key == "projectId" {
+            claims.project_id = .Some(s)
+        } else if key == "mode" {
+            claims.mode = .Some(s)
+        } else if key == "instanceId" {
+            claims.instance_id = .Some(s)
+        } else {
+            claims.workflow_id = .Some(s)
+        }
+        return true
+    }
+    try {
+        let _ = val.raw()?
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+}
+
+pub fn is_outbox_tampered(item: WorkflowOutboxItem, project_id: str) -> bool {
+    if item.project_id != project_id {
+        return true
+    }
+    let trimmed = item.payload_json.trim()
+    if trimmed.is_empty() || !trimmed.starts_with("{") {
+        return true
+    }
+    let check_cur = std.json.Cursor.new(trimmed)
+    let raw_ok = try {
+        let slice = check_cur.raw()?
+        slice.len == trimmed.len()
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    if !raw_ok {
+        return true
+    }
+    let cur = std.json.Cursor.new(trimmed)
+    let kind_ok = try { cur.kind()? is .Object } catch {
+        std.json.Bad { .. } => false
+    }
+    if !kind_ok {
+        return true
+    }
+    let seen: Set<str> = Set.new()
+    let claims = OutboxPayloadClaims {
+        project_id: .None,
+        mode: .None,
+        instance_id: .None,
+        workflow_id: .None,
+    }
+    loop {
+        let next = try { cur.next_field()? } catch {
+            std.json.Bad { .. } => return true
+        }
+        let .Some(field) = next else { break }
+        let .Some(key) = decode_json_key(std.text.from_utf8_lossy(field.key_raw)) else {
+            return true
+        }
+        if seen.contains(key) {
+            return true
+        }
+        seen.insert(key.clone())
+        if !record_outbox_claim(key, field.value, mut claims) {
+            return true
+        }
+    }
+    let want_mode = if item.is_test_mode { "test" } else { "live" }
+    claims.project_id != .Some(project_id.clone())
+        || claims.mode != .Some(want_mode)
+        || claims.instance_id != .Some(item.instance_id.clone())
+        || claims.workflow_id != .Some(item.workflow_id.clone())
+}

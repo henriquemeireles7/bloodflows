@@ -183,7 +183,7 @@ pub fn to_approval_panel_model(
         })
     }
     let remaining_ms: Option<i64> = match instance.due_at {
-        .Some(due) => .Some(std.num.max(0i64, due - now_ms)),
+        .Some(due) => .Some(std.num.max(0i64, bloodflows.core.sat_sub_i64(due, now_ms))),
         .None => .None,
     }
     ApprovalPanelViewModel {

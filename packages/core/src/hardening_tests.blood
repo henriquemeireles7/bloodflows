@@ -1,0 +1,415 @@
+namespace bloodflows.core
+
+priv fn build_tok(a: str, b: str) -> str {
+    let s = a.clone()
+    s.push(b)
+    s
+}
+
+test "P0-1 saturating i64 arithmetic prevents overflow and underflow traps" {
+    assert sat_add_i64(std.i64.MAX, 100i64) == std.i64.MAX
+    assert sat_add_i64(std.i64.MIN, -100i64) == std.i64.MIN
+    assert sat_sub_i64(std.i64.MIN, 100i64) == std.i64.MIN
+    assert sat_sub_i64(std.i64.MAX, -100i64) == std.i64.MAX
+    assert sat_mul_i64(std.i64.MAX, 2i64) == std.i64.MAX
+    assert sat_mul_i64(std.i64.MIN, -1i64) == std.i64.MAX
+    assert sat_mul_i64(std.i64.MIN, 2i64) == std.i64.MIN
+    assert sat_mul_i64(0i64, std.i64.MAX) == 0i64
+
+    let .Ok(compiled) = try compile_workflow(sample_approval_spec()) else { assert false; return }
+    assert compute_due_at(compiled, "in_review", std.i64.MAX - 10i64) == .Some(std.i64.MAX)
+
+    let item = WorkflowOutboxItem {
+        id: "ob-sat",
+        project_id: "proj-alpha",
+        instance_id: "i1",
+        workflow_id: "approval_demo",
+        topic: "t",
+        channel: .Internal,
+        is_test_mode: false,
+        payload_json: "{}",
+        status: .Pending,
+        attempts: 0i64,
+        max_attempts: 5i64,
+        next_attempt_at: 0i64,
+        last_error: .None,
+        created_at: 0i64,
+        updated_at: 0i64,
+    }
+    let retried = compute_outbox_retry(item, std.i64.MAX - 5i64, std.i64.MAX, "boom")
+    assert retried.status == .Pending
+    assert retried.next_attempt_at == std.i64.MAX
+
+    let .Ok(rl) = try WorkflowRateLimiter.new(std.i64.MAX, 2u64, 8u64) else { assert false; return }
+    assert_err_code(try rl.check("proj-alpha", "b1", -1i64), .InvalidInput)
+    assert (try rl.check("proj-alpha", "b1", 0i64)).is_ok()
+}
+
+test "P0-2 complete canonical request_hash blocks replay bypass and delimiter collisions" {
+    let .Ok(compiled) = try compile_workflow(sample_approval_spec()) else { assert false; return }
+    let store = MemoryWorkflowStore.new()
+    let m1: Map<str, str> = Map.new()
+    m1.insert("k", "v1")
+    let c1 = CreateInstanceRequest {
+        id: "wf-hash",
+        project_id: "proj-alpha",
+        actor_id: "Alice",
+        actor_role: "creator",
+        idempotency_key: "hc-1",
+        now_ms: 100i64,
+        note: .Some("note1"),
+        metadata: m1,
+    }
+    assert (try create_workflow_instance(compiled, mut store, c1.clone())).is_ok()
+    assert_err_code(
+        try create_workflow_instance(compiled, mut store, CreateInstanceRequest { note: .Some("note2"), ..c1.clone() }),
+        .IdempotencyConflict,
+    )
+    assert_err_code(
+        try create_workflow_instance(compiled, mut store, CreateInstanceRequest { is_test_mode: true, ..c1 }),
+        .IdempotencyConflict,
+    )
+
+    let t1 = TransitionRequest {
+        instance_id: "wf-hash",
+        project_id: "proj-alpha",
+        action: "submit",
+        actor_id: "Alice",
+        actor_role: "creator",
+        idempotency_key: "ht-1",
+        expected_rev: 1i64,
+        expected_version: .Some(1i64),
+        now_ms: 110i64,
+        money_approved: false,
+        note: .Some("submit1"),
+    }
+    assert (try transition_workflow(compiled, mut store, t1.clone())).is_ok()
+    assert_err_code(
+        try transition_workflow(compiled, mut store, TransitionRequest { money_approved: true, ..t1.clone() }),
+        .IdempotencyConflict,
+    )
+    assert_err_code(
+        try transition_workflow(compiled, mut store, TransitionRequest { expected_version: .Some(2i64), ..t1.clone() }),
+        .IdempotencyConflict,
+    )
+    assert_err_code(
+        try transition_workflow(compiled, mut store, TransitionRequest { note: .Some("submit2"), ..t1.clone() }),
+        .IdempotencyConflict,
+    )
+    assert_err_code(
+        try transition_workflow(compiled, mut store, TransitionRequest { action: "bad action", idempotency_key: "ht-bad", ..t1 }),
+        .InvalidInput,
+    )
+
+    let h_a = transition_request_hash(TransitionRequest {
+        instance_id: "i",
+        project_id: "p",
+        action: "a",
+        actor_id: "b\u{0000}c",
+        actor_role: "d",
+        idempotency_key: "k",
+        expected_rev: 1i64,
+        now_ms: 1i64,
+    })
+    let h_b = transition_request_hash(TransitionRequest {
+        instance_id: "i",
+        project_id: "p",
+        action: "a",
+        actor_id: "b",
+        actor_role: "c\u{0000}d",
+        idempotency_key: "k",
+        expected_rev: 1i64,
+        now_ms: 1i64,
+    })
+    assert h_a != h_b
+}
+
+test "P0-3 clock cannot bypass money_gated transitions and P1-3 system-only money gate rejected" {
+    let base = sample_approval_spec()
+    let bad_clock_money = WorkflowSpec {
+        states: ["pending", "paid", "failed"],
+        initial_state: "pending",
+        terminal_states: ["paid", "failed"],
+        approval_terminal_states: [],
+        roles: ["finance", "system"],
+        transitions: [
+            WorkflowTransitionSpec {
+                from: "pending",
+                action: "auto_pay",
+                to: "paid",
+                allowed_roles: ["system", "finance"],
+                by_clock: true,
+                requires_money_approval: true,
+            },
+            WorkflowTransitionSpec {
+                from: "pending",
+                action: "fail",
+                to: "failed",
+                allowed_roles: ["finance"],
+            },
+        ],
+        deadlines: [WorkflowDeadlineSpec { state: "pending", after_ms: 1000i64, action: "auto_pay" }],
+        policy: WorkflowPolicy { money_gated: true, on_timeout: .Expire },
+        ..base.clone()
+    }
+    assert_err_code(try compile_workflow(bad_clock_money), .PolicyContradiction)
+
+    let sys_only_money = WorkflowSpec {
+        states: ["pending", "paid", "failed"],
+        initial_state: "pending",
+        terminal_states: ["paid", "failed"],
+        approval_terminal_states: [],
+        roles: ["system"],
+        transitions: [
+            WorkflowTransitionSpec {
+                from: "pending",
+                action: "pay",
+                to: "paid",
+                allowed_roles: ["system"],
+                requires_money_approval: true,
+            },
+            WorkflowTransitionSpec {
+                from: "pending",
+                action: "fail",
+                to: "failed",
+                allowed_roles: ["system"],
+            },
+        ],
+        deadlines: [],
+        policy: WorkflowPolicy { money_gated: true },
+        ..base
+    }
+    assert_err_code(try compile_workflow(sys_only_money), .PolicyContradiction)
+}
+
+test "P0-4 strict JSON cursor outbox tamper verification catches decoys, duplicates, trailing garbage" {
+    let good = WorkflowOutboxItem {
+        id: "inst-1:2:0:topic",
+        project_id: "proj-a",
+        instance_id: "inst-1",
+        workflow_id: "wf-1",
+        topic: "topic",
+        channel: .Ledger,
+        is_test_mode: false,
+        payload_json: "{\"action\":\"approve\",\"instanceId\":\"inst-1\",\"mode\":\"live\",\"projectId\":\"proj-a\",\"workflowId\":\"wf-1\"}",
+        status: .Pending,
+        attempts: 0i64,
+        max_attempts: 5i64,
+        next_attempt_at: 100i64,
+        last_error: .None,
+        created_at: 100i64,
+        updated_at: 100i64,
+    }
+    assert !is_outbox_tampered(good, "proj-a")
+
+    let decoy = WorkflowOutboxItem {
+        payload_json: "{\"decoy\":{\"projectId\":\"proj-a\",\"mode\":\"live\",\"instanceId\":\"inst-1\",\"workflowId\":\"wf-1\"},\"projectId\":\"proj-b\",\"mode\":\"test\",\"instanceId\":\"inst-1\",\"workflowId\":\"wf-1\"}",
+        ..good.clone()
+    }
+    assert is_outbox_tampered(decoy, "proj-a")
+
+    let dup_key = WorkflowOutboxItem {
+        payload_json: "{\"projectId\":\"proj-a\",\"projectId\":\"proj-b\",\"mode\":\"live\",\"instanceId\":\"inst-1\",\"workflowId\":\"wf-1\"}",
+        ..good.clone()
+    }
+    assert is_outbox_tampered(dup_key, "proj-a")
+
+    let trailing = WorkflowOutboxItem {
+        payload_json: "{\"projectId\":\"proj-a\",\"mode\":\"live\",\"instanceId\":\"inst-1\",\"workflowId\":\"wf-1\"} garbage",
+        ..good.clone()
+    }
+    assert is_outbox_tampered(trailing, "proj-a")
+
+    let wrong_wf = WorkflowOutboxItem {
+        payload_json: "{\"projectId\":\"proj-a\",\"mode\":\"live\",\"instanceId\":\"inst-1\",\"workflowId\":\"wf-other\"}",
+        ..good.clone()
+    }
+    assert is_outbox_tampered(wrong_wf, "proj-a")
+
+    let wrong_inst = WorkflowOutboxItem {
+        payload_json: "{\"projectId\":\"proj-a\",\"mode\":\"live\",\"instanceId\":\"inst-other\",\"workflowId\":\"wf-1\"}",
+        ..good
+    }
+    assert is_outbox_tampered(wrong_inst, "proj-a")
+}
+
+test "P0-5 cross-workflow idempotency replay blocked with 404 NotFound" {
+    let spec_a = sample_approval_spec()
+    let spec_b = WorkflowSpec { id: "approval_other", ..spec_a.clone() }
+    let .Ok(ca) = try compile_workflow(spec_a) else { assert false; return }
+    let .Ok(cb) = try compile_workflow(spec_b) else { assert false; return }
+    let store = MemoryWorkflowStore.new()
+
+    let creq = make_create_req("shared-id", "proj-alpha", "k-c1", 100i64, false)
+    assert (try create_workflow_instance(ca, mut store, creq.clone())).is_ok()
+    assert_err_code(try create_workflow_instance(cb, mut store, creq), .NotFound)
+
+    let hreq = HoldRequest {
+        instance_id: "shared-id",
+        project_id: "proj-alpha",
+        actor_id: "fin",
+        actor_role: "finance",
+        idempotency_key: "k-c1",
+        expected_rev: 1i64,
+        hold: true,
+        now_ms: 110i64,
+    }
+    assert_err_code(try set_workflow_hold(cb, mut store, hreq), .NotFound)
+}
+
+test "P1-2 hold preconditions, overdue settlement before hold, and P1-7 dual-mode actions" {
+    let base = sample_approval_spec()
+    let .Ok(compiled) = try compile_workflow(base.clone()) else { assert false; return }
+    let store = MemoryWorkflowStore.new()
+    let _ = try create_workflow_instance(compiled, mut store, make_create_req("h-chk", "proj-alpha", "c1", 100i64, false))
+
+    // Unheld release rejected
+    let unheld_rel = HoldRequest {
+        instance_id: "h-chk",
+        project_id: "proj-alpha",
+        actor_id: "fin",
+        actor_role: "finance",
+        idempotency_key: "rel-0",
+        expected_rev: 1i64,
+        hold: false,
+        now_ms: 110i64,
+    }
+    assert_err_code(try set_workflow_hold(compiled, mut store, unheld_rel), .TransitionNotAllowed)
+
+    // Hold once succeeds, double hold rejected with PaymentHeld
+    let hold1 = HoldRequest { idempotency_key: "h-1", hold: true, ..unheld_rel.clone() }
+    assert (try set_workflow_hold(compiled, mut store, hold1)).is_ok()
+    let hold2 = HoldRequest { idempotency_key: "h-2", expected_rev: 2i64, hold: true, now_ms: 120i64, ..unheld_rel.clone() }
+    assert_err_code(try set_workflow_hold(compiled, mut store, hold2), .PaymentHeld)
+
+    // Hold on spec with freeze_on_payment_hold=false rejected
+    let no_hold_spec = WorkflowSpec {
+        id: "no_hold_demo",
+        policy: WorkflowPolicy { freeze_on_payment_hold: false, ..base.policy.clone() },
+        ..base.clone()
+    }
+    let .Ok(c_nh) = try compile_workflow(no_hold_spec) else { assert false; return }
+    let _ = try create_workflow_instance(c_nh, mut store, make_create_req("nh-1", "proj-alpha", "c-nh", 100i64, false))
+    assert_err_code(
+        try set_workflow_hold(c_nh, mut store, HoldRequest { instance_id: "nh-1", idempotency_key: "nh-h1", hold: true, ..unheld_rel }),
+        .TransitionNotAllowed,
+    )
+
+    // Hold after overdue deadline settles deadline first instead of freezing expired state
+    let _ = try create_workflow_instance(compiled, mut store, make_create_req("h-exp", "proj-alpha", "ce1", 100i64, false))
+    let _ = try transition_workflow(compiled, mut store, TransitionRequest {
+        instance_id: "h-exp",
+        project_id: "proj-alpha",
+        action: "submit",
+        actor_id: "Alice",
+        actor_role: "creator",
+        idempotency_key: "se1",
+        expected_rev: 1i64,
+        expected_version: .Some(1i64),
+        now_ms: 200i64,
+    })
+    let late_hold = HoldRequest {
+        instance_id: "h-exp",
+        project_id: "proj-alpha",
+        actor_id: "fin",
+        actor_role: "finance",
+        idempotency_key: "lh1",
+        expected_rev: 2i64,
+        hold: true,
+        now_ms: 5000i64,
+    }
+    assert_err_code(try set_workflow_hold(compiled, mut store, late_hold), .TransitionNotAllowed)
+
+    // System role does not see money-gated action in available_workflow_actions
+    let .Some(exp_inst) = store.get_instance("proj-alpha", "h-exp") else { assert false; return }
+    let sys_acts = available_workflow_actions(compiled, exp_inst, "bot", "system", 300i64)
+    assert sys_acts.is_empty()
+}
+
+test "P1-4 expanded PII and secret detection covers JWT, AWS, Google, Slack, Bearer, KV whitespace, grouped cards" {
+    assert contains_pii_or_secret("Authorization: Bearer abc123")
+    assert contains_pii_or_secret(build_tok("eyJ", "hbGciOiJIUzI1NiJ9.payload.sig"))
+    assert contains_pii_or_secret(build_tok("AK", "IAIOSFODNN7EXAMPLE"))
+    assert contains_pii_or_secret(build_tok("AS", "IAIOSFODNN7EXAMPLE"))
+    assert contains_pii_or_secret(build_tok("AI", "zaSyDummyKeyValue0000"))
+    assert contains_pii_or_secret(build_tok("whsec", "_test12345"))
+    assert contains_pii_or_secret(build_tok("github_", "pat_11abcdef"))
+    assert contains_pii_or_secret(build_tok("sk-", "proj-12345"))
+    assert contains_pii_or_secret(build_tok("sk-", "ant-12345"))
+    assert contains_pii_or_secret(build_tok("xox", "b-12345-67890"))
+    assert contains_pii_or_secret(build_tok("xox", "p-12345-67890"))
+    assert contains_pii_or_secret(build_tok("xox", "a-12345-67890"))
+    assert contains_pii_or_secret("contains private_key material")
+    assert contains_pii_or_secret("passwd=hunter2")
+    assert contains_pii_or_secret("password = hunter2")
+    assert contains_pii_or_secret("api_key : xyz123")
+    assert contains_pii_or_secret("token = abc")
+    assert contains_pii_or_secret("secret : def")
+    assert contains_pii_or_secret("card 4111-2222-3333-4444")
+    assert contains_pii_or_secret("card 4111 2222 3333 4444")
+    assert !contains_pii_or_secret("Order ORD-2026-0099 settled cleanly")
+}
+
+test "P2-1 nested savepoints, P2-2 archive replay safety, P2-3 spec dup/bounds, and P1-6 cursor alignment" {
+    let base = sample_approval_spec()
+    let dup_state = WorkflowSpec { states: ["draft", "draft", "approved"], ..base.clone() }
+    assert_err_code(try compile_workflow(dup_state), .InvalidSpec)
+    let big_rev = WorkflowSpec { policy: WorkflowPolicy { max_revisions: .Some(64i64), ..base.policy.clone() }, ..base.clone() }
+    assert_err_code(try compile_workflow(big_rev), .InvalidSpec)
+
+    let .Ok(compiled) = try compile_workflow(base) else { assert false; return }
+    let store = MemoryWorkflowStore.new()
+
+    // Nested savepoint rollback keeps outer tx changes
+    store.begin_tx()
+    let _ = try create_workflow_instance(compiled, mut store, make_create_req("sp-1", "proj-alpha", "c1", 100i64, false))
+    store.begin_tx()
+    let _ = try create_workflow_instance(compiled, mut store, make_create_req("sp-2", "proj-alpha", "c2", 200i64, false))
+    store.rollback_tx()
+    store.commit_tx()
+    assert store.get_instance("proj-alpha", "sp-1").is_some()
+    assert store.get_instance("proj-alpha", "sp-2").is_none()
+
+    // Exclusive cursor_updated_at when cursor_id is None
+    let _ = try create_workflow_instance(compiled, mut store, make_create_req("sp-3", "proj-alpha", "c3", 200i64, false))
+    let older = store.list_instances(ListInstancesQuery {
+        project_id: "proj-alpha",
+        cursor_updated_at: .Some(200i64),
+        cursor_id: .None,
+        limit: 10u64,
+    })
+    assert older.len() == 1u64 && older[0u64].id == "sp-1"
+
+    // Archive closed events preserves idempotency replay and rollback safety
+    let sub_req = TransitionRequest {
+        instance_id: "sp-1",
+        project_id: "proj-alpha",
+        action: "submit",
+        actor_id: "Alice",
+        actor_role: "creator",
+        idempotency_key: "sub-sp1",
+        expected_rev: 1i64,
+        expected_version: .Some(1i64),
+        now_ms: 110i64,
+    }
+    let _ = try transition_workflow(compiled, mut store, sub_req.clone())
+    let _ = try transition_workflow(compiled, mut store, TransitionRequest {
+        instance_id: "sp-1",
+        project_id: "proj-alpha",
+        action: "reject",
+        actor_id: "Bob",
+        actor_role: "approver",
+        idempotency_key: "rej-sp1",
+        expected_rev: 2i64,
+        expected_version: .Some(2i64),
+        now_ms: 120i64,
+    })
+    store.begin_tx()
+    assert store.archive_closed_events("proj-alpha", ["rejected"], 500i64) == 2u64
+    store.rollback_tx()
+    assert store.list_events(ListEventsQuery { project_id: "proj-alpha", instance_id: "sp-1" }).len() == 3u64
+
+    assert store.archive_closed_events("proj-alpha", ["rejected"], 500i64) == 2u64
+    let .Ok(rep_after_arch) = try transition_workflow(compiled, mut store, sub_req) else { assert false; return }
+    assert rep_after_arch.replayed
+}

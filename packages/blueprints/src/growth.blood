@@ -168,6 +168,7 @@ pub fn referral_workflow() -> bloodflows.core.WorkflowSpec {
         states: ["link_issued", "clicked", "signed_up", "qualifying", "qualified", "rewarded", "reversed"],
         initial_state: "link_issued",
         terminal_states: ["rewarded", "reversed"],
+        approval_terminal_states: ["rewarded"],
         roles: ["referrer", "referee", "finance", "founder", "system"],
         policy: bloodflows.core.WorkflowPolicy {
             requires_explicit_approval: false,
@@ -226,7 +227,8 @@ pub fn referral_workflow() -> bloodflows.core.WorkflowSpec {
                 from: "qualified",
                 action: "grant_reward",
                 to: "rewarded",
-                allowed_roles: ["finance", "founder", "system"],
+                allowed_roles: ["finance", "founder"],
+                forbid_same_actor_as: ["__create__"],
                 requires_money_approval: true,
                 outbox: [ob_live("referral.reward", .Ledger)],
                 label: "Grant reward",

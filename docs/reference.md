@@ -92,7 +92,7 @@ All failures return `WorkflowError { code, status, violation, why, fix }` (`pack
 | `.RateLimited` | `rate_limited` | `429` | `WorkflowRateLimiter.check` exceeded `max_requests` within `window_ms` for `(project_id, bucket_key)`. Retry after the window advances. |
 | `.ClockHopLimit` | `clock_hop_limit` | `500` | Lazy deadline settlement exceeded `MAX_CLOCK_HOPS` (`16`) chained transitions in one step. Ensure deadline chains terminate within 16 hops. |
 | `.ClockRegression` | `clock_regression` | `409` | `req.now_ms < instance.updated_at`. Pass a monotonic epoch millisecond timestamp. |
-| `.IdempotencyConflict` | `idempotency_conflict` | `409` | `idempotency_key` was already committed with a different `request_hash` (`action`, `actor_id`, or `actor_role` changed). Generate a fresh `idempotency_key` for distinct actions. |
+| `.IdempotencyConflict` | `idempotency_conflict` | `409` | `idempotency_key` was already committed with a different canonical `request_hash` (including `workflow_id`, `action`, `actor_id`, `actor_role`, `money_approved`, `expected_version`, `note`, or `metadata_patch`). Generate a fresh `idempotency_key` for distinct actions. |
 | `.StorageError` | `storage_error` | `500` | Underlying storage/SQLite error during transaction commit or query execution. Inspect database health, WAL permissions, and retry safely with the same `idempotency_key`. |
 
 ### Core Limits & Constants (`bloodflows.core`)
@@ -124,51 +124,67 @@ All failures return `WorkflowError { code, status, violation, why, fix }` (`pack
 
 | Command | Flags | Description |
 | --- | --- | --- |
-| `bloodflows list` | `--category <cat>`, `--risk <family>`, `--money-gated`, `--json` | Lists all 30 blueprints and presets, optionally filtered by category, risk family, or money gate. |
-| `bloodflows find <query...>` | `--json` | Multi-term search across blueprint number, ID, name, category, states, and summary. |
-| `bloodflows formal [<id>]` | `--all`, `--max-configs <n>`, `--tla`, `--json` | Runs the 9-theorem BFS formal checker on one workflow or `--all`. Pass `--tla` to emit the deterministic TLA+ spec. |
-| `bloodflows verify [<id>]` | `--all`, `--sqlite`, `--fuzz-steps <n>`, `--contenders <n>`, `--json` | Runs formal verification + the 8-class failure suite (`MemoryWorkflowStore` by default, or live WAL `SqliteWorkflowStore` with `--sqlite`). |
-| `bloodflows doctor` | `--json` | Verifies Blood `0.0.23` toolchain, catalog completeness (30 + preset), formal proof health, and `registry.json` integrity. |
-| `bloodflows init` | `--out <dir>` (default `./src/flows`), `--force` | Scaffolds the local flows directory and helper registry file for Mode B ownership. |
-| `bloodflows add <id...>` | `--out <dir>` (default `./src/flows`), `--preset <name>`, `--force`, `--dry-run` | Copies one or more self-contained `.blood` workflow blueprints into `--out` using `registry.json`. |
+| `bloodflows list` | `--category <cat>`, `--json` | Lists all 30 canonical blueprints + `approval:explicit` preset, optionally filtered by category (`money_commerce`, `decisions_delivery`, `people_trust`, `content_async`, `growth_retention`). |
+| `bloodflows find <query...>` | `--json` | Case-insensitive multi-term search across blueprint number, ID, name, category, states, risk family, and summary (including `approval:explicit`). |
+| `bloodflows formal [<id>]` | `--all`, `--tla <id>`, `--json` | Runs the 9-theorem BFS formal checker on one workflow or `--all` (all 31). Pass `--tla <id>` to emit the deterministic TLA+ spec. |
+| `bloodflows verify [<id>]` | `--all`, `--sqlite`, `--json` | Runs formal verification + the 8-class runtime chaos suite (`MemoryWorkflowStore` by default, or `SqliteWorkflowStore` with `--sqlite`). |
+| `bloodflows doctor` | `--json` | Runs live engine lifecycle, fail-closed money-gate check, SQLite round-trip, formal BFS (31/31), and `registry.json` sync check. |
+| `bloodflows bench` | `--runs <N>`, `--json` | Runs the reproducible 6-workload median latency benchmark suite (default `--runs 7`, warmup=1, capped at 50). |
+| `bloodflows registry` | *(none)* | Prints deterministic `bloodflows.registry.v1` JSON to stdout. |
+| `bloodflows init` | `--out <dir>` (default `./src/flows`), `--namespace <ns>` (default `flows`), `--force` | Scaffolds zero-dependency `flow_runtime.blood` + `bloodflows.json` for Mode B local ownership. |
+| `bloodflows add <id...>` | `--out <dir>` (default `./src/flows`), `--namespace <ns>`, `--force` | Copies one or more self-contained `<id>.blood` blueprints (or `all`) into `--out` and updates `bloodflows.json`. |
+| `bloodflows version` | `--version`, `-V`, `help`, `--help`, `-h` | Prints CLI version (`bloodflows 0.1.0`) or command usage. |
 
 ---
 
 ## `registry.json` Schema
 
-`registry.json` at the repository root indexes every fetchable package and Mode B scaffoldable blueprint:
+`registry.json` at the repository root (generated deterministically via `bloodflows registry`) indexes every Mode A package and Mode B scaffoldable workflow (`30` canonical blueprints + `approval:explicit` preset = `31` entries):
 
 ```json
 {
-  "schema_version": 1,
-  "name": "bloodflows",
+  "schema": "bloodflows.registry.v1",
   "version": "0.1.0",
-  "toolchain": "0.0.23",
   "repository": "https://github.com/henriquemeireles7/bloodflows.git",
+  "license": "MIT",
   "packages": [
-    { "name": "bloodflows.core", "path": "packages/core", "caps": [] },
-    { "name": "bloodflows.blueprints", "path": "packages/blueprints", "caps": [] },
-    { "name": "bloodflows.adapters", "path": "packages/adapters", "caps": ["Fs", "Clock", "Random", "Stdio"] }
+    {
+      "name": "bloodflows.core",
+      "path": "packages/core",
+      "caps": [],
+      "description": "Pure headless transactional workflow engine, optimistic locking, idempotency replay, deadlines, outbox, and bounded BFS formal model checker"
+    },
+    {
+      "name": "bloodflows.blueprints",
+      "path": "packages/blueprints",
+      "caps": [],
+      "description": "30 formally verified business workflow blueprints across 5 domains plus explicit-approval preset and O(1) catalog"
+    },
+    {
+      "name": "bloodflows.adapters",
+      "path": "packages/adapters",
+      "caps": [".Fs", ".Clock", ".Random", ".Stdio"],
+      "description": "SQLite WAL persistent store adapter, transactional outbox runner bridge, bloodui view-model adapters, and 8-class chaos verification suite"
+    }
   ],
-  "blueprints": [
+  "workflows": [
     {
       "num": 5,
       "id": "refund",
       "name": "Refund",
       "category": "money_commerce",
+      "maturity": "proven",
       "risk_family": "money",
       "money_gated": true,
-      "file": "packages/blueprints/src/money.blood",
-      "deps": ["bloodflows.core"]
-    }
-  ],
-  "presets": [
-    {
-      "id": "approval:explicit",
-      "base_id": "approval",
-      "name": "Approval (Explicit Yes)",
-      "file": "packages/blueprints/src/delivery.blood",
-      "deps": ["bloodflows.core"]
+      "requires_explicit_approval": true,
+      "summary": "Enforces founder money approval, eligibility checks, and clean access revocation.",
+      "initial_state": "requested",
+      "terminal_states": ["denied", "refunded", "failed"],
+      "states": ["requested", "eligibility_checked", "approved", "denied", "settling", "refunded", "failed"],
+      "roles": ["customer", "support", "founder", "system"],
+      "transition_count": 6,
+      "deadline_count": 0,
+      "mode_b_file": "refund.blood"
     }
   ]
 }

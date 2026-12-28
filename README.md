@@ -67,6 +67,7 @@ Each copied `<id>.blood` file compiles directly alongside `flow_runtime.blood` w
 | `bloodflows formal [--all \| <id>] [--tla <id>] [--json]` | Run bounded BFS formal model checker (9 theorems) or export a TLA+ spec |
 | `bloodflows verify [--all \| <id>] [--sqlite] [--json]` | Run the 8-class runtime chaos suite in memory or against SQLite |
 | `bloodflows doctor [--json]` | Live engine lifecycle, fail-closed money gate, SQLite round-trip, formal BFS (31/31), and registry check |
+| `bloodflows bench [--runs <N>] [--json]` | Run reproducible 6-workload median latency benchmark suite (warmup=1) |
 | `bloodflows registry` | Emit deterministic machine-readable `registry.json` |
 | `bloodflows init [--out <dir>] [--namespace <ns>] [--force]` | Initialize Mode B zero-dependency runtime & config |
 | `bloodflows add <id>... [--out <dir>] [--namespace <ns>] [--force]` | Copy customizable `<id>.blood` blueprints (or `all`) into your project |
@@ -107,7 +108,26 @@ Full machine-readable metadata lives in [registry.json](registry.json).
 
 ---
 
+## Benchmarks & Verification Receipt (`v0.1.0`)
+
+Measured with `blood 0.0.23` (`--release`, `bloodflows bench --runs 7`, warmup=1) after 3 speed rounds and full `ten-rounds` security hardening (**2.07× faster** than baseline, `165.832 ms -> 80.093 ms` total across all 6 workloads):
+
+| Workload | Ops | Post-Hardening Median | Latency / Op |
+| --- | ---: | ---: | ---: |
+| `catalog_lookup_10k` | 10,000 | `17.115 ms` | `1.7 us/op` |
+| `compile_all_31` | 31 | `0.152 ms` | `4.9 us/op` |
+| `formal_verify_all_31` | 31 | `0.285 ms` | `9.2 us/op` |
+| `memory_transitions_1k` | 1,000 | `12.638 ms` | `12.6 us/op` |
+| `sqlite_wal_transitions_200` | 200 | `47.636 ms` | `238.1 us/op` |
+| `chaos_verify_all_31_memory` | 31 | `2.264 ms` | `73.0 us/op` |
+| **Total (6 Workloads)** | — | **`80.093 ms`** | **`2.07×` vs baseline** |
+
+- **Formal & Chaos Proofs:** `31/31` workflows pass all `9/9` formal BFS theorems, `8/8` memory chaos classes, and `8/8` SQLite chaos classes (`bloodflows doctor` = `HEALTHY`).
+- **Full methodology, round progression, and `ten-rounds` hardening summary:** [Benchmarks & Hardening Receipt](docs/benchmarks.md).
+
+---
+
 ## Documentation & Layer Contract
 
-- [Quickstart](docs/quickstart.md) · [Architecture](docs/architecture.md) · [API & Blueprint Reference](docs/reference.md) · [Recipes](docs/recipes.md) · [Frozen Contract](CONTRACT.md)
+- [Quickstart](docs/quickstart.md) · [Architecture](docs/architecture.md) · [API & Blueprint Reference](docs/reference.md) · [Recipes](docs/recipes.md) · [Benchmarks](docs/benchmarks.md) · [Frozen Contract](CONTRACT.md)
 - **Layer 2 OSS Purity:** Depends only on Blood `std` (and `bsqlite` + `bloodkit.sqlite` in `bloodflows.adapters`). Never imports `bloodspine` or any private commercial application.

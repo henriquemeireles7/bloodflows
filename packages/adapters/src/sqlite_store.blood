@@ -88,6 +88,16 @@ priv fn step_tx_stmt(
     drain_stmt(mut st, mut db)?
 }
 
+priv fn sleep_busy_retry(
+    mut stats: bloodkit.sqlite.BusyStats,
+    attempt: i64,
+) needs { std.sys.Clock } {
+    let ms = bloodkit.sqlite.busy_backoff_ms(attempt)
+    stats.retries = stats.retries + 1u64
+    stats.total_backoff_ms = stats.total_backoff_ms + ms.to_u64()
+    std.time.sleep(std.time.millis(ms))
+}
+
 pub fn SqliteWorkflowStore.begin_immediate(
     mut store: SqliteWorkflowStore,
 ) needs { std.sys.Fs, std.sys.Clock } fails { bloodflows.core.WorkflowError } {
@@ -95,12 +105,7 @@ pub fn SqliteWorkflowStore.begin_immediate(
     while attempt < bloodkit.sqlite.DEFAULT_BUSY_MAX_TRIES {
         match try step_tx_stmt(mut store.tx_stmts.st_begin, mut store.db) {
             .Ok(_) => return,
-            .Err(.Busy) => {
-                let ms = bloodkit.sqlite.busy_backoff_ms(attempt)
-                store.stats.retries = store.stats.retries + 1u64
-                store.stats.total_backoff_ms = store.stats.total_backoff_ms + ms.to_u64()
-                std.time.sleep(std.time.millis(ms))
-            },
+            .Err(.Busy) => sleep_busy_retry(mut store.stats, attempt),
             .Err(_) => fail storage_err("begin_immediate", "SQLite BEGIN IMMEDIATE failed."),
         }
         attempt = attempt + 1i64
@@ -113,12 +118,30 @@ pub fn SqliteWorkflowStore.begin_immediate(
 
 pub fn SqliteWorkflowStore.commit(
     mut store: SqliteWorkflowStore,
-) needs { std.sys.Fs } fails { bloodflows.core.WorkflowError } {
+) needs { std.sys.Fs, std.sys.Clock } fails { bloodflows.core.WorkflowError } {
+    let attempt = 0i64
+    while attempt < bloodkit.sqlite.DEFAULT_BUSY_MAX_TRIES {
+        match try step_tx_stmt(mut store.tx_stmts.st_commit, mut store.db) {
+            .Ok(_) => {
+                store.stats.transactions = store.stats.transactions + 1u64
+                return
+            },
+            .Err(.Busy) => sleep_busy_retry(mut store.stats, attempt),
+            .Err(_) => {
+                store.rollback()
+                fail storage_err("commit", "SQLite COMMIT failed; transaction rolled back.")
+            },
+        }
+        attempt = attempt + 1i64
+    }
     match try step_tx_stmt(mut store.tx_stmts.st_commit, mut store.db) {
         .Ok(_) => {
             store.stats.transactions = store.stats.transactions + 1u64
         },
-        .Err(_) => fail storage_err("commit", "SQLite COMMIT failed."),
+        .Err(_) => {
+            store.rollback()
+            fail storage_err("commit", "SQLite COMMIT failed after busy retries; transaction rolled back.")
+        },
     }
 }
 
@@ -179,7 +202,7 @@ priv fn row_to_outbox(row: bsqlite.OutRow) -> bloodflows.core.WorkflowOutboxItem
         workflow_id: bloodkit.sqlite.row_str(row, 3u64),
         topic: bloodkit.sqlite.row_str(row, 4u64),
         channel: parse_outbox_channel(bloodkit.sqlite.row_str(row, 5u64)),
-        is_test_mode: mode_str == "test",
+        is_test_mode: mode_str != "live",
         payload_json: bloodkit.sqlite.row_str(row, 7u64),
         status: parse_outbox_status(bloodkit.sqlite.row_str(row, 8u64)),
         attempts: bloodkit.sqlite.row_i64(row, 9u64),
@@ -597,6 +620,29 @@ pub fn SqliteWorkflowStore.update_outbox(
         },
         .Err(_) => fail storage_err("update_outbox", "Failed updating workflow_outbox item."),
     }
+}
+
+pub fn SqliteWorkflowStore.requeue_dead_letter_conditional(
+    mut store: SqliteWorkflowStore,
+    project_id: str,
+    item_id: str,
+    now_ms: i64,
+) -> bool needs { std.sys.Fs } fails { bloodflows.core.WorkflowError } {
+    let sql = "UPDATE workflow_outbox SET status = 'pending', attempts = 0, next_attempt_at = ?1, last_error = NULL, updated_at = ?2 WHERE project_id = ?3 AND id = ?4 AND status = 'dead_letter'"
+    let params: Vec<bsqlite.OwnedVal> = [
+        bloodkit.sqlite.sql_int(now_ms),
+        bloodkit.sqlite.sql_int(now_ms),
+        bloodkit.sqlite.sql_text(project_id),
+        bloodkit.sqlite.sql_text(item_id),
+    ]
+    let changed = match try store.db.exec_params(sql, params.view_of()) {
+        .Ok(n) => n,
+        .Err(_) => fail storage_err("requeue_dead_letter_conditional", "Failed conditional dead-letter requeue."),
+    }
+    if changed > 0i64 {
+        store.stats.rows_affected = store.stats.rows_affected + changed.to_u64()
+    }
+    changed == 1i64
 }
 
 pub fn SqliteWorkflowStore.archive_closed_events(

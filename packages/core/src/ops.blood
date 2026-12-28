@@ -1,20 +1,5 @@
 namespace bloodflows.core
 
-pub fn is_outbox_tampered(item: WorkflowOutboxItem, project_id: str) -> bool {
-    if item.project_id != project_id || !item.payload_json.starts_with("{") {
-        return true
-    }
-    let proj_tok = "\"projectId\":"
-    proj_tok.push(std.json.encode(project_id))
-    if !item.payload_json.contains(proj_tok) {
-        return true
-    }
-    let mode_val = if item.is_test_mode { "test" } else { "live" }
-    let mode_tok = "\"mode\":"
-    mode_tok.push(std.json.encode(mode_val))
-    !item.payload_json.contains(mode_tok)
-}
-
 priv fn truncate_utf8_safe(s: str, max_bytes: u64) -> str {
     if s.len() <= max_bytes {
         return s.clone()
@@ -29,7 +14,7 @@ pub fn compute_outbox_retry(
     base_backoff_ms: i64,
     err_msg: str,
 ) -> WorkflowOutboxItem {
-    let attempts = item.attempts + 1i64
+    let attempts = sat_add_i64(item.attempts, 1i64)
     let msg = truncate_utf8_safe(err_msg, 300u64)
     if attempts >= item.max_attempts {
         return WorkflowOutboxItem {
@@ -40,13 +25,14 @@ pub fn compute_outbox_retry(
             ..item.clone()
         }
     }
-    let exp = std.num.clamp(attempts - 1i64, 0i64, 20i64)
+    let exp = std.num.clamp(sat_sub_i64(attempts, 1i64), 0i64, 20i64)
     let mult = 1i64 << exp
-    let backoff = std.num.max(base_backoff_ms, 1i64) * mult
+    let base = std.num.clamp(base_backoff_ms, 1i64, MAX_TIMEOUT_MS)
+    let backoff = std.num.min(sat_mul_i64(base, mult), MAX_TIMEOUT_MS)
     WorkflowOutboxItem {
         status: .Pending,
         attempts,
-        next_attempt_at: now_ms + backoff,
+        next_attempt_at: sat_add_i64(now_ms, backoff),
         last_error: .Some(msg),
         updated_at: now_ms,
         ..item.clone()
@@ -75,7 +61,7 @@ priv fn simulate_virtual_state(
             break
         }
         let tr = compiled.spec.transitions[tr_idx]
-        if !tr.by_clock {
+        if !tr.by_clock || (compiled.spec.policy.money_gated && tr.requires_money_approval) {
             break
         }
         vstate = tr.to.clone()
@@ -92,7 +78,10 @@ priv fn is_action_enabled_for_actor(
     actor_role: str,
     norm_actor: str,
 ) -> bool {
-    if tr.by_clock || !tr.allowed_roles.contains(actor_role) {
+    if is_clock_only_transition(tr) || !tr.allowed_roles.contains(actor_role) {
+        return false
+    }
+    if compiled.spec.policy.money_gated && tr.requires_money_approval && actor_role == "system" {
         return false
     }
     if compiled.spec.policy.freeze_on_payment_hold && instance.held_at.is_some() && !tr.allowed_while_held {
@@ -149,6 +138,7 @@ pub fn available_workflow_actions(
 
 priv fn try_replay_idem(
     store: MemoryWorkflowStore,
+    workflow_id: str,
     project_id: str,
     instance_id: str,
     idempotency_key: str,
@@ -156,6 +146,16 @@ priv fn try_replay_idem(
 ) -> Option<TransitionResult> fails { WorkflowError } {
     let .Some(prev) = store.get_idempotency(project_id, instance_id, idempotency_key) else {
         return .None
+    }
+    let .Some(inst) = store.get_instance(project_id, instance_id) else { return .None }
+    if inst.workflow_id != workflow_id {
+        fail wf_error(
+            .NotFound,
+            404u16,
+            "Workflow instance \"$instance_id\" not found",
+            "Instance belongs to a different workflow.",
+            "Verify workflow_id and instance_id.",
+        )
     }
     if !prev.request_hash.is_empty() && prev.request_hash != req_hash {
         fail wf_error(
@@ -166,8 +166,13 @@ priv fn try_replay_idem(
             "Generate a fresh idempotency_key for each distinct action.",
         )
     }
-    let .Some(inst) = store.get_instance(project_id, instance_id) else { return .None }
-    let .Some(ev) = store.get_event(project_id, instance_id, prev.event_seq) else { return .None }
+    let ev = match store.get_event(project_id, instance_id, prev.event_seq) {
+        .Some(e) => e,
+        .None => match store.get_event(project_id, instance_id, inst.rev) {
+            .Some(latest) => latest,
+            .None => return .None,
+        },
+    }
     let outbox = store.get_outbox_by_ids(project_id, prev.outbox_ids.view_of())
     .Some(TransitionResult {
         instance: inst,
@@ -230,12 +235,13 @@ priv fn needs_mem_clock_settlement(
 }
 
 priv fn create_in_tx(
+    workflow_id: str,
     mut store: MemoryWorkflowStore,
     req: CreateInstanceRequest,
     move computed: ComputedCreate,
 ) -> TransitionResult fails { WorkflowError } {
     if !store.insert_instance(computed.instance) {
-        if try_replay_idem(store, req.project_id, req.id, req.idempotency_key, computed.idem.request_hash)? is .Some(rep) {
+        if try_replay_idem(store, workflow_id, req.project_id, req.id, req.idempotency_key, computed.idem.request_hash)? is .Some(rep) {
             return rep
         }
         fail wf_error(
@@ -264,7 +270,7 @@ pub fn create_workflow_instance(
 ) -> TransitionResult fails { WorkflowError } {
     let computed = evaluate_create(compiled, req)?
     store.begin_tx()
-    match try create_in_tx(mut store, req, move computed) {
+    match try create_in_tx(compiled.spec.id, mut store, req, move computed) {
         .Ok(res) => {
             store.commit_tx()
             res
@@ -374,12 +380,12 @@ priv fn transition_in_tx(
     req: TransitionRequest,
     clean_note: Option<str>,
     clean_patch: Map<str, str>,
+    req_hash: str,
 ) -> TransitionResult fails { WorkflowError } {
     let loaded = load_instance_for_wf(compiled, store, req.project_id, req.instance_id)?
-    let req_hash = transition_request_hash(req)
     let has_clock = needs_mem_clock_settlement(compiled, loaded, req.now_ms)
     if has_clock || req.now_ms < loaded.updated_at {
-        if try_replay_idem(store, req.project_id, req.instance_id, req.idempotency_key, req_hash)? is .Some(rep) {
+        if try_replay_idem(store, compiled.spec.id, req.project_id, req.instance_id, req.idempotency_key, req_hash)? is .Some(rep) {
             return rep
         }
     }
@@ -393,17 +399,17 @@ priv fn transition_in_tx(
         )
     }
     if !has_clock {
-        let step = match try evaluate_transition_validated(compiled, loaded, req, [], clean_note, clean_patch) {
+        let step = match try evaluate_transition_validated(compiled, loaded, req, [], clean_note, clean_patch, req_hash) {
             .Ok(s) => move s,
             .Err(e) => {
-                if try_replay_idem(store, req.project_id, req.instance_id, req.idempotency_key, req_hash)? is .Some(rep) {
+                if try_replay_idem(store, compiled.spec.id, req.project_id, req.instance_id, req.idempotency_key, req_hash)? is .Some(rep) {
                     return rep
                 }
                 fail e
             },
         }
         if !store.save_idempotency_if_absent(req.project_id, req.instance_id, req.idempotency_key, step.idem) {
-            if try_replay_idem(store, req.project_id, req.instance_id, req.idempotency_key, req_hash)? is .Some(rep) {
+            if try_replay_idem(store, compiled.spec.id, req.project_id, req.instance_id, req.idempotency_key, req_hash)? is .Some(rep) {
                 return rep
             }
             fail wf_error(
@@ -421,7 +427,7 @@ priv fn transition_in_tx(
     for ob in settled.outbox {
         settled_ids.push(ob.id.clone())
     }
-    let step = evaluate_transition_validated(compiled, settled.instance, req, settled_ids.view_of(), clean_note, clean_patch)?
+    let step = evaluate_transition_validated(compiled, settled.instance, req, settled_ids.view_of(), clean_note, clean_patch, req_hash)?
     store.save_idempotency(req.project_id, req.instance_id, req.idempotency_key, step.idem)
     commit_transition_step(mut store, req, move step, settled.instance.rev, move settled.outbox, settled.settled_count)?
 }
@@ -434,8 +440,9 @@ pub fn transition_workflow(
     validate_transition_request_inputs(req)?
     let clean_note = assert_safe_note(req.note)?
     let clean_patch = assert_safe_metadata(req.metadata_patch)?
+    let req_hash = transition_request_hash_clean(compiled.spec.id, req, clean_note, clean_patch)
     store.begin_tx()
-    match try transition_in_tx(compiled, mut store, req, clean_note, clean_patch) {
+    match try transition_in_tx(compiled, mut store, req, clean_note, clean_patch, req_hash) {
         .Ok(res) => {
             store.commit_tx()
             res
@@ -451,8 +458,10 @@ priv fn hold_in_tx(
     compiled: CompiledWorkflow,
     mut store: MemoryWorkflowStore,
     req: HoldRequest,
+    clean_reason: Option<str>,
+    req_hash: str,
 ) -> WorkflowInstance fails { WorkflowError } {
-    let req_hash = hold_request_hash(req)
+    let loaded = load_instance_for_wf(compiled, store, req.project_id, req.instance_id)?
     if store.get_idempotency(req.project_id, req.instance_id, req.idempotency_key) is .Some(prev) {
         if !prev.request_hash.is_empty() && prev.request_hash != req_hash {
             fail wf_error(
@@ -463,12 +472,14 @@ priv fn hold_in_tx(
                 "Use a fresh idempotency_key.",
             )
         }
-        if store.get_instance(req.project_id, req.instance_id) is .Some(existing) {
-            return existing
-        }
+        return loaded
     }
-    let current = load_instance_for_wf(compiled, store, req.project_id, req.instance_id)?
-    let computed = evaluate_hold(compiled, current, req)?
+    let current = if req.hold && needs_mem_clock_settlement(compiled, loaded, req.now_ms) {
+        settle_in_tx(compiled, mut store, loaded, req.now_ms)?.instance
+    } else {
+        loaded
+    }
+    let computed = evaluate_hold_validated(compiled, current, req, clean_reason, req_hash)?
     if !store.update_instance_cas(computed.instance, current.rev) {
         fail wf_error(
             .StaleRevision,
@@ -488,9 +499,10 @@ pub fn set_workflow_hold(
     mut store: MemoryWorkflowStore,
     req: HoldRequest,
 ) -> WorkflowInstance fails { WorkflowError } {
-    let _ = validate_hold_request_inputs(req)?
+    let clean_reason = validate_hold_request_inputs(req)?
+    let req_hash = hold_request_hash_clean(compiled.spec.id, req, clean_reason)
     store.begin_tx()
-    match try hold_in_tx(compiled, mut store, req) {
+    match try hold_in_tx(compiled, mut store, req, clean_reason, req_hash) {
         .Ok(inst) => {
             store.commit_tx()
             inst
@@ -535,6 +547,9 @@ pub fn sweep_overdue_workflows(
             },
             .Err(e) => {
                 store.rollback_tx()
+                if e.code == .StaleRevision {
+                    continue
+                }
                 fail e
             },
         }

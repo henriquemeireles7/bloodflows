@@ -102,51 +102,64 @@ priv fn render_bloodflows_config(out_dir: str, ns: str, installed: [str]) -> str
     out
 }
 
-priv fn extract_json_string_field(content: str, key: str) -> Option<str> {
-    let needle = "\"$key\":"
-    let idx_opt: Option<u64> = try content.find(needle)
-    let .Some(idx) = idx_opt else { return .None }
-    let pos = idx + needle.len()
-    while pos < content.len() && content.byte(pos) != 34u8 {
-        pos = pos + 1u64
-    }
-    if pos >= content.len() { return .None }
-    let start = pos + 1u64
-    let end = start
-    while end < content.len() && content.byte(end) != 34u8 {
-        end = end + 1u64
-    }
-    if end >= content.len() { return .None }
-    .Some(content[start..end].clone())
+priv struct ParsedBloodflowsConfig {
+    namespace_opt: Option<str>,
+    installed: Vec<str>,
 }
 
-priv fn extract_installed_ids(content: str) -> Vec<str> {
+priv fn parse_json_str_array(arr_cur: std.json.Cursor) -> Vec<str> {
     let out: Vec<str> = []
-    let needle = "\"installed\":"
-    let idx_opt: Option<u64> = try content.find(needle)
-    let .Some(idx) = idx_opt else { return out }
-    let pos = idx + needle.len()
-    while pos < content.len() && content.byte(pos) != 91u8 {
-        pos = pos + 1u64
+    let ok = try { arr_cur.kind()? is .Array } catch {
+        std.json.Bad { .. } => false
     }
-    if pos >= content.len() { return out }
-    pos = pos + 1u64
-    while pos < content.len() && content.byte(pos) != 93u8 {
-        if content.byte(pos) == 34u8 {
-            let start = pos + 1u64
-            let end = start
-            while end < content.len() && content.byte(end) != 34u8 {
-                end = end + 1u64
-            }
-            if end < content.len() && end > start {
-                out.push(content[start..end].clone())
-            }
-            pos = end + 1u64
-        } else {
-            pos = pos + 1u64
+    if !ok { return out }
+    let cur = arr_cur
+    loop {
+        let next = try { cur.next_elem()? } catch {
+            std.json.Bad { .. } => break
+        }
+        let .Some(el) = next else { break }
+        let s_opt: Option<str> = try { .Some(el.as_str()?) } catch {
+            std.json.Bad { .. } => .None
+        }
+        if s_opt is .Some(s) && !s.is_empty() {
+            out.push(s)
         }
     }
     out
+}
+
+priv fn parse_bloodflows_config(content: str) -> ParsedBloodflowsConfig {
+    let empty = ParsedBloodflowsConfig { namespace_opt: .None, installed: [] }
+    let trimmed = content.trim()
+    if trimmed.is_empty() {
+        return empty
+    }
+    let cur = std.json.Cursor.new(trimmed)
+    let is_obj = try { cur.kind()? is .Object } catch {
+        std.json.Bad { .. } => false
+    }
+    if !is_obj {
+        return empty
+    }
+    let ns_opt: Option<str> = .None
+    let installed: Vec<str> = []
+    loop {
+        let next = try { cur.next_field()? } catch {
+            std.json.Bad { .. } => break
+        }
+        let .Some(field) = next else { break }
+        let key = std.text.from_utf8_lossy(field.key_raw)
+        if key == "namespace" {
+            let s: Option<str> = try { .Some(field.value.as_str()?) } catch {
+                std.json.Bad { .. } => .None
+            }
+            ns_opt = s
+        } else if key == "installed" {
+            installed = parse_json_str_array(field.value)
+        }
+    }
+    ParsedBloodflowsConfig { namespace_opt: ns_opt, installed }
 }
 
 priv fn file_exists_quiet(path: str) -> bool needs { std.sys.Fs } {
@@ -163,18 +176,31 @@ priv fn write_text_file(path: str, content: str) -> Result<(), str> needs { std.
     }
 }
 
+priv fn is_ident_start_byte(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || b == 95u8
+}
+
+priv fn is_ident_cont_byte(b: u8) -> bool {
+    is_ident_start_byte(b) || (b >= 48u8 && b <= 57u8)
+}
+
 priv fn is_valid_namespace(ns: str) -> bool {
-    if ns.is_empty() { return false }
-    for i in 0u64..ns.len() {
+    let n = ns.len()
+    if n == 0u64 { return false }
+    let seg_start = true
+    for i in 0u64..n {
         let b = ns.byte(i)
-        let ok = (b >= 97u8 && b <= 122u8)
-            || (b >= 65u8 && b <= 90u8)
-            || (b >= 48u8 && b <= 57u8)
-            || b == 95u8
-            || b == 46u8
-        if !ok { return false }
+        if b == 46u8 {
+            if seg_start { return false }
+            seg_start = true
+        } else if seg_start {
+            if !is_ident_start_byte(b) { return false }
+            seg_start = false
+        } else if !is_ident_cont_byte(b) {
+            return false
+        }
     }
-    true
+    !seg_start
 }
 
 priv struct ScaffoldFlags {
@@ -211,6 +237,29 @@ priv fn parse_scaffold_flags(args: [str]) -> Result<ScaffoldFlags, str> {
     .Ok(ScaffoldFlags { out_dir, ns_opt, force, positionals })
 }
 
+priv fn write_scaffold_file_if_needed(
+    path: str,
+    content: str,
+    force: bool,
+    mut out: str,
+) -> Result<(), str> needs { std.sys.Fs } {
+    if force || !file_exists_quiet(path) {
+        write_text_file(path, content)?
+        out.push("wrote   $path\n")
+    } else {
+        out.push("exists  $path (pass --force to overwrite)\n")
+    }
+    .Ok(())
+}
+
+priv fn read_existing_config(cfg_path: str) -> ParsedBloodflowsConfig needs { std.sys.Fs } {
+    let txt_opt: Option<str> = try std.sys.Fs.read_text(cfg_path)
+    match txt_opt {
+        .Some(txt) => parse_bloodflows_config(txt),
+        .None => ParsedBloodflowsConfig { namespace_opt: .None, installed: [] },
+    }
+}
+
 pub fn cmd_init(args: [str]) -> CliOutput needs { std.sys.Fs } {
     let flags = match parse_scaffold_flags(args) {
         .Ok(f) => f,
@@ -218,29 +267,19 @@ pub fn cmd_init(args: [str]) -> CliOutput needs { std.sys.Fs } {
     }
     let ns = flags.ns_opt ?? "flows"
     if !is_valid_namespace(ns) {
-        return err_out("Invalid namespace \"$ns\". Use ASCII letters, digits, underscores, or dots.\n")
+        return err_out("Invalid namespace \"$ns\". Use dot-separated ASCII identifiers (e.g. my_app.flows).\n")
     }
-    match try std.sys.Fs.make_dir_all(flags.out_dir) {
-        .Ok(()) => {},
-        .Err(e) => return err_out("Failed to create directory ${flags.out_dir}: $e\n"),
+    if (try std.sys.Fs.make_dir_all(flags.out_dir)) is .Err(e) {
+        return err_out("Failed to create directory ${flags.out_dir}: $e\n")
     }
     let runtime_path = std.path.join(flags.out_dir, "flow_runtime.blood")
     let cfg_path = std.path.join(flags.out_dir, "bloodflows.json")
     let out = ""
-    if flags.force || !file_exists_quiet(runtime_path) {
-        if write_text_file(runtime_path, render_flow_runtime(ns)) is .Err(msg) {
-            return err_out("$msg\n")
-        }
-        out.push("wrote   $runtime_path\n")
-    } else {
-        out.push("exists  $runtime_path (pass --force to overwrite)\n")
+    if write_scaffold_file_if_needed(runtime_path, render_flow_runtime(ns), flags.force, mut out) is .Err(msg) {
+        return err_out("$msg\n")
     }
     let existing_installed: Vec<str> = if !flags.force && file_exists_quiet(cfg_path) {
-        let txt_opt: Option<str> = try std.sys.Fs.read_text(cfg_path)
-        match txt_opt {
-            .Some(txt) => extract_installed_ids(txt),
-            .None => [],
-        }
+        read_existing_config(cfg_path).installed
     } else {
         []
     }
@@ -279,6 +318,29 @@ priv fn resolve_requested_entries(ids: [str]) -> Result<Vec<CatalogEntry>, str> 
     .Ok(entries)
 }
 
+priv fn write_added_entries(
+    out_dir: str,
+    ns: str,
+    entries: [CatalogEntry],
+    force: bool,
+    mut installed: Vec<str>,
+    mut out: str,
+) -> Result<(), str> needs { std.sys.Fs } {
+    let runtime_path = std.path.join(out_dir, "flow_runtime.blood")
+    if force || !file_exists_quiet(runtime_path) {
+        write_text_file(runtime_path, render_flow_runtime(ns))?
+        out.push("wrote   $runtime_path\n")
+    }
+    for e in entries {
+        let wf_path = std.path.join(out_dir, "${e.mode_b_stem}.blood")
+        write_scaffold_file_if_needed(wf_path, render_workflow_file(ns, e), force, mut out)?
+        if !installed.contains(e.canonical_id) {
+            installed.push(e.canonical_id.clone())
+        }
+    }
+    .Ok(())
+}
+
 pub fn cmd_add(args: [str]) -> CliOutput needs { std.sys.Fs } {
     let flags = match parse_scaffold_flags(args) {
         .Ok(f) => f,
@@ -292,41 +354,18 @@ pub fn cmd_add(args: [str]) -> CliOutput needs { std.sys.Fs } {
         .Err(msg) => return err_out(msg),
     }
     let cfg_path = std.path.join(flags.out_dir, "bloodflows.json")
-    let cfg_opt: Option<str> = try std.sys.Fs.read_text(cfg_path)
-    let existing_cfg = cfg_opt ?? ""
-    let ns = match flags.ns_opt {
-        .Some(v) => v,
-        .None => extract_json_string_field(existing_cfg, "namespace") ?? "flows",
-    }
+    let cfg = read_existing_config(cfg_path)
+    let ns = flags.ns_opt ?? (cfg.namespace_opt ?? "flows")
     if !is_valid_namespace(ns) {
         return err_out("Invalid namespace \"$ns\".\n")
     }
-    match try std.sys.Fs.make_dir_all(flags.out_dir) {
-        .Ok(()) => {},
-        .Err(e) => return err_out("Failed to create directory ${flags.out_dir}: $e\n"),
+    if (try std.sys.Fs.make_dir_all(flags.out_dir)) is .Err(e) {
+        return err_out("Failed to create directory ${flags.out_dir}: $e\n")
     }
     let out = ""
-    let runtime_path = std.path.join(flags.out_dir, "flow_runtime.blood")
-    if flags.force || !file_exists_quiet(runtime_path) {
-        if write_text_file(runtime_path, render_flow_runtime(ns)) is .Err(msg) {
-            return err_out("$msg\n")
-        }
-        out.push("wrote   $runtime_path\n")
-    }
-    let installed = extract_installed_ids(existing_cfg)
-    for e in entries {
-        let wf_path = std.path.join(flags.out_dir, "${e.mode_b_stem}.blood")
-        if flags.force || !file_exists_quiet(wf_path) {
-            if write_text_file(wf_path, render_workflow_file(ns, e)) is .Err(msg) {
-                return err_out("$msg\n")
-            }
-            out.push("wrote   $wf_path\n")
-        } else {
-            out.push("exists  $wf_path (pass --force to overwrite)\n")
-        }
-        if !installed.contains(e.canonical_id) {
-            installed.push(e.canonical_id.clone())
-        }
+    let installed = cfg.installed
+    if write_added_entries(flags.out_dir, ns, entries.view_of(), flags.force, mut installed, mut out) is .Err(msg) {
+        return err_out("$msg\n")
     }
     installed.sort_by { (a: str, b: str) -> Ordering => std.text.cmp(a, b) }
     let cfg_json = render_bloodflows_config(flags.out_dir, ns, installed.view_of())

@@ -139,9 +139,51 @@ pub fn cmd_list(args: [str]) -> CliOutput {
     ok_out(render_entries_output(filtered.view_of(), as_json))
 }
 
+priv fn cli_ascii_lower(s: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            buf.push_byte(b + 32u8)
+        } else {
+            buf.push_byte(b)
+        }
+    }
+    (try buf.to_str()).ok() ?? s.clone()
+}
+
+priv fn split_query_terms(lower: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = lower.len()
+    let i = 0u64
+    while i < n {
+        while i < n && (lower.byte(i) == 32u8 || lower.byte(i) == 9u8 || lower.byte(i) == 10u8 || lower.byte(i) == 13u8) {
+            i = i + 1u64
+        }
+        let start = i
+        while i < n && lower.byte(i) != 32u8 && lower.byte(i) != 9u8 && lower.byte(i) != 10u8 && lower.byte(i) != 13u8 {
+            i = i + 1u64
+        }
+        if i > start {
+            out.push(lower[start..i].clone())
+        }
+    }
+    out
+}
+
 priv fn matches_preset_query(query: str) -> bool {
-    let q = query.trim()
-    q.contains("explicit") || q.contains("pause") || q.contains("approval") || q.contains("zeny")
+    let lower = cli_ascii_lower(query.trim())
+    let terms = split_query_terms(lower)
+    if terms.is_empty() {
+        return false
+    }
+    let haystack = "07 approval:explicit approval:zeny-build approval explicit pause decisions_delivery realtime sign-off review"
+    for t in terms {
+        if !haystack.contains(t) {
+            return false
+        }
+    }
+    true
 }
 
 pub fn cmd_find(args: [str]) -> CliOutput {

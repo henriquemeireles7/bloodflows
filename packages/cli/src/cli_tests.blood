@@ -141,6 +141,34 @@ test "cli Mode B init and add scaffold valid Blood files into TempDir" {
         let bad_add = run_cli(["add", "does_not_exist", "--out", out_dir.clone()])
         assert bad_add.exit_code == 1u8
         assert bad_add.stderr.contains("Unknown workflow id")
+
+        // P0-6: generated runtime includes strict id checks, saturating math, hold role & money-gate guards
+        assert rt_txt.contains("flow_sat_add")
+        assert rt_txt.contains("flow_check_id")
+        assert rt_txt.contains("flow_is_hold_role")
+        assert rt_txt.contains("flow_compute_settled")
+    }
+}
+
+test "P2-5 strict namespace validation and case-insensitive multi-term preset search" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bf-cli-ns-")?
+        let root = td.path()
+        defer std.test.TempDir.close_quiet(move td)
+        let out_dir = std.path.join(root, "src/flows")
+
+        assert run_cli(["init", "--out", out_dir.clone(), "--namespace", ".bad"]).exit_code == 1u8
+        assert run_cli(["init", "--out", out_dir.clone(), "--namespace", "bad."]).exit_code == 1u8
+        assert run_cli(["init", "--out", out_dir.clone(), "--namespace", "a..b"]).exit_code == 1u8
+        assert run_cli(["init", "--out", out_dir.clone(), "--namespace", "1bad"]).exit_code == 1u8
+
+        let upper_preset = run_cli(["find", "EXPLICIT", "PAUSE"])
+        assert upper_preset.exit_code == 0u8
+        assert upper_preset.stdout.contains("approval:explicit")
+
+        let unrelated = run_cli(["find", "explicit", "nonexistent_term_xyz"])
+        assert unrelated.exit_code == 0u8
+        assert !unrelated.stdout.contains("approval:explicit")
     }
 }
 

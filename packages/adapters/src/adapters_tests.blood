@@ -248,7 +248,9 @@ test "sqlite WAL temp-DB persistence, reopen durability, rollback atomicity, pag
             assert loaded.metadata.lookup("stage") == .Some("review")
             assert loaded.actors_by_action.lookup("submit") == .Some("Alice")
 
-            // Idempotency replay survives restart
+            // Idempotency replay survives restart when payload matches
+            let replay_patch: Map<str, str> = Map.new()
+            replay_patch.insert("stage", "review")
             let .Ok(replayed) = try sqlite_transition_workflow(
                 compiled,
                 mut store,
@@ -262,9 +264,28 @@ test "sqlite WAL temp-DB persistence, reopen durability, rollback atomicity, pag
                     expected_rev: 1i64,
                     expected_version: .Some(1i64),
                     now_ms: 1200i64,
+                    metadata_patch: replay_patch,
                 },
             ) else { assert false; return }
             assert replayed.replayed && replayed.outbox_enqueued.len() == 1u64
+
+            // Replaying same idempotency_key with different metadata_patch fails with IdempotencyConflict
+            let bad_replay = try sqlite_transition_workflow(
+                compiled,
+                mut store,
+                bloodflows.core.TransitionRequest {
+                    instance_id: "wf-wal-1",
+                    project_id: "proj-wal",
+                    action: "submit",
+                    actor_id: "Alice",
+                    actor_role: "creator",
+                    idempotency_key: "s-1",
+                    expected_rev: 1i64,
+                    expected_version: .Some(1i64),
+                    now_ms: 1200i64,
+                },
+            )
+            assert is_wf_err_code(bad_replay, .IdempotencyConflict)
 
             // Create two more instances for keyset pagination and count_by_state
             let _ = try sqlite_create_workflow_instance(compiled, mut store, bloodflows.core.CreateInstanceRequest { id: "wf-wal-2", project_id: "proj-wal", actor_id: "Alice", actor_role: "creator", idempotency_key: "c-2", now_ms: 1050i64 })

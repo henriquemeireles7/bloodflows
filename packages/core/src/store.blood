@@ -23,6 +23,7 @@ priv enum UndoOp {
     DeleteInstance { key: str },
     PopEvent { key: str },
     DeleteEventList { key: str },
+    RestoreEventList { key: str, prev: Vec<WorkflowEvent> },
     RestoreIdem { key: str, prev: StoredIdempotency },
     DeleteIdem { key: str },
     RestoreOutbox { key: str, prev: WorkflowOutboxItem },
@@ -35,6 +36,7 @@ pub struct MemoryWorkflowStore {
     idempotency: Map<str, StoredIdempotency>,
     outbox: Map<str, WorkflowOutboxItem>,
     tx_depth: u64,
+    tx_savepoints: Vec<u64>,
     undo_log: Vec<UndoOp>,
 }
 
@@ -66,6 +68,7 @@ pub fn MemoryWorkflowStore.new() -> MemoryWorkflowStore {
         idempotency: Map.new(),
         outbox: Map.new(),
         tx_depth: 0u64,
+        tx_savepoints: [],
         undo_log: [],
     }
 }
@@ -73,7 +76,9 @@ pub fn MemoryWorkflowStore.new() -> MemoryWorkflowStore {
 pub fn MemoryWorkflowStore.begin_tx(mut s: MemoryWorkflowStore) {
     if s.tx_depth == 0u64 {
         s.undo_log.clear()
+        s.tx_savepoints.clear()
     }
+    s.tx_savepoints.push(s.undo_log.len())
     s.tx_depth = s.tx_depth + 1u64
 }
 
@@ -81,9 +86,11 @@ pub fn MemoryWorkflowStore.commit_tx(mut s: MemoryWorkflowStore) {
     if s.tx_depth == 0u64 {
         return
     }
+    let _ = try s.tx_savepoints.pop()
     s.tx_depth = s.tx_depth - 1u64
     if s.tx_depth == 0u64 {
         s.undo_log.clear()
+        s.tx_savepoints.clear()
     }
 }
 
@@ -105,6 +112,9 @@ priv fn apply_undo_op(mut s: MemoryWorkflowStore, move op: UndoOp) {
         .DeleteEventList { key } => {
             let _ = s.events.remove(key)
         },
+        .RestoreEventList { key, prev } => {
+            s.events.insert(move key, move prev)
+        },
         .RestoreIdem { key, prev } => {
             s.idempotency.insert(move key, move prev)
         },
@@ -124,11 +134,12 @@ pub fn MemoryWorkflowStore.rollback_tx(mut s: MemoryWorkflowStore) {
     if s.tx_depth == 0u64 {
         return
     }
-    s.tx_depth = s.tx_depth - 1u64
-    if s.tx_depth > 0u64 {
-        return
+    let target_len = match try s.tx_savepoints.pop() {
+        .Ok(sp) => sp,
+        .Err(_) => 0u64,
     }
-    while !s.undo_log.is_empty() {
+    s.tx_depth = s.tx_depth - 1u64
+    while s.undo_log.len() > target_len {
         match try s.undo_log.pop() {
             .Ok(op) => apply_undo_op(mut s, move op),
             .Err(_) => break,
@@ -194,8 +205,13 @@ priv fn matches_instance_query(inst: WorkflowInstance, query: ListInstancesQuery
             return false
         }
         if inst.updated_at == cur_at {
-            if query.cursor_id is .Some(cid) && std.text.cmp(inst.id, cid) != .Greater {
-                return false
+            match query.cursor_id {
+                .Some(cid) => {
+                    if std.text.cmp(inst.id, cid) != .Greater {
+                        return false
+                    }
+                },
+                .None => return false,
             }
         }
     }
@@ -531,6 +547,9 @@ pub fn MemoryWorkflowStore.archive_closed_events(
             removed = removed + (list.len() - 1u64)
             let last = list[list.len() - 1u64].clone()
             let kept: Vec<WorkflowEvent> = [move last]
+            if s.tx_depth > 0u64 {
+                s.undo_log.push(.RestoreEventList { key: ek.clone(), prev: list })
+            }
             s.events.insert(move ek, move kept)
         }
     }
@@ -582,8 +601,9 @@ pub fn WorkflowRateLimiter.check(
     bucket_key: str,
     now_ms: i64,
 ) fails { WorkflowError } {
+    assert_valid_timestamp(now_ms)?
     let key = make_pair_key(project_id, bucket_key)
-    let cutoff = now_ms - rl.window_ms
+    let cutoff = sat_sub_i64(now_ms, rl.window_ms)
     let kept: Vec<i64> = []
     if rl.buckets.lookup(key) is .Some(prev) {
         for ts in prev {

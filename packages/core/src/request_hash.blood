@@ -1,0 +1,119 @@
+namespace bloodflows.core
+
+priv fn trim_opt_str(val: Option<str>) -> Option<str> {
+    let .Some(raw) = val else { return .None }
+    let t = raw.trim()
+    if t.is_empty() { .None } else { .Some(t) }
+}
+
+priv fn push_u64_bytes(mut buf: std.bytes.Bytes, n: u64) {
+    if n < 10u64 {
+        buf.push_byte(48u8 + n.to_u8())
+        return
+    }
+    if n < 100u64 {
+        buf.push_byte(48u8 + (n / 10u64).to_u8())
+        buf.push_byte(48u8 + (n % 10u64).to_u8())
+        return
+    }
+    buf.push_bytes(std.bytes.of_str("$n"))
+}
+
+priv fn push_len_bytes(mut buf: std.bytes.Bytes, val: str) {
+    push_u64_bytes(mut buf, val.len())
+    buf.push_byte(58u8)
+    buf.push_bytes(std.bytes.of_str(val))
+    buf.push_byte(59u8)
+}
+
+priv fn push_i64_ver_bytes(mut buf: std.bytes.Bytes, ver: Option<i64>) {
+    buf.push_byte(118u8)
+    match ver {
+        .Some(v) => {
+            if v >= 0i64 && v < 100i64 {
+                push_u64_bytes(mut buf, v.to_u64())
+            } else {
+                buf.push_bytes(std.bytes.of_str("$v"))
+            }
+        },
+        .None => buf.push_byte(45u8),
+    }
+    buf.push_byte(59u8)
+}
+
+pub fn create_request_hash_clean(
+    workflow_id: str,
+    req: CreateInstanceRequest,
+    clean_note: Option<str>,
+    clean_meta: Map<str, str>,
+) -> str {
+    let note_s = clean_note ?? ""
+    let meta_s = canonical_map_json(clean_meta)
+    let cap = 24u64 + workflow_id.len() + req.actor_id.len() + req.actor_role.len() + note_s.len() + meta_s.len()
+    let buf = std.bytes.Bytes.with_capacity(cap)
+    buf.push_byte(99u8)
+    buf.push_byte(59u8)
+    push_len_bytes(mut buf, workflow_id)
+    push_len_bytes(mut buf, req.actor_id)
+    push_len_bytes(mut buf, req.actor_role)
+    buf.push_byte(if req.is_test_mode { 49u8 } else { 48u8 })
+    buf.push_byte(59u8)
+    push_len_bytes(mut buf, note_s)
+    push_len_bytes(mut buf, meta_s)
+    (try buf.to_str()).ok() ?? ""
+}
+
+pub fn create_request_hash(req: CreateInstanceRequest) -> str {
+    create_request_hash_clean("", req, trim_opt_str(req.note), req.metadata)
+}
+
+pub fn transition_request_hash_clean(
+    workflow_id: str,
+    req: TransitionRequest,
+    clean_note: Option<str>,
+    clean_patch: Map<str, str>,
+) -> str {
+    let note_s = clean_note ?? ""
+    let patch_s = canonical_map_json(clean_patch)
+    let cap = 32u64 + workflow_id.len() + req.action.len() + req.actor_id.len() + req.actor_role.len() + note_s.len() + patch_s.len()
+    let buf = std.bytes.Bytes.with_capacity(cap)
+    buf.push_byte(116u8)
+    buf.push_byte(59u8)
+    push_len_bytes(mut buf, workflow_id)
+    push_len_bytes(mut buf, req.action)
+    push_len_bytes(mut buf, req.actor_id)
+    push_len_bytes(mut buf, req.actor_role)
+    buf.push_byte(if req.money_approved { 49u8 } else { 48u8 })
+    buf.push_byte(59u8)
+    push_i64_ver_bytes(mut buf, req.expected_version)
+    push_len_bytes(mut buf, note_s)
+    push_len_bytes(mut buf, patch_s)
+    (try buf.to_str()).ok() ?? ""
+}
+
+pub fn transition_request_hash(req: TransitionRequest) -> str {
+    transition_request_hash_clean("", req, trim_opt_str(req.note), req.metadata_patch)
+}
+
+pub fn hold_request_hash_clean(
+    workflow_id: str,
+    req: HoldRequest,
+    clean_reason: Option<str>,
+) -> str {
+    let reason_s = clean_reason ?? ""
+    let cap = 24u64 + workflow_id.len() + req.actor_id.len() + req.actor_role.len() + reason_s.len()
+    let buf = std.bytes.Bytes.with_capacity(cap)
+    buf.push_byte(104u8)
+    buf.push_byte(59u8)
+    push_len_bytes(mut buf, workflow_id)
+    buf.push_byte(if req.hold { 49u8 } else { 48u8 })
+    buf.push_byte(59u8)
+    push_len_bytes(mut buf, req.actor_id)
+    push_len_bytes(mut buf, req.actor_role)
+    push_len_bytes(mut buf, reason_s)
+    (try buf.to_str()).ok() ?? ""
+}
+
+pub fn hold_request_hash(req: HoldRequest) -> str {
+    hold_request_hash_clean("", req, trim_opt_str(req.reason))
+}

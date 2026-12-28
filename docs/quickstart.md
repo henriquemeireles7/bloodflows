@@ -90,7 +90,6 @@ Package {
     grants: [
         Grant { via: ["bloodflows.adapters", "bloodkit.sqlite"], caps: [.Fs, .Clock, .Random, .Stdio] }
         Grant { via: ["bloodflows.adapters", "bloodkit.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] }
-        Grant { via: ["bloodflows.adapters", "bsqlite"], caps: [.Clock, .Fs, .Stdio] }
     ]
 }
 ```
@@ -163,7 +162,7 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
             0u8
         }
         .Err(err) => {
-            let _ = try std.sys.Stdio.write_err(std.bytes.of_str("error=${bloodflows.core.error_code_key(err.code)}: ${err.violation}\n"))
+            let _ = try std.sys.Stdio.write_err_bytes(std.bytes.of_str("error=${bloodflows.core.error_code_key(err.code)}: ${err.violation}\n"))
             1u8
         }
     }
@@ -186,58 +185,64 @@ state=accepted rev=3 outbox=1
 
 ---
 
-## Mode B: Selective Copy / Scaffold CLI (Full Local Ownership)
+## Mode B: Selective Copy / Scaffold CLI (Zero-Dependency Local Ownership)
 
-If you want to own and modify blueprint definitions directly in your repository without pulling the full 30-workflow catalog, scaffold only the workflows you need into your app source tree (shadcn-style). You still depend on `bloodflows.core` (`caps: []`) for the engine and formal checker, while each workflow lives as editable `.blood` code in your repo.
+If you want to own and modify blueprint definitions directly in your repository with **zero external dependencies (`deps: []`)**, scaffold only the workflows you need into your app source tree (shadcn-style). `bloodflows init` and `bloodflows add` emit a self-contained `flow_runtime.blood` engine plus editable `<id>.blood` workflow specs directly inside your namespace.
 
 ### 1. Browse the Catalog
 
 ```bash
 bloodflows list
+bloodflows find money refund
 ```
 
 ### 2. Initialize Local Flows Directory
 
 ```bash
-bloodflows init --out ./src/flows
+bloodflows init --out ./src/flows --namespace my_app.flows
 ```
 
 ### 3. Add Specific Workflows
 
 ```bash
-bloodflows add quotation refund --out ./src/flows
+bloodflows add quotation refund approval:explicit --out ./src/flows
 ```
 
-This generates clean, self-contained Blood source files inside your app:
+This generates clean, zero-dependency (`deps: []`) Blood source files inside your app:
 
 ```text
 src/flows/
-├── flows.blood       # local registry helper & compile_all() wrapper
-├── quotation.blood   # WorkflowSpec for quotation (editable)
-└── refund.blood      # WorkflowSpec for refund (editable, money_gated: true)
+├── bloodflows.json          # tracks out_dir, namespace, and installed blueprint IDs
+├── flow_runtime.blood       # self-contained zero-dep FlowStore & transition engine
+├── quotation.blood          # quotation_spec() -> FlowSpec (editable, money_gated: true)
+├── refund.blood             # refund_spec() -> FlowSpec (editable, money_gated: true)
+└── approval_explicit.blood  # approval_explicit_spec() -> FlowSpec (editable)
 ```
 
 ### 4. Customize Directly in Your App
 
-Open `./src/flows/refund.blood` and tailor states, roles, deadlines, or money-gate rules directly:
+Open `./src/flows/refund.blood` and tailor states, roles, deadlines, or money-gate rules directly — your app's `package.blood` needs `deps: []`:
 
 ```blood
 // Example edits inside your local ./src/flows/refund.blood:
 // 1. Add a finance_lead role alongside founder:
-//    roles: ["customer", "support", "finance_lead", "founder", "system"]
+//    roles: ["customer", "support", "finance_lead", "founder", "system"],
 // 2. Keep fail-closed human money approval on disbursement:
-//    policy: bloodflows.core.WorkflowPolicy {
+//    policy: FlowPolicy {
 //        requires_explicit_approval: true,
-//        on_timeout: .None,
 //        allow_self_approval: false,
 //        freeze_on_payment_hold: true,
 //        money_gated: true,
-//    }
-// 3. Re-prove all 9 formal safety theorems in a unit test:
-//    assert bloodflows.core.formally_verify_workflow(refund_workflow(), 25000u64).ok
+//        max_revisions: .None,
+//        max_retries: .None,
+//        require_version_match: false,
+//    },
+// 3. Execute directly with flow_runtime.blood:
+//    let store = FlowStore.new()
+//    let created = create_instance(refund_spec(), mut store, req)?
 ```
 
-Whenever you edit a scaffolded blueprint, call `bloodflows.core.formally_verify_workflow(spec, 25000u64)` in `blood test` to prove you did not introduce deadlocks, unreachable states, clock-bypassed approvals, or separation-of-duties gaps.
+If you also use Mode A (`bloodflows.core`), you can re-prove all 9 formal safety theorems on customized specs via `bloodflows.core.formally_verify_workflow(spec, 25000u64)` in `blood test`.
 
 ---
 
@@ -246,11 +251,13 @@ Whenever you edit a scaffolded blueprint, call `bloodflows.core.formally_verify_
 | Command | What It Does |
 | --- | --- |
 | `bloodflows list` | Lists all 30 canonical blueprints + `approval:explicit` preset with group, risk family, and money-gate flag. |
-| `bloodflows find <query>` | Multi-term O(1)-indexed search across IDs, names, categories, states, and summaries (e.g., `bloodflows find refund money`). |
+| `bloodflows find <query...>` | Multi-term trigram-indexed search across IDs, names, categories, states, and summaries (e.g., `bloodflows find refund money`). |
 | `bloodflows formal --all` | Runs the bounded BFS formal safety checker (all 9 theorems) across every blueprint and prints configuration/transition counts. |
 | `bloodflows verify --all` | Runs formal verification plus the 8-class chaos/failure test suite in memory on all 30 blueprints + preset. |
-| `bloodflows verify --all --sqlite` | Runs the full 8-class verification suite against a live WAL-mode `SqliteWorkflowStore` (`bsqlite` + `bloodkit.sqlite`). |
-| `bloodflows doctor` | Checks Blood toolchain version (`0.0.23`), catalog integrity, formal proofs, and `registry.json` consistency. |
+| `bloodflows verify --all --sqlite` | Runs the full 8-class verification suite against a live `SqliteWorkflowStore` (`bsqlite` + `bloodkit.sqlite`). |
+| `bloodflows doctor` | Runs live engine lifecycle, fail-closed money gate, SQLite round-trip, formal BFS (31/31), and `registry.json` self-checks. |
+| `bloodflows bench --runs 7` | Runs the reproducible 6-workload median latency benchmark suite (warmup=1). |
+| `bloodflows registry` | Prints deterministic `bloodflows.registry.v1` JSON for tooling and Mode B discovery. |
 
 ---
 

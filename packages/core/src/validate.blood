@@ -1,5 +1,61 @@
 namespace bloodflows.core
 
+pub fn sat_add_i64(a: i64, b: i64) -> i64 {
+    if b > 0i64 && a > std.i64.MAX - b {
+        return std.i64.MAX
+    }
+    if b < 0i64 && a < std.i64.MIN - b {
+        return std.i64.MIN
+    }
+    a + b
+}
+
+pub fn sat_sub_i64(a: i64, b: i64) -> i64 {
+    if b < 0i64 && a > std.i64.MAX + b {
+        return std.i64.MAX
+    }
+    if b > 0i64 && a < std.i64.MIN + b {
+        return std.i64.MIN
+    }
+    a - b
+}
+
+priv fn sat_mul_i64_pos_a(a: i64, b: i64) -> i64 {
+    if b > 0i64 {
+        if a > std.i64.MAX / b {
+            return std.i64.MAX
+        }
+        return a * b
+    }
+    if b < std.i64.MIN / a {
+        return std.i64.MIN
+    }
+    a * b
+}
+
+priv fn sat_mul_i64_neg_a(a: i64, b: i64) -> i64 {
+    if b > 0i64 {
+        if a < std.i64.MIN / b {
+            return std.i64.MIN
+        }
+        return a * b
+    }
+    if a == std.i64.MIN || b < std.i64.MAX / a {
+        return std.i64.MAX
+    }
+    a * b
+}
+
+pub fn sat_mul_i64(a: i64, b: i64) -> i64 {
+    if a == 0i64 || b == 0i64 {
+        return 0i64
+    }
+    if a > 0i64 {
+        return sat_mul_i64_pos_a(a, b)
+    }
+    sat_mul_i64_neg_a(a, b)
+}
+
 priv fn is_ascii_lower(b: u8) -> bool {
     b >= 97u8 && b <= 122u8
 }
@@ -128,6 +184,40 @@ pub fn assert_valid_identifier(field: str, value: str, max_len: u64) fails { Wor
     }
 }
 
+pub fn assert_valid_action(value: str) fails { WorkflowError } {
+    let n = value.len()
+    if n == 0u64 || n > MAX_ACTOR_ID_LENGTH {
+        fail wf_error(
+            .InvalidInput,
+            400u16,
+            "Invalid action",
+            "action must be a non-empty safe identifier up to $MAX_ACTOR_ID_LENGTH characters.",
+            "Provide a valid action name without control characters or whitespace.",
+        )
+    }
+    let first = value.byte(0u64)
+    if !is_ascii_alnum(first) && first != 95u8 {
+        fail wf_error(
+            .InvalidInput,
+            400u16,
+            "Invalid action",
+            "action must be a non-empty safe identifier up to $MAX_ACTOR_ID_LENGTH characters.",
+            "Provide a valid action name without control characters or whitespace.",
+        )
+    }
+    for i in 1u64..n {
+        if !is_safe_id_tail_byte(value.byte(i)) {
+            fail wf_error(
+                .InvalidInput,
+                400u16,
+                "Invalid action",
+                "action must be a non-empty safe identifier up to $MAX_ACTOR_ID_LENGTH characters.",
+                "Provide a valid action name without control characters or whitespace.",
+            )
+        }
+    }
+}
+
 pub fn assert_valid_timestamp(now_ms: i64) fails { WorkflowError } {
     if now_ms < 0i64 {
         fail wf_error(
@@ -152,6 +242,15 @@ priv fn has_secret_token_marker(lower: str) -> bool {
         "ghs_",
         "ghr_",
         "-----begin",
+        "bearer ",
+        "whsec_",
+        "github_pat_",
+        "sk-proj-",
+        "sk-ant-",
+        "xoxb-",
+        "xoxp-",
+        "xoxa-",
+        "private_key",
     ]
     for m in markers {
         if lower.contains(m) {
@@ -161,22 +260,74 @@ priv fn has_secret_token_marker(lower: str) -> bool {
     false
 }
 
+priv fn has_jwt_pattern(text: str) -> bool {
+    let n = text.len()
+    if n < 5u64 {
+        return false
+    }
+    for i in 0u64..(n - 3u64) {
+        if text.byte(i) == 101u8 && text.byte(i + 1u64) == 121u8 && text.byte(i + 2u64) == 74u8 {
+            let j = i + 3u64
+            while j < n {
+                let b = text.byte(j)
+                if b == 46u8 {
+                    return true
+                }
+                if !is_ascii_alnum(b) && b != 95u8 && b != 45u8 {
+                    break
+                }
+                j = j + 1u64
+            }
+        }
+    }
+    false
+}
+
+priv fn has_case_sensitive_secret_marker(text: str) -> bool {
+    if text.contains("AKIA") || text.contains("ASIA") || text.contains("AIza") {
+        return true
+    }
+    has_jwt_pattern(text)
+}
+
+priv fn match_kv_label_at(lower: str, start: u64, label: str) -> bool {
+    let ln = label.len()
+    let n = lower.len()
+    if start + ln >= n {
+        return false
+    }
+    for k in 0u64..ln {
+        if lower.byte(start + k) != label.byte(k) {
+            return false
+        }
+    }
+    let pos = start + ln
+    while pos < n && (lower.byte(pos) == 32u8 || lower.byte(pos) == 9u8) {
+        pos = pos + 1u64
+    }
+    pos < n && (lower.byte(pos) == 61u8 || lower.byte(pos) == 58u8)
+}
+
 priv fn has_secret_kv_marker(lower: str) -> bool {
-    let markers: Vec<str> = [
-        "password=",
-        "password:",
-        "secret=",
-        "secret:",
-        "api_key=",
-        "api_key:",
-        "api-key=",
-        "api-key:",
-        "token=",
-        "token:",
+    let labels: Vec<str> = [
+        "password",
+        "passwd",
+        "secret",
+        "api_key",
+        "api-key",
+        "token",
     ]
-    for m in markers {
-        if lower.contains(m) {
-            return true
+    let n = lower.len()
+    for lbl in labels {
+        let ln = lbl.len()
+        if n <= ln {
+            continue
+        }
+        let first_b = lbl.byte(0u64)
+        for i in 0u64..(n - ln) {
+            if lower.byte(i) == first_b && match_kv_label_at(lower, i, lbl) {
+                return true
+            }
         }
     }
     false
@@ -219,9 +370,41 @@ priv fn has_ssn_pattern(s: str) -> bool {
     false
 }
 
+priv fn is_4_digits(s: str, i: u64) -> bool {
+    is_ascii_digit(s.byte(i))
+        && is_ascii_digit(s.byte(i + 1u64))
+        && is_ascii_digit(s.byte(i + 2u64))
+        && is_ascii_digit(s.byte(i + 3u64))
+}
+
+priv fn is_grouped_card_at(s: str, i: u64) -> bool {
+    let n = s.len()
+    if i + 19u64 > n {
+        return false
+    }
+    if i > 0u64 && is_ascii_digit(s.byte(i - 1u64)) {
+        return false
+    }
+    if i + 19u64 < n && is_ascii_digit(s.byte(i + 19u64)) {
+        return false
+    }
+    let sep = s.byte(i + 4u64)
+    if sep != 45u8 && sep != 32u8 {
+        return false
+    }
+    if s.byte(i + 9u64) != sep || s.byte(i + 14u64) != sep {
+        return false
+    }
+    is_4_digits(s, i)
+        && is_4_digits(s, i + 5u64)
+        && is_4_digits(s, i + 10u64)
+        && is_4_digits(s, i + 15u64)
+}
+
 priv fn has_card_digit_run(s: str) -> bool {
+    let n = s.len()
     let run = 0u64
-    for i in 0u64..s.len() {
+    for i in 0u64..n {
         if is_ascii_digit(s.byte(i)) {
             run = run + 1u64
             if run >= 16u64 {
@@ -229,6 +412,14 @@ priv fn has_card_digit_run(s: str) -> bool {
             }
         } else {
             run = 0u64
+        }
+    }
+    if n < 19u64 {
+        return false
+    }
+    for i in 0u64..=(n - 19u64) {
+        if is_grouped_card_at(s, i) {
+            return true
         }
     }
     false
@@ -286,6 +477,9 @@ priv fn has_email_pattern(s: str) -> bool {
 }
 
 pub fn contains_pii_or_secret(text: str) -> bool {
+    if has_case_sensitive_secret_marker(text) {
+        return true
+    }
     let lower = ascii_lower_str(text)
     if has_secret_token_marker(lower) || has_secret_kv_marker(lower) {
         return true

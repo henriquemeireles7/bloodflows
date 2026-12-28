@@ -325,7 +325,7 @@ test "money workflows fail closed at runtime without explicit human money approv
         now_ms: 1005i64,
         money_approved: true,
     }
-    assert_err_code(try bloodflows.core.transition_workflow(c_order, mut store, sys_order), .MoneyGateBlocked)
+    assert_err_code(try bloodflows.core.transition_workflow(c_order, mut store, sys_order), .RoleForbidden)
     let _ = assert_money_gate_enforced(c_order, mut store, "o1", "mark_paid", "fin-1", "finance", 1i64, .None, 1010i64, "paid")
 
     let .Ok(c_pay) = try bloodflows.core.compile_workflow(payment_workflow()) else { assert false; return }

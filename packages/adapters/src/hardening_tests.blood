@@ -1,0 +1,125 @@
+namespace bloodflows.adapters
+
+test "adapters hardening: P0-1 ui sat_sub, P0-5 cross-workflow sqlite replay, P1-5 atomic DLQ requeue, P1-6 fail-closed mode & cursor" {
+    provide { std.sys.Host } {
+        let spec_a = test_money_approval_spec()
+        let spec_b = bloodflows.core.WorkflowSpec { id: "other_wf", ..spec_a.clone() }
+        let .Ok(ca) = try bloodflows.core.compile_workflow(spec_a) else { assert false; return }
+        let .Ok(cb) = try bloodflows.core.compile_workflow(spec_b) else { assert false; return }
+
+        // P0-1: UI adapter remaining_ms does not overflow on extreme due_at / now_ms
+        let extreme_inst = bloodflows.core.WorkflowInstance {
+            id: "ex-1",
+            project_id: "proj-ui",
+            workflow_id: "payout_approval",
+            state: "in_review",
+            rev: 2i64,
+            version: 2i64,
+            revisions_used: 0i64,
+            retries_used: 0i64,
+            due_at: .Some(std.i64.MAX),
+            held_at: .None,
+            hold_reason: .None,
+            is_test_mode: false,
+            actors_by_action: Map.new(),
+            metadata: Map.new(),
+            created_at: 0i64,
+            updated_at: 0i64,
+        }
+        let panel = to_approval_panel_model(ca, extreme_inst, "Bob", "approver", -100i64)
+        assert panel.remaining_ms == .Some(std.i64.MAX)
+
+        let .Ok(store) = move try SqliteWorkflowStore.open_memory() else { assert false; return }
+        defer SqliteWorkflowStore.close(move store)
+
+        let c_req = bloodflows.core.CreateInstanceRequest {
+            id: "sql-h1",
+            project_id: "proj-h",
+            actor_id: "Alice",
+            actor_role: "creator",
+            idempotency_key: "hc-1",
+            now_ms: 1000i64,
+        }
+        assert (try sqlite_create_workflow_instance(ca, mut store, c_req.clone())).is_ok()
+
+        // P0-5: cross-workflow replay blocked with 404 NotFound on SQLite
+        assert is_wf_err_code(try sqlite_create_workflow_instance(cb, mut store, c_req), .NotFound)
+
+        // P1-2: double hold and unheld release rejected on SQLite
+        let h_rel = bloodflows.core.HoldRequest {
+            instance_id: "sql-h1",
+            project_id: "proj-h",
+            actor_id: "fin-1",
+            actor_role: "finance",
+            idempotency_key: "hr-0",
+            expected_rev: 1i64,
+            hold: false,
+            now_ms: 1010i64,
+        }
+        assert is_wf_err_code(try sqlite_set_workflow_hold(ca, mut store, h_rel.clone()), .TransitionNotAllowed)
+        assert (try sqlite_set_workflow_hold(ca, mut store, bloodflows.core.HoldRequest { idempotency_key: "hr-1", hold: true, ..h_rel.clone() })).is_ok()
+        assert is_wf_err_code(
+            try sqlite_set_workflow_hold(ca, mut store, bloodflows.core.HoldRequest { idempotency_key: "hr-2", expected_rev: 2i64, hold: true, now_ms: 1020i64, ..h_rel.clone() }),
+            .PaymentHeld,
+        )
+        assert (try sqlite_set_workflow_hold(ca, mut store, bloodflows.core.HoldRequest { idempotency_key: "hr-3", expected_rev: 2i64, hold: false, now_ms: 1030i64, ..h_rel })).is_ok()
+
+        // P1-6: corrupted outbox mode column fails closed as test mode and triggers tamper detection
+        let sub = try sqlite_transition_workflow(ca, mut store, bloodflows.core.TransitionRequest {
+            instance_id: "sql-h1",
+            project_id: "proj-h",
+            action: "submit",
+            actor_id: "Alice",
+            actor_role: "creator",
+            idempotency_key: "hs-1",
+            expected_rev: 3i64,
+            expected_version: .Some(1i64),
+            now_ms: 1040i64,
+        })
+        let .Ok(sub_ok) = sub else { assert false; return }
+        let ob_id = sub_ok.outbox_enqueued[0u64].id.clone()
+        let corrupt_params: Vec<bsqlite.OwnedVal> = [
+            bloodkit.sqlite.sql_text("proj-h"),
+            bloodkit.sqlite.sql_text(ob_id.clone()),
+        ]
+        let _ = store.db.exec_params(
+            "UPDATE workflow_outbox SET mode = 'corrupt' WHERE project_id = ?1 AND id = ?2",
+            corrupt_params.view_of(),
+        )?
+        let ob_ids: Vec<str> = [ob_id.clone()]
+        let .Ok(obs) = try store.get_outbox_by_ids("proj-h", ob_ids.view_of()) else { assert false; return }
+        assert obs.len() == 1u64 && obs[0u64].is_test_mode
+        assert bloodflows.core.is_outbox_tampered(obs[0u64], "proj-h")
+
+        // P1-5: atomic conditional requeue returns None when status is not dead_letter
+        let .Ok(rq_none) = try requeue_dead_letter_sqlite(mut store, "proj-h", ob_id, 2000i64) else { assert false; return }
+        assert rq_none.is_none()
+
+        // P2-2: archive closed events on SQLite keeps idempotency replay safe
+        let _ = try sqlite_transition_workflow(ca, mut store, bloodflows.core.TransitionRequest {
+            instance_id: "sql-h1",
+            project_id: "proj-h",
+            action: "reject",
+            actor_id: "Bob",
+            actor_role: "approver",
+            idempotency_key: "hrej-1",
+            expected_rev: 4i64,
+            expected_version: .Some(2i64),
+            now_ms: 1050i64,
+        })
+        let .Ok(arch_n) = try store.archive_closed_events("proj-h", ["rejected"], 2000i64) else { assert false; return }
+        assert arch_n == 4u64
+        let .Ok(rep_arch) = try sqlite_transition_workflow(ca, mut store, bloodflows.core.TransitionRequest {
+            instance_id: "sql-h1",
+            project_id: "proj-h",
+            action: "submit",
+            actor_id: "Alice",
+            actor_role: "creator",
+            idempotency_key: "hs-1",
+            expected_rev: 3i64,
+            expected_version: .Some(1i64),
+            now_ms: 1060i64,
+        }) else { assert false; return }
+        assert rep_arch.replayed
+    }
+}
