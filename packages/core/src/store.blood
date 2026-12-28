@@ -96,8 +96,8 @@ priv fn apply_undo_op(mut s: MemoryWorkflowStore, move op: UndoOp) {
             let _ = s.instances.remove(key)
         },
         .PopEvent { key } => {
-            if s.events.lookup(key) is .Some(list) {
-                let mut_list = list
+            if s.events.remove(key) is .Some(list) {
+                let mut_list = move list
                 let _ = try mut_list.pop()
                 s.events.insert(move key, move mut_list)
             }
@@ -165,13 +165,16 @@ pub fn MemoryWorkflowStore.update_instance_cas(
     expected_rev: i64,
 ) -> bool {
     let k = mem_inst_key(inst.project_id, inst.id)
-    let .Some(cur) = s.instances.lookup(k) else { return false }
+    let .Some(cur) = s.instances.remove(k) else { return false }
     if cur.rev != expected_rev {
+        s.instances.insert(move k, move cur)
         return false
     }
-    s.instances.insert(k.clone(), inst.clone())
     if s.tx_depth > 0u64 {
+        s.instances.insert(k.clone(), inst.clone())
         s.undo_log.push(.RestoreInstance { key: move k, prev: move cur })
+    } else {
+        s.instances.insert(move k, inst.clone())
     }
     true
 }
@@ -286,18 +289,22 @@ pub fn MemoryWorkflowStore.append_event(
     event: WorkflowEvent,
 ) {
     let k = mem_inst_key(event.project_id, event.instance_id)
-    if s.events.lookup(k) is .Some(list) {
-        let updated = list
+    if s.events.remove(k) is .Some(list) {
+        let updated = move list
         updated.push(event.clone())
-        s.events.insert(k.clone(), move updated)
         if s.tx_depth > 0u64 {
+            s.events.insert(k.clone(), move updated)
             s.undo_log.push(.PopEvent { key: move k })
+        } else {
+            s.events.insert(move k, move updated)
         }
     } else {
         let fresh: Vec<WorkflowEvent> = [event.clone()]
-        s.events.insert(k.clone(), move fresh)
         if s.tx_depth > 0u64 {
+            s.events.insert(k.clone(), move fresh)
             s.undo_log.push(.DeleteEventList { key: move k })
+        } else {
+            s.events.insert(move k, move fresh)
         }
     }
 }
@@ -363,25 +370,49 @@ pub fn MemoryWorkflowStore.save_idempotency(
     result: StoredIdempotency,
 ) {
     let k = mem_idem_key(project_id, instance_id, idempotency_key)
-    let prev = s.idempotency.lookup(k)
-    s.idempotency.insert(k.clone(), result.clone())
     if s.tx_depth > 0u64 {
+        let prev = s.idempotency.remove(k)
+        s.idempotency.insert(k.clone(), result.clone())
         match prev {
             .Some(old) => s.undo_log.push(.RestoreIdem { key: move k, prev: move old }),
             .None => s.undo_log.push(.DeleteIdem { key: move k }),
         }
+    } else {
+        s.idempotency.insert(move k, result.clone())
     }
+}
+
+pub fn MemoryWorkflowStore.save_idempotency_if_absent(
+    mut s: MemoryWorkflowStore,
+    project_id: str,
+    instance_id: str,
+    idempotency_key: str,
+    result: StoredIdempotency,
+) -> bool {
+    let k = mem_idem_key(project_id, instance_id, idempotency_key)
+    if s.idempotency.contains(k) {
+        return false
+    }
+    if s.tx_depth > 0u64 {
+        s.idempotency.insert(k.clone(), result.clone())
+        s.undo_log.push(.DeleteIdem { key: move k })
+    } else {
+        s.idempotency.insert(move k, result.clone())
+    }
+    true
 }
 
 priv fn write_outbox_one(mut s: MemoryWorkflowStore, item: WorkflowOutboxItem) {
     let k = mem_inst_key(item.project_id, item.id)
-    let prev = s.outbox.lookup(k)
-    s.outbox.insert(k.clone(), item.clone())
     if s.tx_depth > 0u64 {
+        let prev = s.outbox.remove(k)
+        s.outbox.insert(k.clone(), item.clone())
         match prev {
             .Some(old) => s.undo_log.push(.RestoreOutbox { key: move k, prev: move old }),
             .None => s.undo_log.push(.DeleteOutbox { key: move k }),
         }
+    } else {
+        s.outbox.insert(move k, item.clone())
     }
 }
 

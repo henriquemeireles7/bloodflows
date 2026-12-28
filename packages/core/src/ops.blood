@@ -217,15 +217,27 @@ priv fn settle_in_tx(
     SettleOutcome { instance: current, settled_count: count, outbox }
 }
 
+priv fn needs_mem_clock_settlement(
+    compiled: CompiledWorkflow,
+    inst: WorkflowInstance,
+    now_ms: i64,
+) -> bool {
+    let .Some(due) = inst.due_at else { return false }
+    if now_ms < due {
+        return false
+    }
+    !(compiled.spec.policy.freeze_on_payment_hold && inst.held_at.is_some())
+}
+
 priv fn create_in_tx(
     mut store: MemoryWorkflowStore,
     req: CreateInstanceRequest,
-    computed: ComputedCreate,
+    move computed: ComputedCreate,
 ) -> TransitionResult fails { WorkflowError } {
-    if try_replay_idem(store, req.project_id, req.id, req.idempotency_key, computed.idem.request_hash)? is .Some(rep) {
-        return rep
-    }
     if !store.insert_instance(computed.instance) {
+        if try_replay_idem(store, req.project_id, req.id, req.idempotency_key, computed.idem.request_hash)? is .Some(rep) {
+            return rep
+        }
         fail wf_error(
             .AlreadyExists,
             409u16,
@@ -237,8 +249,8 @@ priv fn create_in_tx(
     store.append_event(computed.event)
     store.save_idempotency(req.project_id, req.id, req.idempotency_key, computed.idem)
     TransitionResult {
-        instance: computed.instance.clone(),
-        event: computed.event.clone(),
+        instance: move computed.instance,
+        event: move computed.event,
         outbox_enqueued: [],
         settled_count: 0u64,
         replayed: false,
@@ -252,7 +264,7 @@ pub fn create_workflow_instance(
 ) -> TransitionResult fails { WorkflowError } {
     let computed = evaluate_create(compiled, req)?
     store.begin_tx()
-    match try create_in_tx(mut store, req, computed) {
+    match try create_in_tx(mut store, req, move computed) {
         .Ok(res) => {
             store.commit_tx()
             res
@@ -322,32 +334,15 @@ priv fn load_instance_for_wf(
     loaded
 }
 
-priv fn transition_in_tx(
-    compiled: CompiledWorkflow,
+priv fn commit_transition_step(
     mut store: MemoryWorkflowStore,
     req: TransitionRequest,
+    move step: ComputedStep,
+    expected_rev: i64,
+    move settled_outbox: Vec<WorkflowOutboxItem>,
+    settled_count: u64,
 ) -> TransitionResult fails { WorkflowError } {
-    let req_hash = transition_request_hash(req)
-    if try_replay_idem(store, req.project_id, req.instance_id, req.idempotency_key, req_hash)? is .Some(rep) {
-        return rep
-    }
-    let loaded = load_instance_for_wf(compiled, store, req.project_id, req.instance_id)?
-    if req.now_ms < loaded.updated_at {
-        fail wf_error(
-            .ClockRegression,
-            409u16,
-            "Timestamp ${req.now_ms} predates updated_at ${loaded.updated_at}",
-            "Monotonic timestamps prevent backdating.",
-            "Pass a current epoch timestamp.",
-        )
-    }
-    let settled = settle_in_tx(compiled, mut store, loaded, req.now_ms)?
-    let settled_ids: Vec<str> = []
-    for ob in settled.outbox {
-        settled_ids.push(ob.id.clone())
-    }
-    let step = evaluate_transition(compiled, settled.instance, req, settled_ids.view_of())?
-    if !store.update_instance_cas(step.instance, settled.instance.rev) {
+    if !store.update_instance_cas(step.instance, expected_rev) {
         fail wf_error(
             .StaleRevision,
             409u16,
@@ -360,18 +355,75 @@ priv fn transition_in_tx(
     if !step.outbox.is_empty() {
         store.enqueue_outbox(step.outbox.view_of())
     }
-    let all_outbox = settled.outbox
+    let all_outbox = move settled_outbox
     for item in move step.outbox {
         all_outbox.push(move item)
     }
-    store.save_idempotency(req.project_id, req.instance_id, req.idempotency_key, step.idem)
     TransitionResult {
-        instance: step.instance,
-        event: step.event,
-        outbox_enqueued: all_outbox,
-        settled_count: settled.settled_count,
+        instance: move step.instance,
+        event: move step.event,
+        outbox_enqueued: move all_outbox,
+        settled_count,
         replayed: false,
     }
+}
+
+priv fn transition_in_tx(
+    compiled: CompiledWorkflow,
+    mut store: MemoryWorkflowStore,
+    req: TransitionRequest,
+    clean_note: Option<str>,
+    clean_patch: Map<str, str>,
+) -> TransitionResult fails { WorkflowError } {
+    let loaded = load_instance_for_wf(compiled, store, req.project_id, req.instance_id)?
+    let req_hash = transition_request_hash(req)
+    let has_clock = needs_mem_clock_settlement(compiled, loaded, req.now_ms)
+    if has_clock || req.now_ms < loaded.updated_at {
+        if try_replay_idem(store, req.project_id, req.instance_id, req.idempotency_key, req_hash)? is .Some(rep) {
+            return rep
+        }
+    }
+    if req.now_ms < loaded.updated_at {
+        fail wf_error(
+            .ClockRegression,
+            409u16,
+            "Timestamp ${req.now_ms} predates updated_at ${loaded.updated_at}",
+            "Monotonic timestamps prevent backdating.",
+            "Pass a current epoch timestamp.",
+        )
+    }
+    if !has_clock {
+        let step = match try evaluate_transition_validated(compiled, loaded, req, [], clean_note, clean_patch) {
+            .Ok(s) => move s,
+            .Err(e) => {
+                if try_replay_idem(store, req.project_id, req.instance_id, req.idempotency_key, req_hash)? is .Some(rep) {
+                    return rep
+                }
+                fail e
+            },
+        }
+        if !store.save_idempotency_if_absent(req.project_id, req.instance_id, req.idempotency_key, step.idem) {
+            if try_replay_idem(store, req.project_id, req.instance_id, req.idempotency_key, req_hash)? is .Some(rep) {
+                return rep
+            }
+            fail wf_error(
+                .IdempotencyConflict,
+                409u16,
+                "Idempotency key \"${req.idempotency_key}\" already exists",
+                "Duplicate idempotency key cannot be reused.",
+                "Generate a fresh idempotency_key for each distinct action.",
+            )
+        }
+        return commit_transition_step(mut store, req, move step, loaded.rev, [], 0u64)?
+    }
+    let settled = settle_in_tx(compiled, mut store, loaded, req.now_ms)?
+    let settled_ids: Vec<str> = []
+    for ob in settled.outbox {
+        settled_ids.push(ob.id.clone())
+    }
+    let step = evaluate_transition_validated(compiled, settled.instance, req, settled_ids.view_of(), clean_note, clean_patch)?
+    store.save_idempotency(req.project_id, req.instance_id, req.idempotency_key, step.idem)
+    commit_transition_step(mut store, req, move step, settled.instance.rev, move settled.outbox, settled.settled_count)?
 }
 
 pub fn transition_workflow(
@@ -380,10 +432,10 @@ pub fn transition_workflow(
     req: TransitionRequest,
 ) -> TransitionResult fails { WorkflowError } {
     validate_transition_request_inputs(req)?
-    let _ = assert_safe_note(req.note)?
-    let _ = assert_safe_metadata(req.metadata_patch)?
+    let clean_note = assert_safe_note(req.note)?
+    let clean_patch = assert_safe_metadata(req.metadata_patch)?
     store.begin_tx()
-    match try transition_in_tx(compiled, mut store, req) {
+    match try transition_in_tx(compiled, mut store, req, clean_note, clean_patch) {
         .Ok(res) => {
             store.commit_tx()
             res

@@ -143,3 +143,17 @@ test "cli Mode B init and add scaffold valid Blood files into TempDir" {
         assert bad_add.stderr.contains("Unknown workflow id")
     }
 }
+
+test "cli bench --runs 1 --json executes all 6 real workloads cleanly" {
+    provide { std.sys.Host } {
+        let res = run_cli(["bench", "--runs", "1", "--json"])
+        assert res.exit_code == 0u8
+        assert res.stdout.contains("\"ok\":true")
+        assert res.stdout.contains("\"catalog_lookup_10k\"")
+        assert res.stdout.contains("\"compile_all_31\"")
+        assert res.stdout.contains("\"formal_verify_all_31\"")
+        assert res.stdout.contains("\"memory_transitions_1k\"")
+        assert res.stdout.contains("\"sqlite_wal_transitions_200\"")
+        assert res.stdout.contains("\"chaos_verify_all_31_memory\"")
+    }
+}

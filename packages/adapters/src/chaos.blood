@@ -591,10 +591,21 @@ priv fn mem_class_8_outbox(compiled: bloodflows.core.CompiledWorkflow) -> Failur
     FailureClassResult { class_id: .OutboxCrashAndDlqRecovery, passed: ok, detail }
 }
 
-pub fn verify_workflow_spec_memory(spec: bloodflows.core.WorkflowSpec) -> WorkflowVerificationReport {
-    let formal = bloodflows.core.formally_verify_workflow(spec, 25000u64)
+priv fn compile_and_formally_verify(
+    spec: bloodflows.core.WorkflowSpec,
+) -> Result<(bloodflows.core.CompiledWorkflow, bool), WorkflowVerificationReport> {
     let .Ok(compiled) = try bloodflows.core.compile_workflow(spec) else {
-        return failed_verification_report(spec.id, formal.ok)
+        let formal = bloodflows.core.formally_verify_workflow(spec, 25000u64)
+        return .Err(failed_verification_report(spec.id, formal.ok))
+    }
+    let formal = bloodflows.core.formally_verify_compiled(compiled, 25000u64)
+    .Ok((compiled, formal.ok))
+}
+
+pub fn verify_workflow_spec_memory(spec: bloodflows.core.WorkflowSpec) -> WorkflowVerificationReport {
+    let (compiled, formal_ok) = match compile_and_formally_verify(spec) {
+        .Ok(pair) => pair,
+        .Err(rep) => return rep,
     }
     let classes: Vec<FailureClassResult> = [
         mem_class_1_legal(compiled),
@@ -606,5 +617,5 @@ pub fn verify_workflow_spec_memory(spec: bloodflows.core.WorkflowSpec) -> Workfl
         mem_class_7_isolation(compiled),
         mem_class_8_outbox(compiled),
     ]
-    build_verification_report(spec.id, formal.ok, classes)
+    build_verification_report(spec.id, formal_ok, classes)
 }

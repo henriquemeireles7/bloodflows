@@ -69,8 +69,20 @@ priv fn clock_tr(
 }
 
 priv fn ascii_lower(s: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(s.len())
-    for i in 0u64..s.len() {
+    let n = s.len()
+    let has_upper = false
+    for i in 0u64..n {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            has_upper = true
+            break
+        }
+    }
+    if !has_upper {
+        return s.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0u64..n {
         let b = s.byte(i)
         if b >= 65u8 && b <= 90u8 {
             out.push_byte(b + 32u8)
@@ -79,6 +91,52 @@ priv fn ascii_lower(s: str) -> str {
         }
     }
     (try out.to_str()).ok() ?? s.clone()
+}
+
+priv fn pack_trigram(s: str, pos: u64) -> u32 {
+    let b0 = s.byte(pos).to_u32()
+    let b1 = s.byte(pos + 1u64).to_u32()
+    let b2 = s.byte(pos + 2u64).to_u32()
+    (b0 << 16u32) | (b1 << 8u32) | b2
+}
+
+priv fn index_haystack_trigrams(mut trigram_mask: Map<u32, u32>, haystack: str, bit: u32) {
+    let n = haystack.len()
+    if n < 3u64 {
+        return
+    }
+    for i in 0u64..(n - 2u64) {
+        let tg = pack_trigram(haystack, i)
+        let prev = trigram_mask.lookup(tg) ?? 0u32
+        if (prev & bit) == 0u32 {
+            trigram_mask.insert(tg, prev | bit)
+        }
+    }
+}
+
+priv fn filter_mask_by_term(trigram_mask: Map<u32, u32>, mask: u32, term: str) -> u32 {
+    let n = term.len()
+    if n < 3u64 || mask == 0u32 {
+        return mask
+    }
+    let m = mask & (trigram_mask.lookup(pack_trigram(term, 0u64)) ?? 0u32)
+    if m == 0u32 || n == 3u64 {
+        return m
+    }
+    m = m & (trigram_mask.lookup(pack_trigram(term, n - 3u64)) ?? 0u32)
+    if m == 0u32 || n < 6u64 {
+        return m
+    }
+    m & (trigram_mask.lookup(pack_trigram(term, (n - 3u64) / 2u64)) ?? 0u32)
+}
+
+priv fn has_ascii_ws(s: str) -> bool {
+    for i in 0u64..s.len() {
+        if s.byte(i) <= 32u8 {
+            return true
+        }
+    }
+    false
 }
 
 priv fn pad_two_digits(num: u64) -> str {
@@ -156,6 +214,8 @@ pub struct BlueprintCatalog {
     pub by_num: Map<u64, u64>,
     pub haystacks: Vec<str>,
     pub presets: Map<str, bloodflows.core.WorkflowSpec>,
+    priv trigram_mask: Map<u32, u32>,
+    priv all_mask: u32,
 }
 
 pub fn BlueprintCatalog.new() -> BlueprintCatalog {
@@ -163,11 +223,19 @@ pub fn BlueprintCatalog.new() -> BlueprintCatalog {
     let by_id: Map<str, u64> = Map.new()
     let by_num: Map<u64, u64> = Map.new()
     let haystacks: Vec<str> = []
+    let trigram_mask: Map<u32, u32> = Map.new()
+    let all_mask = 0u32
     for idx in 0u64..specs.len() {
         let wf = specs[idx]
         by_id.insert(wf.id.clone(), idx)
         by_num.insert(wf.num, idx)
-        haystacks.push(build_search_haystack(wf))
+        let hs = build_search_haystack(wf)
+        if idx < 32u64 {
+            let bit = 1u32 << idx.to_u32()
+            all_mask = all_mask | bit
+            index_haystack_trigrams(mut trigram_mask, hs, bit)
+        }
+        haystacks.push(move hs)
     }
     let presets: Map<str, bloodflows.core.WorkflowSpec> = Map.new()
     let explicit = explicit_approval_workflow()
@@ -179,6 +247,8 @@ pub fn BlueprintCatalog.new() -> BlueprintCatalog {
         by_num,
         haystacks,
         presets,
+        trigram_mask,
+        all_mask,
     }
 }
 
@@ -217,13 +287,39 @@ pub fn BlueprintCatalog.find(
     c: BlueprintCatalog,
     query: str,
 ) -> Vec<bloodflows.core.WorkflowSpec> {
-    let normalized = ascii_lower(query.trim())
-    if normalized.is_empty() {
+    let trimmed = query.trim()
+    if trimmed.is_empty() {
         return c.specs.clone()
     }
-    let terms = tokenize_query(normalized)
+    let normalized = ascii_lower(trimmed)
     let hits: Vec<bloodflows.core.WorkflowSpec> = []
+    if !has_ascii_ws(normalized) {
+        let mask = filter_mask_by_term(c.trigram_mask, c.all_mask, normalized)
+        if mask == 0u32 {
+            return hits
+        }
+        for i in 0u64..c.specs.len() {
+            if i < 32u64 && (mask & (1u32 << i.to_u32())) == 0u32 {
+                continue
+            }
+            if c.haystacks[i].contains(normalized) {
+                hits.push(c.specs[i].clone())
+            }
+        }
+        return hits
+    }
+    let terms = tokenize_query(normalized)
+    let mask = c.all_mask
+    for term in terms {
+        mask = filter_mask_by_term(c.trigram_mask, mask, term)
+        if mask == 0u32 {
+            return hits
+        }
+    }
     for i in 0u64..c.specs.len() {
+        if i < 32u64 && (mask & (1u32 << i.to_u32())) == 0u32 {
+            continue
+        }
         if matches_all_terms(c.haystacks[i], terms.view_of()) {
             hits.push(c.specs[i].clone())
         }

@@ -276,9 +276,9 @@ priv fn verify_workflow_spec_sqlite_impl(
     spec: bloodflows.core.WorkflowSpec,
     db_dir: Option<str>,
 ) -> WorkflowVerificationReport needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
-    let formal = bloodflows.core.formally_verify_workflow(spec, 25000u64)
-    let .Ok(compiled) = try bloodflows.core.compile_workflow(spec) else {
-        return failed_verification_report(spec.id, formal.ok)
+    let (compiled, formal_ok) = match compile_and_formally_verify(spec) {
+        .Ok(pair) => pair,
+        .Err(rep) => return rep,
     }
     let classes: Vec<FailureClassResult> = [
         sqlite_class_1_legal(compiled, db_path_for(db_dir, "c1.db")),
@@ -290,7 +290,7 @@ priv fn verify_workflow_spec_sqlite_impl(
         sqlite_class_7_isolation(compiled, db_path_for(db_dir, "c7.db")),
         sqlite_class_8_outbox(compiled, db_path_for(db_dir, "c8.db")),
     ]
-    build_verification_report(spec.id, formal.ok, classes)
+    build_verification_report(spec.id, formal_ok, classes)
 }
 
 pub fn verify_workflow_spec_sqlite(

@@ -2,18 +2,14 @@ namespace bloodflows.core
 
 priv fn check_terminal_liveness(
     spec: WorkflowSpec,
-    compiled: CompiledWorkflow,
+    graph: DenseGraph,
     ex: ExplorationState,
 ) -> FormalTheoremResult {
     let n = ex.queue.len()
-    let dense_by_key: Map<u64, u64> = Map.new()
-    for i in 0u64..n {
-        dense_by_key.insert(ex.key_queue[i], i)
-    }
     let can_reach = Vec.filled(n, false)
     let back_queue: Vec<u64> = []
     for i in 0u64..n {
-        if compiled.terminals.contains(spec.states[ex.queue[i].state_idx]) {
+        if graph.is_terminal[ex.queue[i].state_idx] {
             can_reach[i] = true
             back_queue.push(i)
         }
@@ -22,13 +18,15 @@ priv fn check_terminal_liveness(
     while bh < back_queue.len() {
         let cur_dense = back_queue[bh]
         bh = bh + 1u64
-        if ex.reverse_adj.lookup(ex.key_queue[cur_dense]) is .Some(prevs) {
-            for pk in prevs {
-                if dense_by_key.lookup(pk) is .Some(pd) && !can_reach[pd] {
-                    can_reach[pd] = true
-                    back_queue.push(pd)
-                }
+        let e = ex.rev_head[cur_dense]
+        while e >= 0i64 {
+            let e_idx = e.to_u64()
+            let pd = ex.rev_src[e_idx]
+            if !can_reach[pd] {
+                can_reach[pd] = true
+                back_queue.push(pd)
             }
+            e = ex.rev_next[e_idx]
         }
     }
     for i in 0u64..n {
@@ -38,7 +36,7 @@ priv fn check_terminal_liveness(
             let ce = FormalCounterexample {
                 theorem: .TerminalReachabilityLiveness,
                 summary: "Configuration ($st|rev=${node.revisions_used}|ret=${node.retries_used}) cannot reach any terminal state.",
-                trace: rebuild_trace(ex.key_queue[i], ex.parent_by_key, spec.initial_state),
+                trace: rebuild_trace_dense(spec, i, ex.parent_dense.view_of(), ex.parent_edge.view_of()),
             }
             return FormalTheoremResult {
                 theorem: .TerminalReachabilityLiveness,
@@ -56,43 +54,68 @@ priv fn check_terminal_liveness(
     }
 }
 
-priv struct ApprovalSearchItem {
-    state: str,
-    trace: Vec<str>,
+priv fn rebuild_sod_trace(
+    spec: WorkflowSpec,
+    target_idx: u64,
+    last_tr_idx: u64,
+    parent_state: [i64],
+    parent_tr: [i64],
+) -> Vec<str> {
+    let steps: Vec<str> = []
+    let last_tr = spec.transitions[last_tr_idx]
+    steps.push("${last_tr.action}->${last_tr.to}")
+    let cur = target_idx.to_i64()
+    let guard = 0u64
+    while cur >= 0i64 && guard < 1024u64 {
+        guard = guard + 1u64
+        let idx = cur.to_u64()
+        let tidx = parent_tr[idx]
+        if tidx < 0i64 {
+            break
+        }
+        let tr = spec.transitions[tidx.to_u64()]
+        steps.push("${tr.action}->${tr.to}")
+        cur = parent_state[idx]
+    }
+    steps.push("INIT:${spec.initial_state}")
+    steps.reverse()
+    steps
 }
 
 priv fn find_unguarded_approval_path(
     spec: WorkflowSpec,
-    compiled: CompiledWorkflow,
-    approval_terminals: Set<str>,
+    graph: DenseGraph,
 ) -> Option<FormalCounterexample> {
-    let seen: Set<str> = Set.new()
-    seen.insert(spec.initial_state.clone())
-    let init_trace: Vec<str> = ["INIT:${spec.initial_state}"]
-    let q: Vec<ApprovalSearchItem> = [ApprovalSearchItem { state: spec.initial_state.clone(), trace: init_trace }]
+    let n_states = spec.states.len()
+    let init_idx = graph.state_to_idx.lookup(spec.initial_state) ?? 0u64
+    let seen = Vec.filled(n_states, false)
+    let parent_state = Vec.filled(n_states, -1i64)
+    let parent_tr = Vec.filled(n_states, -1i64)
+    seen[init_idx] = true
+    let q: Vec<u64> = [init_idx]
     let head = 0u64
     while head < q.len() {
-        let cur_state = q[head].state.clone()
-        let cur_trace = q[head].trace.clone()
+        let cur_idx = q[head]
         head = head + 1u64
-        let edges = compiled.transitions_by_state.lookup(cur_state) ?? []
-        for idx in edges {
-            let tr = spec.transitions[idx]
+        for tr_idx in graph.edges_by_state[cur_idx] {
+            let tr = spec.transitions[tr_idx]
             if tr.by_clock || !tr.forbid_same_actor_as.is_empty() {
                 continue
             }
-            let next_trace = cur_trace.clone()
-            next_trace.push("${tr.action}->${tr.to}")
-            if approval_terminals.contains(tr.to) {
+            let to_idx = graph.tr_to_idx[tr_idx]
+            if graph.is_approval_terminal[to_idx] {
+                let trace = rebuild_sod_trace(spec, cur_idx, tr_idx, parent_state.view_of(), parent_tr.view_of())
                 return .Some(FormalCounterexample {
                     theorem: .SeparationOfDutiesSafety,
                     summary: "allow_self_approval=false bypassed: path reaches \"${tr.to}\" without a forbid_same_actor_as gate.",
-                    trace: next_trace,
+                    trace,
                 })
             }
-            if !seen.contains(tr.to) {
-                seen.insert(tr.to.clone())
-                q.push(ApprovalSearchItem { state: tr.to.clone(), trace: next_trace })
+            if !seen[to_idx] {
+                seen[to_idx] = true
+                parent_state[to_idx] = cur_idx.to_i64()
+                parent_tr[to_idx] = tr_idx.to_i64()
+                q.push(to_idx)
             }
         }
     }
@@ -101,8 +124,7 @@ priv fn find_unguarded_approval_path(
 
 priv fn check_separation_of_duties(
     spec: WorkflowSpec,
-    compiled: CompiledWorkflow,
-    approval_terminals: Set<str>,
+    graph: DenseGraph,
 ) -> FormalTheoremResult {
     let action_names: Set<str> = Set.new()
     action_names.insert("__create__")
@@ -126,8 +148,8 @@ priv fn check_separation_of_duties(
             }
         }
     }
-    if !spec.policy.allow_self_approval && approval_terminals.len() > 0u64 {
-        if find_unguarded_approval_path(spec, compiled, approval_terminals) is .Some(ce) {
+    if !spec.policy.allow_self_approval && !spec.approval_terminal_states.is_empty() {
+        if find_unguarded_approval_path(spec, graph) is .Some(ce) {
             return FormalTheoremResult {
                 theorem: .SeparationOfDutiesSafety,
                 passed: false,
@@ -163,22 +185,25 @@ priv fn check_separation_of_duties(
 
 priv fn dfs_find_cycle(
     spec: WorkflowSpec,
-    compiled: CompiledWorkflow,
-    state: str,
-    mut color: Map<str, u8>,
-    mut stack: Vec<str>,
+    graph: DenseGraph,
+    state_idx: u64,
+    mut color: Vec<u8>,
+    mut stack: Vec<u64>,
 ) -> Option<FormalCounterexample> {
-    color.insert(state.clone(), 1u8)
-    stack.push(state.clone())
-    let edges = compiled.transitions_by_state.lookup(state) ?? []
-    for idx in edges {
-        let tr = spec.transitions[idx]
+    color[state_idx] = 1u8
+    stack.push(state_idx)
+    for tr_idx in graph.edges_by_state[state_idx] {
+        let tr = spec.transitions[tr_idx]
         if tr.counts_as_revision || tr.counts_as_retry {
             continue
         }
-        let c = color.lookup(tr.to) ?? 0u8
+        let to_idx = graph.tr_to_idx[tr_idx]
+        let c = color[to_idx]
         if c == 1u8 {
-            let trace = stack.clone()
+            let trace: Vec<str> = []
+            for si in stack {
+                trace.push(spec.states[si].clone())
+            }
             trace.push(tr.to.clone())
             return .Some(FormalCounterexample {
                 theorem: .CycleBoundedness,
@@ -187,19 +212,19 @@ priv fn dfs_find_cycle(
             })
         }
         if c == 0u8 {
-            if dfs_find_cycle(spec, compiled, tr.to, mut color, mut stack) is .Some(ce) {
+            if dfs_find_cycle(spec, graph, to_idx, mut color, mut stack) is .Some(ce) {
                 return .Some(ce)
             }
         }
     }
     let _ = try stack.pop()
-    color.insert(state.clone(), 2u8)
+    color[state_idx] = 2u8
     .None
 }
 
 priv fn check_cycle_boundedness(
     spec: WorkflowSpec,
-    compiled: CompiledWorkflow,
+    graph: DenseGraph,
 ) -> FormalTheoremResult {
     if spec.policy.allow_cycles {
         return FormalTheoremResult {
@@ -209,11 +234,12 @@ priv fn check_cycle_boundedness(
             counterexample: .None,
         }
     }
-    let color: Map<str, u8> = Map.new()
-    let stack: Vec<str> = []
-    for st in spec.states {
-        if (color.lookup(st) ?? 0u8) == 0u8 {
-            if dfs_find_cycle(spec, compiled, st, mut color, mut stack) is .Some(ce) {
+    let n_states = spec.states.len()
+    let color = Vec.filled(n_states, 0u8)
+    let stack: Vec<u64> = []
+    for i in 0u64..n_states {
+        if color[i] == 0u8 {
+            if dfs_find_cycle(spec, graph, i, mut color, mut stack) is .Some(ce) {
                 return FormalTheoremResult {
                     theorem: .CycleBoundedness,
                     passed: false,

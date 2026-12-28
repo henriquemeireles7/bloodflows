@@ -100,12 +100,12 @@ priv fn sqlite_load_instance_for_wf(
 priv fn sqlite_create_in_tx(
     mut store: SqliteWorkflowStore,
     req: bloodflows.core.CreateInstanceRequest,
-    computed: bloodflows.core.ComputedCreate,
+    move computed: bloodflows.core.ComputedCreate,
 ) -> bloodflows.core.TransitionResult needs { std.sys.Fs } fails { bloodflows.core.WorkflowError } {
-    if sqlite_try_replay_idem(mut store, req.project_id, req.id, req.idempotency_key, computed.idem.request_hash)? is .Some(rep) {
-        return rep
-    }
     if !store.insert_instance(computed.instance)? {
+        if sqlite_try_replay_idem(mut store, req.project_id, req.id, req.idempotency_key, computed.idem.request_hash)? is .Some(rep) {
+            return rep
+        }
         fail bloodflows.core.wf_error(
             .AlreadyExists,
             409u16,
@@ -117,8 +117,8 @@ priv fn sqlite_create_in_tx(
     store.append_event(computed.event)?
     store.save_idempotency(req.project_id, req.id, req.idempotency_key, computed.idem, req.now_ms)?
     bloodflows.core.TransitionResult {
-        instance: computed.instance.clone(),
-        event: computed.event.clone(),
+        instance: move computed.instance,
+        event: move computed.event,
         outbox_enqueued: [],
         settled_count: 0u64,
         replayed: false,
@@ -132,7 +132,7 @@ pub fn sqlite_create_workflow_instance(
 ) -> bloodflows.core.TransitionResult needs { std.sys.Fs, std.sys.Clock } fails { bloodflows.core.WorkflowError } {
     let computed = bloodflows.core.evaluate_create(compiled, req)?
     store.begin_immediate()?
-    match try sqlite_create_in_tx(mut store, req, computed) {
+    match try sqlite_create_in_tx(mut store, req, move computed) {
         .Ok(res) => {
             store.commit()?
             res
@@ -213,32 +213,14 @@ pub fn sqlite_read_and_settle_instance(
     }
 }
 
-priv fn sqlite_transition_in_tx(
-    compiled: bloodflows.core.CompiledWorkflow,
+priv fn sqlite_commit_transition_step(
     mut store: SqliteWorkflowStore,
-    req: bloodflows.core.TransitionRequest,
+    move step: bloodflows.core.ComputedStep,
+    expected_rev: i64,
+    move settled_outbox: Vec<bloodflows.core.WorkflowOutboxItem>,
+    settled_count: u64,
 ) -> bloodflows.core.TransitionResult needs { std.sys.Fs } fails { bloodflows.core.WorkflowError } {
-    let req_hash = bloodflows.core.transition_request_hash(req)
-    if sqlite_try_replay_idem(mut store, req.project_id, req.instance_id, req.idempotency_key, req_hash)? is .Some(rep) {
-        return rep
-    }
-    let loaded = sqlite_load_instance_for_wf(compiled, mut store, req.project_id, req.instance_id)?
-    if req.now_ms < loaded.updated_at {
-        fail bloodflows.core.wf_error(
-            .ClockRegression,
-            409u16,
-            "Timestamp ${req.now_ms} predates updated_at ${loaded.updated_at}",
-            "Monotonic timestamps prevent backdating.",
-            "Pass a current epoch timestamp.",
-        )
-    }
-    let settled = sqlite_settle_in_tx(compiled, mut store, loaded, req.now_ms)?
-    let settled_ids: Vec<str> = []
-    for ob in settled.outbox {
-        settled_ids.push(ob.id.clone())
-    }
-    let step = bloodflows.core.evaluate_transition(compiled, settled.instance, req, settled_ids.view_of())?
-    if !store.update_instance_cas(step.instance, settled.instance.rev)? {
+    if !store.update_instance_cas(step.instance, expected_rev)? {
         fail bloodflows.core.wf_error(
             .StaleRevision,
             409u16,
@@ -251,18 +233,75 @@ priv fn sqlite_transition_in_tx(
     if !step.outbox.is_empty() {
         store.enqueue_outbox(step.outbox.view_of())?
     }
-    let all_outbox = settled.outbox
+    let all_outbox = move settled_outbox
     for item in move step.outbox {
         all_outbox.push(move item)
     }
-    store.save_idempotency(req.project_id, req.instance_id, req.idempotency_key, step.idem, req.now_ms)?
     bloodflows.core.TransitionResult {
-        instance: step.instance,
-        event: step.event,
-        outbox_enqueued: all_outbox,
-        settled_count: settled.settled_count,
+        instance: move step.instance,
+        event: move step.event,
+        outbox_enqueued: move all_outbox,
+        settled_count,
         replayed: false,
     }
+}
+
+priv fn sqlite_transition_in_tx(
+    compiled: bloodflows.core.CompiledWorkflow,
+    mut store: SqliteWorkflowStore,
+    req: bloodflows.core.TransitionRequest,
+    clean_note: Option<str>,
+    clean_patch: Map<str, str>,
+) -> bloodflows.core.TransitionResult needs { std.sys.Fs } fails { bloodflows.core.WorkflowError } {
+    let loaded = sqlite_load_instance_for_wf(compiled, mut store, req.project_id, req.instance_id)?
+    let req_hash = bloodflows.core.transition_request_hash(req)
+    let has_clock = needs_clock_settlement(compiled, loaded, req.now_ms)
+    if has_clock || req.now_ms < loaded.updated_at {
+        if sqlite_try_replay_idem(mut store, req.project_id, req.instance_id, req.idempotency_key, req_hash)? is .Some(rep) {
+            return rep
+        }
+    }
+    if req.now_ms < loaded.updated_at {
+        fail bloodflows.core.wf_error(
+            .ClockRegression,
+            409u16,
+            "Timestamp ${req.now_ms} predates updated_at ${loaded.updated_at}",
+            "Monotonic timestamps prevent backdating.",
+            "Pass a current epoch timestamp.",
+        )
+    }
+    if !has_clock {
+        let step = match try bloodflows.core.evaluate_transition_validated(compiled, loaded, req, [], clean_note, clean_patch) {
+            .Ok(s) => move s,
+            .Err(e) => {
+                if sqlite_try_replay_idem(mut store, req.project_id, req.instance_id, req.idempotency_key, req_hash)? is .Some(rep) {
+                    return rep
+                }
+                fail e
+            },
+        }
+        if !store.save_idempotency_if_absent(req.project_id, req.instance_id, req.idempotency_key, step.idem, req.now_ms)? {
+            if sqlite_try_replay_idem(mut store, req.project_id, req.instance_id, req.idempotency_key, req_hash)? is .Some(rep) {
+                return rep
+            }
+            fail bloodflows.core.wf_error(
+                .IdempotencyConflict,
+                409u16,
+                "Idempotency key \"${req.idempotency_key}\" already exists",
+                "Duplicate idempotency key cannot be reused.",
+                "Generate a fresh idempotency_key for each distinct action.",
+            )
+        }
+        return sqlite_commit_transition_step(mut store, move step, loaded.rev, [], 0u64)?
+    }
+    let settled = sqlite_settle_in_tx(compiled, mut store, loaded, req.now_ms)?
+    let settled_ids: Vec<str> = []
+    for ob in settled.outbox {
+        settled_ids.push(ob.id.clone())
+    }
+    let step = bloodflows.core.evaluate_transition_validated(compiled, settled.instance, req, settled_ids.view_of(), clean_note, clean_patch)?
+    store.save_idempotency(req.project_id, req.instance_id, req.idempotency_key, step.idem, req.now_ms)?
+    sqlite_commit_transition_step(mut store, move step, settled.instance.rev, move settled.outbox, settled.settled_count)?
 }
 
 pub fn sqlite_transition_workflow(
@@ -271,10 +310,28 @@ pub fn sqlite_transition_workflow(
     req: bloodflows.core.TransitionRequest,
 ) -> bloodflows.core.TransitionResult needs { std.sys.Fs, std.sys.Clock } fails { bloodflows.core.WorkflowError } {
     validate_sqlite_actor_req(req.project_id, req.instance_id, req.actor_id, req.idempotency_key, req.now_ms)?
-    let _ = bloodflows.core.assert_safe_note(req.note)?
-    let _ = bloodflows.core.assert_safe_metadata(req.metadata_patch)?
+    if req.expected_rev < 1i64 {
+        fail bloodflows.core.wf_error(
+            .InvalidInput,
+            400u16,
+            "Invalid expected_rev",
+            "Optimistic locking requires expected_rev >= 1.",
+            "Pass current instance.rev.",
+        )
+    }
+    if req.expected_version is .Some(ev) && ev < 1i64 {
+        fail bloodflows.core.wf_error(
+            .InvalidInput,
+            400u16,
+            "Invalid expected_version",
+            "Version locking requires expected_version >= 1.",
+            "Pass the screen's version.",
+        )
+    }
+    let clean_note = bloodflows.core.assert_safe_note(req.note)?
+    let clean_patch = bloodflows.core.assert_safe_metadata(req.metadata_patch)?
     store.begin_immediate()?
-    match try sqlite_transition_in_tx(compiled, mut store, req) {
+    match try sqlite_transition_in_tx(compiled, mut store, req, clean_note, clean_patch) {
         .Ok(res) => {
             store.commit()?
             res

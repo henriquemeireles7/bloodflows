@@ -36,44 +36,9 @@ pub struct ComputedHold {
 }
 
 pub fn compile_workflow(spec: WorkflowSpec) -> CompiledWorkflow fails { WorkflowError } {
-    assert_valid_workflow_spec(spec)?
-    let states: Set<str> = Set.new()
-    let transitions_by_state: Map<str, Vec<u64>> = Map.new()
-    for st in spec.states {
-        states.insert(st.clone())
-        let empty: Vec<u64> = []
-        transitions_by_state.insert(st.clone(), move empty)
-    }
-    let terminals: Set<str> = Set.new()
-    for t in spec.terminal_states {
-        terminals.insert(t.clone())
-    }
-    let roles: Set<str> = Set.new()
-    for r in spec.roles {
-        roles.insert(r.clone())
-    }
-    let transitions_by_pair: Map<str, u64> = Map.new()
-    for idx in 0u64..spec.transitions.len() {
-        let tr = spec.transitions[idx]
-        transitions_by_pair.insert(make_pair_key(tr.from, tr.action), idx)
-        let list = transitions_by_state.lookup(tr.from) ?? []
-        list.push(idx)
-        transitions_by_state.insert(tr.from.clone(), move list)
-    }
-    let deadlines_by_state: Map<str, u64> = Map.new()
-    for idx in 0u64..spec.deadlines.len() {
-        let dl = spec.deadlines[idx]
-        deadlines_by_state.insert(dl.state.clone(), idx)
-    }
-    CompiledWorkflow {
-        spec: spec.clone(),
-        states,
-        terminals,
-        roles,
-        transitions_by_pair,
-        transitions_by_state,
-        deadlines_by_state,
-    }
+    let res = validate_and_compile_spec(spec)
+    fail_first_spec_issue(res.issues.view_of())?
+    res.compiled
 }
 
 pub fn compute_due_at(compiled: CompiledWorkflow, state: str, at_ms: i64) -> Option<i64> {
@@ -117,25 +82,24 @@ priv fn build_outbox_payload_json(
     instance: WorkflowInstance,
     event: WorkflowEvent,
 ) -> str {
-    let mode_str = if instance.is_test_mode { "test" } else { "live" }
-    let from_json = match event.from_state {
-        .Some(fs) => std.json.encode(fs),
-        .None => "null",
-    }
+    let mode_tok = if instance.is_test_mode { "\"test\"" } else { "\"live\"" }
     let out = "{\"action\":"
-    out.push(std.json.encode(event.action))
+    push_json_str(mut out, event.action)
     out.push(",\"at\":${event.at},\"fromState\":")
-    out.push(from_json)
+    match event.from_state {
+        .Some(fs) => push_json_str(mut out, fs),
+        .None => out.push("null"),
+    }
     out.push(",\"instanceId\":")
-    out.push(std.json.encode(instance.id))
+    push_json_str(mut out, instance.id)
     out.push(",\"mode\":")
-    out.push(std.json.encode(mode_str))
+    out.push(mode_tok)
     out.push(",\"projectId\":")
-    out.push(std.json.encode(instance.project_id))
+    push_json_str(mut out, instance.project_id)
     out.push(",\"rev\":${event.rev},\"toState\":")
-    out.push(std.json.encode(event.to_state))
+    push_json_str(mut out, event.to_state)
     out.push(",\"version\":${event.version},\"workflowId\":")
-    out.push(std.json.encode(workflow_id))
+    push_json_str(mut out, workflow_id)
     out.push("}")
     out
 }
@@ -464,15 +428,14 @@ priv fn assert_transition_guards(
     }
 }
 
-pub fn evaluate_transition(
+pub fn evaluate_transition_validated(
     compiled: CompiledWorkflow,
     current: WorkflowInstance,
     req: TransitionRequest,
     settled_outbox_ids: [str],
+    clean_note: Option<str>,
+    clean_patch: Map<str, str>,
 ) -> ComputedStep fails { WorkflowError } {
-    validate_transition_request_inputs(req)?
-    let clean_note = assert_safe_note(req.note)?
-    let clean_patch = assert_safe_metadata(req.metadata_patch)?
     if req.now_ms < current.updated_at {
         fail wf_error(
             .ClockRegression,
@@ -491,22 +454,30 @@ pub fn evaluate_transition(
     let next_actors = current.actors_by_action.clone()
     next_actors.insert(req.action.clone(), req.actor_id.clone())
     let next_meta = current.metadata.clone()
-    for k in clean_patch.keys_view() {
-        if clean_patch.lookup(k) is .Some(v) {
-            next_meta.insert(k.clone(), move v)
+    if clean_patch.len() > 0u64 {
+        for k in clean_patch.keys_view() {
+            if clean_patch.lookup(k) is .Some(v) {
+                next_meta.insert(k.clone(), move v)
+            }
         }
     }
     let next = WorkflowInstance {
+        id: current.id.clone(),
+        project_id: current.project_id.clone(),
+        workflow_id: current.workflow_id.clone(),
         state: tr.to.clone(),
         rev: next_rev,
         version: next_version,
         revisions_used: if tr.counts_as_revision { current.revisions_used + 1i64 } else { current.revisions_used },
         retries_used: if tr.counts_as_retry { current.retries_used + 1i64 } else { current.retries_used },
         due_at: compute_due_at(compiled, tr.to, req.now_ms),
-        actors_by_action: next_actors,
-        metadata: next_meta,
+        held_at: current.held_at,
+        hold_reason: current.hold_reason.clone(),
+        is_test_mode: current.is_test_mode,
+        actors_by_action: move next_actors,
+        metadata: move next_meta,
+        created_at: current.created_at,
         updated_at: req.now_ms,
-        ..current.clone()
     }
     let event = make_step_event(
         compiled.spec.id,
@@ -535,6 +506,18 @@ pub fn evaluate_transition(
         request_hash: transition_request_hash(req),
     }
     ComputedStep { instance: next, event, outbox, idem }
+}
+
+pub fn evaluate_transition(
+    compiled: CompiledWorkflow,
+    current: WorkflowInstance,
+    req: TransitionRequest,
+    settled_outbox_ids: [str],
+) -> ComputedStep fails { WorkflowError } {
+    validate_transition_request_inputs(req)?
+    let clean_note = assert_safe_note(req.note)?
+    let clean_patch = assert_safe_metadata(req.metadata_patch)?
+    evaluate_transition_validated(compiled, current, req, settled_outbox_ids, clean_note, clean_patch)?
 }
 
 priv fn make_step_event(

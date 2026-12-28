@@ -38,6 +38,7 @@ pub fn usage_text() -> str {
     out.push("  verify [--all | <id>] [--sqlite] [--json]\n")
     out.push("                                           Run 8-class runtime verification suite\n")
     out.push("  doctor [--json]                          Run live engine, money-gate, formal, and registry self-checks\n")
+    out.push("  bench [--runs <N>] [--json]              Run reproducible 6-workload median latency benchmark suite\n")
     out.push("  registry                                 Print deterministic machine-readable registry.json\n\n")
     out.push("MODE B — SHADCN-STYLE SELECTIVE SCAFFOLD:\n")
     out.push("  init [--out <dir>] [--namespace <ns>] [--force]\n")
@@ -79,6 +80,9 @@ pub fn run_cli(args: [str]) -> CliOutput needs { std.sys.Fs, std.sys.Clock, std.
     }
     if cmd == "doctor" {
         return cmd_doctor(rest.view_of())
+    }
+    if cmd == "bench" {
+        return cmd_bench(rest.view_of())
     }
     if cmd == "registry" {
         return cmd_registry()

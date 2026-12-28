@@ -102,16 +102,6 @@ priv fn validate_states_and_policy(
     validate_policy_flags(spec, mut issues)
 }
 
-priv struct TransitionValCtx {
-    state_set: Set<str>,
-    terminal_set: Set<str>,
-    role_set: Set<str>,
-    approval_terminals: Set<str>,
-    strict_clock_approval: bool,
-    pair_set: Set<str>,
-    outgoing_count: Map<str, u64>,
-}
-
 priv fn validate_transition_roles(
     tr: WorkflowTransitionSpec,
     role_set: Set<str>,
@@ -139,80 +129,16 @@ priv fn validate_transition_roles(
     }
 }
 
-priv fn validate_single_transition(
-    tr: WorkflowTransitionSpec,
-    mut ctx: TransitionValCtx,
-    mut issues: Vec<PolicyValidationIssue>,
-) {
-    if !ctx.state_set.contains(tr.from) {
-        push_issue(
-            mut issues,
-            "unknown_from_state",
-            "Transition \"${tr.action}\" references unknown from-state \"${tr.from}\"",
-            "Transitions must connect declared states.",
-            "Declare \"${tr.from}\" in states[].",
-        )
-    }
-    if !ctx.state_set.contains(tr.to) {
-        push_issue(
-            mut issues,
-            "unknown_to_state",
-            "Transition \"${tr.action}\" references unknown to-state \"${tr.to}\"",
-            "Transitions must connect declared states.",
-            "Declare \"${tr.to}\" in states[].",
-        )
-    }
-    if ctx.terminal_set.contains(tr.from) {
-        push_issue(
-            mut issues,
-            "terminal_has_outgoing",
-            "Terminal state \"${tr.from}\" has outgoing transition \"${tr.action}\"",
-            "Terminal states must be absorbing.",
-            "Remove \"${tr.from}\" from terminal_states[] or remove the outgoing transition.",
-        )
-    }
-    validate_transition_roles(tr, ctx.role_set, mut issues)
-    let pkey = make_pair_key(tr.from, tr.action)
-    if ctx.pair_set.contains(pkey) {
-        push_issue(
-            mut issues,
-            "duplicate_transition",
-            "Duplicate transition for state \"${tr.from}\" and action \"${tr.action}\"",
-            "Non-deterministic transitions make workflow execution unpredictable.",
-            "Keep exactly one transition per (from, action) pair.",
-        )
-    }
-    ctx.pair_set.insert(move pkey)
-    let prev = ctx.outgoing_count.lookup(tr.from) ?? 0u64
-    ctx.outgoing_count.insert(tr.from.clone(), prev + 1u64)
-    if ctx.strict_clock_approval && tr.by_clock && ctx.approval_terminals.contains(tr.to) {
-        push_issue(
-            mut issues,
-            "clock_bypasses_explicit_approval",
-            "Clock transition \"${tr.action}\" moves \"${tr.from}\" into approval terminal \"${tr.to}\"",
-            "A timer cannot approve work when explicit approval or money gate is required.",
-            "Point the deadline for \"${tr.from}\" to a pause/expire state.",
-        )
-    }
-}
-
-priv fn has_clock_transition(spec: WorkflowSpec, state: str, action: str) -> bool {
-    for tr in spec.transitions {
-        if tr.from == state && tr.action == action && tr.by_clock {
-            return true
-        }
-    }
-    false
-}
-
-priv fn validate_deadlines(
+priv fn validate_deadlines_with_pairs(
     spec: WorkflowSpec,
     state_set: Set<str>,
     terminal_set: Set<str>,
+    transitions_by_pair: Map<str, u64>,
+    mut deadlines_by_state: Map<str, u64>,
     mut issues: Vec<PolicyValidationIssue>,
 ) {
-    let seen: Set<str> = Set.new()
-    for dl in spec.deadlines {
+    for idx in 0u64..spec.deadlines.len() {
+        let dl = spec.deadlines[idx]
         if !state_set.contains(dl.state) {
             push_issue(
                 mut issues,
@@ -240,7 +166,7 @@ priv fn validate_deadlines(
                 "Use a positive finite duration within 365 days.",
             )
         }
-        if seen.contains(dl.state) {
+        if deadlines_by_state.contains(dl.state) {
             push_issue(
                 mut issues,
                 "duplicate_deadline_state",
@@ -249,8 +175,12 @@ priv fn validate_deadlines(
                 "Keep one deadline for \"${dl.state}\".",
             )
         }
-        seen.insert(dl.state.clone())
-        if !has_clock_transition(spec, dl.state, dl.action) {
+        deadlines_by_state.insert(dl.state.clone(), idx)
+        let has_clock = match transitions_by_pair.lookup(make_pair_key(dl.state, dl.action)) {
+            .Some(tr_idx) => spec.transitions[tr_idx].by_clock,
+            .None => false,
+        }
+        if !has_clock {
             push_issue(
                 mut issues,
                 "deadline_missing_clock_transition",
@@ -262,11 +192,22 @@ priv fn validate_deadlines(
     }
 }
 
-pub fn validate_workflow_spec(spec: WorkflowSpec) -> Vec<PolicyValidationIssue> {
+priv struct CompiledValidationResult {
+    issues: Vec<PolicyValidationIssue>,
+    compiled: CompiledWorkflow,
+}
+
+priv fn validate_and_compile_spec(spec: WorkflowSpec) -> CompiledValidationResult {
     let issues: Vec<PolicyValidationIssue> = []
     let state_set: Set<str> = Set.new()
-    for s in spec.states {
+    let state_to_idx: Map<str, u64> = Map.new()
+    let edges_by_idx: Vec<Vec<u64>> = []
+    for idx in 0u64..spec.states.len() {
+        let s = spec.states[idx]
         state_set.insert(s.clone())
+        state_to_idx.insert(s.clone(), idx)
+        let empty: Vec<u64> = []
+        edges_by_idx.push(move empty)
     }
     let terminal_set: Set<str> = Set.new()
     for t in spec.terminal_states {
@@ -280,24 +221,29 @@ pub fn validate_workflow_spec(spec: WorkflowSpec) -> Vec<PolicyValidationIssue> 
     for a in spec.approval_terminal_states {
         approval_terminals.insert(a.clone())
     }
-
     validate_states_and_policy(spec, state_set, terminal_set, mut issues)
-
-    let ctx = TransitionValCtx {
-        state_set: state_set.clone(),
-        terminal_set: terminal_set.clone(),
-        role_set,
-        approval_terminals,
-        strict_clock_approval: spec.policy.requires_explicit_approval || spec.policy.money_gated,
-        pair_set: Set.new(),
-        outgoing_count: Map.new(),
+    let strict_clock = spec.policy.requires_explicit_approval || spec.policy.money_gated
+    let transitions_by_pair: Map<str, u64> = Map.new()
+    for idx in 0u64..spec.transitions.len() {
+        let tr = spec.transitions[idx]
+        validate_transition_entry(
+            tr,
+            idx,
+            state_set,
+            terminal_set,
+            role_set,
+            approval_terminals,
+            strict_clock,
+            state_to_idx,
+            mut transitions_by_pair,
+            mut edges_by_idx,
+            mut issues,
+        )
     }
-    for tr in spec.transitions {
-        validate_single_transition(tr, mut ctx, mut issues)
-    }
-    for st in spec.states {
-        let count = ctx.outgoing_count.lookup(st) ?? 0u64
-        if !terminal_set.contains(st) && count == 0u64 {
+    let transitions_by_state: Map<str, Vec<u64>> = Map.new()
+    for idx in 0u64..spec.states.len() {
+        let st = spec.states[idx]
+        if !terminal_set.contains(st) && edges_by_idx[idx].is_empty() {
             push_issue(
                 mut issues,
                 "non_terminal_deadlock",
@@ -306,17 +252,102 @@ pub fn validate_workflow_spec(spec: WorkflowSpec) -> Vec<PolicyValidationIssue> 
                 "Add at least one outgoing transition from \"$st\" or mark it terminal.",
             )
         }
+        transitions_by_state.insert(st.clone(), edges_by_idx[idx].clone())
     }
-    validate_deadlines(spec, state_set, terminal_set, mut issues)
-    issues
+    let deadlines_by_state: Map<str, u64> = Map.new()
+    validate_deadlines_with_pairs(spec, state_set, terminal_set, transitions_by_pair, mut deadlines_by_state, mut issues)
+    let compiled = CompiledWorkflow {
+        spec: spec.clone(),
+        states: move state_set,
+        terminals: move terminal_set,
+        roles: move role_set,
+        transitions_by_pair: move transitions_by_pair,
+        transitions_by_state: move transitions_by_state,
+        deadlines_by_state: move deadlines_by_state,
+    }
+    CompiledValidationResult { issues, compiled }
 }
 
-pub fn assert_valid_workflow_spec(spec: WorkflowSpec) fails { WorkflowError } {
-    let issues = validate_workflow_spec(spec)
+priv fn validate_transition_entry(
+    tr: WorkflowTransitionSpec,
+    idx: u64,
+    state_set: Set<str>,
+    terminal_set: Set<str>,
+    role_set: Set<str>,
+    approval_terminals: Set<str>,
+    strict_clock: bool,
+    state_to_idx: Map<str, u64>,
+    mut transitions_by_pair: Map<str, u64>,
+    mut edges_by_idx: Vec<Vec<u64>>,
+    mut issues: Vec<PolicyValidationIssue>,
+) {
+    if !state_set.contains(tr.from) {
+        push_issue(
+            mut issues,
+            "unknown_from_state",
+            "Transition \"${tr.action}\" references unknown from-state \"${tr.from}\"",
+            "Transitions must connect declared states.",
+            "Declare \"${tr.from}\" in states[].",
+        )
+    }
+    if !state_set.contains(tr.to) {
+        push_issue(
+            mut issues,
+            "unknown_to_state",
+            "Transition \"${tr.action}\" references unknown to-state \"${tr.to}\"",
+            "Transitions must connect declared states.",
+            "Declare \"${tr.to}\" in states[].",
+        )
+    }
+    if terminal_set.contains(tr.from) {
+        push_issue(
+            mut issues,
+            "terminal_has_outgoing",
+            "Terminal state \"${tr.from}\" has outgoing transition \"${tr.action}\"",
+            "Terminal states must be absorbing.",
+            "Remove \"${tr.from}\" from terminal_states[] or remove the outgoing transition.",
+        )
+    }
+    validate_transition_roles(tr, role_set, mut issues)
+    let pkey = make_pair_key(tr.from, tr.action)
+    if transitions_by_pair.contains(pkey) {
+        push_issue(
+            mut issues,
+            "duplicate_transition",
+            "Duplicate transition for state \"${tr.from}\" and action \"${tr.action}\"",
+            "Non-deterministic transitions make workflow execution unpredictable.",
+            "Keep exactly one transition per (from, action) pair.",
+        )
+    }
+    transitions_by_pair.insert(move pkey, idx)
+    if state_to_idx.lookup(tr.from) is .Some(sidx) {
+        edges_by_idx[sidx].push(idx)
+    }
+    if strict_clock && tr.by_clock && approval_terminals.contains(tr.to) {
+        push_issue(
+            mut issues,
+            "clock_bypasses_explicit_approval",
+            "Clock transition \"${tr.action}\" moves \"${tr.from}\" into approval terminal \"${tr.to}\"",
+            "A timer cannot approve work when explicit approval or money gate is required.",
+            "Point the deadline for \"${tr.from}\" to a pause/expire state.",
+        )
+    }
+}
+
+pub fn validate_workflow_spec(spec: WorkflowSpec) -> Vec<PolicyValidationIssue> {
+    validate_and_compile_spec(spec).issues
+}
+
+priv fn fail_first_spec_issue(issues: [PolicyValidationIssue]) fails { WorkflowError } {
     if !issues.is_empty() {
         let first = issues[0u64]
         let is_policy = first.code.contains("contradictory") || first.code.contains("explicit_approval")
         let code: WorkflowErrorCode = if is_policy { .PolicyContradiction } else { .InvalidSpec }
         fail wf_error(code, 400u16, first.violation.clone(), first.why.clone(), first.fix.clone())
     }
+}
+
+pub fn assert_valid_workflow_spec(spec: WorkflowSpec) fails { WorkflowError } {
+    let issues = validate_workflow_spec(spec)
+    fail_first_spec_issue(issues.view_of())?
 }

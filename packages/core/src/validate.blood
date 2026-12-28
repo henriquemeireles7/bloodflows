@@ -33,15 +33,38 @@ priv fn ascii_lower_str(s: str) -> str {
     (try out.to_str()).ok() ?? s.clone()
 }
 
+priv const KEY_SEP: str = "\u{0000}"
+
 priv fn key_sep() -> str {
-    std.text.from_scalar(0u32)
+    KEY_SEP
 }
 
 priv fn make_pair_key(a: str, b: str) -> str {
     let out = a.clone()
-    out.push(key_sep())
+    out.push(KEY_SEP)
     out.push(b)
     out
+}
+
+priv fn needs_json_escape(s: str) -> bool {
+    let n = s.len()
+    for i in 0u64..n {
+        let b = s.byte(i)
+        if b < 32u8 || b == 34u8 || b == 92u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn push_json_str(mut out: str, s: str) {
+    if !needs_json_escape(s) {
+        out.push("\"")
+        out.push(s)
+        out.push("\"")
+        return
+    }
+    out.push(std.json.encode(s))
 }
 
 pub fn is_valid_project_id(project_id: str) -> bool {
@@ -315,6 +338,20 @@ priv fn is_valid_meta_key(key: str) -> bool {
 }
 
 pub fn canonical_map_json(m: Map<str, str>) -> str {
+    let n = m.len()
+    if n == 0u64 {
+        return "{}"
+    }
+    if n == 1u64 {
+        let k = m.keys_view()[0u64]
+        let v = m.lookup(k) ?? ""
+        let out = "{"
+        push_json_str(mut out, k)
+        out.push(":")
+        push_json_str(mut out, v)
+        out.push("}")
+        return out
+    }
     let keys: Vec<str> = []
     for k in m.keys_view() {
         keys.push(k.clone())
@@ -327,10 +364,10 @@ pub fn canonical_map_json(m: Map<str, str>) -> str {
             out.push(",")
         }
         first = false
-        out.push(std.json.encode(k))
+        push_json_str(mut out, k)
         out.push(":")
         let v = m.lookup(k) ?? ""
-        out.push(std.json.encode(v))
+        push_json_str(mut out, v)
     }
     out.push("}")
     out
