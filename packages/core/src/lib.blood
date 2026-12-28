@@ -1,0 +1,9 @@
+namespace bloodflows.core
+
+pub fn package_name() -> str {
+    "bloodflows.core"
+}
+
+pub fn version() -> str {
+    "0.1.0"
+}

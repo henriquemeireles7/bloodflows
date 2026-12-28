@@ -1,0 +1,6 @@
+namespace bloodflows.adapters
+
+test "bootstrap package_name and version" {
+    assert package_name() == "bloodflows.adapters"
+    assert version() == "0.1.0"
+}

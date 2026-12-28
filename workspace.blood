@@ -1,0 +1,8 @@
+Workspace {
+    members: [
+        "packages/core",
+        "packages/blueprints",
+        "packages/adapters",
+    ]
+    toolchain: "0.0.23"
+}

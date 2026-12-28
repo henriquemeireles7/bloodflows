@@ -1,0 +1,6 @@
+namespace bloodflows.blueprints
+
+test "bootstrap package_name and version" {
+    assert package_name() == "bloodflows.blueprints"
+    assert version() == "0.1.0"
+}

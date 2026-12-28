@@ -1,0 +1,6 @@
+namespace bloodflows.core
+
+test "bootstrap package_name and version" {
+    assert package_name() == "bloodflows.core"
+    assert version() == "0.1.0"
+}
