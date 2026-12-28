@@ -1,0 +1,634 @@
+namespace bloodflows.adapters
+
+const SQL_SELECT_INSTANCE_COLS: str = "SELECT project_id, id, workflow_id, state, rev, version, revisions_used, retries_used, due_at, held_at, hold_reason, is_test_mode, actors_by_action, metadata, created_at, updated_at FROM workflow_instances"
+const SQL_SELECT_EVENT_COLS: str = "SELECT project_id, instance_id, seq, workflow_id, from_state, to_state, action, actor_id, actor_role, rev, version, idempotency_key, note, by_clock, at FROM workflow_events"
+const SQL_SELECT_OUTBOX_COLS: str = "SELECT project_id, id, instance_id, workflow_id, topic, channel, mode, payload_json, status, attempts, max_attempts, next_attempt_at, last_error, created_at, updated_at FROM workflow_outbox"
+
+pub struct SqliteWorkflowStore {
+    pub db: bsqlite.Database,
+    pub stats: bloodkit.sqlite.BusyStats,
+}
+
+priv fn init_sqlite_store(
+    move db: bsqlite.Database,
+) -> SqliteWorkflowStore needs { std.sys.Fs } fails { bloodflows.core.WorkflowError } {
+    let migs = workflow_migrations()
+    let mig_res = try bloodkit.sqlite.apply_migrations(mut db, migs.view_of())
+    if mig_res is .Err(_) {
+        bsqlite.Database.close(move db)
+        fail storage_err("apply_migrations", "Failed applying workflow SQLite schema migrations.")
+    }
+    SqliteWorkflowStore {
+        db: move db,
+        stats: bloodkit.sqlite.BusyStats {},
+    }
+}
+
+pub fn SqliteWorkflowStore.open_wal(
+    path: str,
+) -> SqliteWorkflowStore needs { std.sys.Fs, std.sys.Random } fails { bloodflows.core.WorkflowError } {
+    let db = match move try bloodkit.sqlite.open_wal_db(path) {
+        .Ok(d) => move d,
+        .Err(_) => fail storage_err("open_wal", "Failed opening WAL SQLite database."),
+    }
+    init_sqlite_store(move db)?
+}
+
+pub fn SqliteWorkflowStore.open_memory() -> SqliteWorkflowStore needs { std.sys.Fs, std.sys.Random } fails { bloodflows.core.WorkflowError } {
+    let db = match move try bloodkit.sqlite.open_memory_db() {
+        .Ok(d) => move d,
+        .Err(_) => fail storage_err("open_memory", "Failed opening in-memory SQLite database."),
+    }
+    init_sqlite_store(move db)?
+}
+
+pub fn SqliteWorkflowStore.close(move store: SqliteWorkflowStore) needs { std.sys.Fs } {
+    bsqlite.Database.close(move store.db)
+}
+
+pub fn SqliteWorkflowStore.begin_immediate(
+    mut store: SqliteWorkflowStore,
+) needs { std.sys.Fs, std.sys.Clock } fails { bloodflows.core.WorkflowError } {
+    let attempt = 0i64
+    while attempt < bloodkit.sqlite.DEFAULT_BUSY_MAX_TRIES {
+        match try store.db.exec("BEGIN IMMEDIATE") {
+            .Ok(_) => return,
+            .Err(.Busy) => {
+                let ms = bloodkit.sqlite.busy_backoff_ms(attempt)
+                store.stats.retries = store.stats.retries + 1u64
+                store.stats.total_backoff_ms = store.stats.total_backoff_ms + ms.to_u64()
+                std.time.sleep(std.time.millis(ms))
+            },
+            .Err(_) => fail storage_err("begin_immediate", "SQLite BEGIN IMMEDIATE failed."),
+        }
+        attempt = attempt + 1i64
+    }
+    match try store.db.exec("BEGIN IMMEDIATE") {
+        .Ok(_) => (),
+        .Err(_) => fail storage_err("begin_immediate", "SQLite BEGIN IMMEDIATE failed after busy retries."),
+    }
+}
+
+pub fn SqliteWorkflowStore.commit(
+    mut store: SqliteWorkflowStore,
+) needs { std.sys.Fs } fails { bloodflows.core.WorkflowError } {
+    match try store.db.exec("COMMIT") {
+        .Ok(_) => {
+            store.stats.transactions = store.stats.transactions + 1u64
+        },
+        .Err(_) => fail storage_err("commit", "SQLite COMMIT failed."),
+    }
+}
+
+pub fn SqliteWorkflowStore.rollback(mut store: SqliteWorkflowStore) needs { std.sys.Fs } {
+    let _ = try store.db.exec("ROLLBACK")
+    store.stats.rollbacks = store.stats.rollbacks + 1u64
+}
+
+priv fn row_to_instance(row: bsqlite.OutRow) -> bloodflows.core.WorkflowInstance fails { bloodflows.core.WorkflowError } {
+    let actors = decode_string_map(bloodkit.sqlite.row_str(row, 12u64))?
+    let meta = decode_string_map(bloodkit.sqlite.row_str(row, 13u64))?
+    bloodflows.core.WorkflowInstance {
+        project_id: bloodkit.sqlite.row_str(row, 0u64),
+        id: bloodkit.sqlite.row_str(row, 1u64),
+        workflow_id: bloodkit.sqlite.row_str(row, 2u64),
+        state: bloodkit.sqlite.row_str(row, 3u64),
+        rev: bloodkit.sqlite.row_i64(row, 4u64),
+        version: bloodkit.sqlite.row_i64(row, 5u64),
+        revisions_used: bloodkit.sqlite.row_i64(row, 6u64),
+        retries_used: bloodkit.sqlite.row_i64(row, 7u64),
+        due_at: row_opt_i64(row, 8u64),
+        held_at: row_opt_i64(row, 9u64),
+        hold_reason: row_opt_str(row, 10u64),
+        is_test_mode: bloodkit.sqlite.row_bool(row, 11u64),
+        actors_by_action: actors,
+        metadata: meta,
+        created_at: bloodkit.sqlite.row_i64(row, 14u64),
+        updated_at: bloodkit.sqlite.row_i64(row, 15u64),
+    }
+}
+
+priv fn row_to_event(row: bsqlite.OutRow) -> bloodflows.core.WorkflowEvent {
+    bloodflows.core.WorkflowEvent {
+        project_id: bloodkit.sqlite.row_str(row, 0u64),
+        instance_id: bloodkit.sqlite.row_str(row, 1u64),
+        seq: bloodkit.sqlite.row_i64(row, 2u64),
+        workflow_id: bloodkit.sqlite.row_str(row, 3u64),
+        from_state: row_opt_str(row, 4u64),
+        to_state: bloodkit.sqlite.row_str(row, 5u64),
+        action: bloodkit.sqlite.row_str(row, 6u64),
+        actor_id: bloodkit.sqlite.row_str(row, 7u64),
+        actor_role: bloodkit.sqlite.row_str(row, 8u64),
+        rev: bloodkit.sqlite.row_i64(row, 9u64),
+        version: bloodkit.sqlite.row_i64(row, 10u64),
+        idempotency_key: bloodkit.sqlite.row_str(row, 11u64),
+        note: row_opt_str(row, 12u64),
+        by_clock: bloodkit.sqlite.row_bool(row, 13u64),
+        at: bloodkit.sqlite.row_i64(row, 14u64),
+    }
+}
+
+priv fn row_to_outbox(row: bsqlite.OutRow) -> bloodflows.core.WorkflowOutboxItem {
+    let mode_str = bloodkit.sqlite.row_str(row, 6u64)
+    bloodflows.core.WorkflowOutboxItem {
+        project_id: bloodkit.sqlite.row_str(row, 0u64),
+        id: bloodkit.sqlite.row_str(row, 1u64),
+        instance_id: bloodkit.sqlite.row_str(row, 2u64),
+        workflow_id: bloodkit.sqlite.row_str(row, 3u64),
+        topic: bloodkit.sqlite.row_str(row, 4u64),
+        channel: parse_outbox_channel(bloodkit.sqlite.row_str(row, 5u64)),
+        is_test_mode: mode_str == "test",
+        payload_json: bloodkit.sqlite.row_str(row, 7u64),
+        status: parse_outbox_status(bloodkit.sqlite.row_str(row, 8u64)),
+        attempts: bloodkit.sqlite.row_i64(row, 9u64),
+        max_attempts: bloodkit.sqlite.row_i64(row, 10u64),
+        next_attempt_at: bloodkit.sqlite.row_i64(row, 11u64),
+        last_error: row_opt_str(row, 12u64),
+        created_at: bloodkit.sqlite.row_i64(row, 13u64),
+        updated_at: bloodkit.sqlite.row_i64(row, 14u64),
+    }
+}
+
+pub fn SqliteWorkflowStore.get_instance(
+    mut store: SqliteWorkflowStore,
+    project_id: str,
+    instance_id: str,
+) -> Option<bloodflows.core.WorkflowInstance> needs { std.sys.Fs } fails { bloodflows.core.WorkflowError } {
+    let sql = "$SQL_SELECT_INSTANCE_COLS WHERE project_id = ?1 AND id = ?2"
+    let params: Vec<bsqlite.OwnedVal> = [
+        bloodkit.sqlite.sql_text(project_id),
+        bloodkit.sqlite.sql_text(instance_id),
+    ]
+    let rs = match try store.db.query_params(sql, params.view_of()) {
+        .Ok(r) => r,
+        .Err(_) => fail storage_err("get_instance", "Failed querying workflow_instances."),
+    }
+    if rs.rows.is_empty() {
+        return .None
+    }
+    .Some(row_to_instance(rs.rows[0u64])?)
+}
+
+priv fn push_instance_mutable_params(
+    mut params: Vec<bsqlite.OwnedVal>,
+    inst: bloodflows.core.WorkflowInstance,
+) {
+    params.push(bloodkit.sqlite.sql_text(inst.state))
+    params.push(bloodkit.sqlite.sql_int(inst.rev))
+    params.push(bloodkit.sqlite.sql_int(inst.version))
+    params.push(bloodkit.sqlite.sql_int(inst.revisions_used))
+    params.push(bloodkit.sqlite.sql_int(inst.retries_used))
+    params.push(opt_int_param(inst.due_at))
+    params.push(opt_int_param(inst.held_at))
+    params.push(opt_text_param(inst.hold_reason))
+}
+
+pub fn SqliteWorkflowStore.insert_instance(
+    mut store: SqliteWorkflowStore,
+    inst: bloodflows.core.WorkflowInstance,
+) -> bool needs { std.sys.Fs } fails { bloodflows.core.WorkflowError } {
+    let sql = "INSERT OR IGNORE INTO workflow_instances (project_id, id, workflow_id, state, rev, version, revisions_used, retries_used, due_at, held_at, hold_reason, is_test_mode, actors_by_action, metadata, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)"
+    let params: Vec<bsqlite.OwnedVal> = [
+        bloodkit.sqlite.sql_text(inst.project_id),
+        bloodkit.sqlite.sql_text(inst.id),
+        bloodkit.sqlite.sql_text(inst.workflow_id),
+    ]
+    push_instance_mutable_params(mut params, inst)
+    params.push(bloodkit.sqlite.sql_bool(inst.is_test_mode))
+    params.push(bloodkit.sqlite.sql_text(bloodflows.core.canonical_map_json(inst.actors_by_action)))
+    params.push(bloodkit.sqlite.sql_text(bloodflows.core.canonical_map_json(inst.metadata)))
+    params.push(bloodkit.sqlite.sql_int(inst.created_at))
+    params.push(bloodkit.sqlite.sql_int(inst.updated_at))
+    let changed = match try store.db.exec_params(sql, params.view_of()) {
+        .Ok(n) => n,
+        .Err(_) => fail storage_err("insert_instance", "Failed inserting workflow instance."),
+    }
+    if changed > 0i64 {
+        store.stats.rows_affected = store.stats.rows_affected + changed.to_u64()
+    }
+    changed == 1i64
+}
+
+pub fn SqliteWorkflowStore.update_instance_cas(
+    mut store: SqliteWorkflowStore,
+    inst: bloodflows.core.WorkflowInstance,
+    expected_rev: i64,
+) -> bool needs { std.sys.Fs } fails { bloodflows.core.WorkflowError } {
+    let sql = "UPDATE workflow_instances SET state = ?1, rev = ?2, version = ?3, revisions_used = ?4, retries_used = ?5, due_at = ?6, held_at = ?7, hold_reason = ?8, actors_by_action = ?9, metadata = ?10, updated_at = ?11 WHERE project_id = ?12 AND id = ?13 AND rev = ?14"
+    let params: Vec<bsqlite.OwnedVal> = []
+    push_instance_mutable_params(mut params, inst)
+    params.push(bloodkit.sqlite.sql_text(bloodflows.core.canonical_map_json(inst.actors_by_action)))
+    params.push(bloodkit.sqlite.sql_text(bloodflows.core.canonical_map_json(inst.metadata)))
+    params.push(bloodkit.sqlite.sql_int(inst.updated_at))
+    params.push(bloodkit.sqlite.sql_text(inst.project_id))
+    params.push(bloodkit.sqlite.sql_text(inst.id))
+    params.push(bloodkit.sqlite.sql_int(expected_rev))
+    let changed = match try store.db.exec_params(sql, params.view_of()) {
+        .Ok(n) => n,
+        .Err(_) => fail storage_err("update_instance_cas", "Failed CAS update on workflow_instances."),
+    }
+    if changed > 0i64 {
+        store.stats.rows_affected = store.stats.rows_affected + changed.to_u64()
+    }
+    changed == 1i64
+}
+
+pub fn SqliteWorkflowStore.list_instances(
+    mut store: SqliteWorkflowStore,
+    query: bloodflows.core.ListInstancesQuery,
+) -> Vec<bloodflows.core.WorkflowInstance> needs { std.sys.Fs } fails { bloodflows.core.WorkflowError } {
+    let lim = clamp_adapter_limit(query.limit, 50u64, 500u64)
+    let sql = "$SQL_SELECT_INSTANCE_COLS WHERE project_id = ?1 AND (?2 IS NULL OR workflow_id = ?3) AND (?4 IS NULL OR state = ?5) AND (?6 IS NULL OR updated_at < ?7 OR (?8 IS NOT NULL AND updated_at = ?9 AND id > ?10)) ORDER BY updated_at DESC, id ASC LIMIT ?11"
+    let params: Vec<bsqlite.OwnedVal> = [
+        bloodkit.sqlite.sql_text(query.project_id),
+        opt_text_param(query.workflow_id),
+        opt_text_param(query.workflow_id),
+        opt_text_param(query.state),
+        opt_text_param(query.state),
+        opt_int_param(query.cursor_updated_at),
+        opt_int_param(query.cursor_updated_at),
+        opt_text_param(query.cursor_id),
+        opt_int_param(query.cursor_updated_at),
+        opt_text_param(query.cursor_id),
+        bloodkit.sqlite.sql_int(lim.to_i64()),
+    ]
+    let rs = match try store.db.query_params(sql, params.view_of()) {
+        .Ok(r) => r,
+        .Err(_) => fail storage_err("list_instances", "Failed listing workflow_instances."),
+    }
+    let out: Vec<bloodflows.core.WorkflowInstance> = []
+    for row in rs.rows {
+        out.push(row_to_instance(row)?)
+    }
+    out
+}
+
+pub fn SqliteWorkflowStore.list_overdue(
+    mut store: SqliteWorkflowStore,
+    project_id: str,
+    workflow_id: str,
+    now_ms: i64,
+    limit: u64,
+) -> Vec<bloodflows.core.WorkflowInstance> needs { std.sys.Fs } fails { bloodflows.core.WorkflowError } {
+    let lim = clamp_adapter_limit(limit, 50u64, 500u64)
+    let sql = "$SQL_SELECT_INSTANCE_COLS WHERE project_id = ?1 AND workflow_id = ?2 AND due_at IS NOT NULL AND due_at <= ?3 ORDER BY due_at ASC, id ASC LIMIT ?4"
+    let params: Vec<bsqlite.OwnedVal> = [
+        bloodkit.sqlite.sql_text(project_id),
+        bloodkit.sqlite.sql_text(workflow_id),
+        bloodkit.sqlite.sql_int(now_ms),
+        bloodkit.sqlite.sql_int(lim.to_i64()),
+    ]
+    let rs = match try store.db.query_params(sql, params.view_of()) {
+        .Ok(r) => r,
+        .Err(_) => fail storage_err("list_overdue", "Failed querying overdue workflow instances."),
+    }
+    let out: Vec<bloodflows.core.WorkflowInstance> = []
+    for row in rs.rows {
+        out.push(row_to_instance(row)?)
+    }
+    out
+}
+
+pub fn SqliteWorkflowStore.count_by_state(
+    mut store: SqliteWorkflowStore,
+    project_id: str,
+    workflow_id: Option<str>,
+) -> Map<str, u64> needs { std.sys.Fs } fails { bloodflows.core.WorkflowError } {
+    let rs = match workflow_id {
+        .Some(wf_id) => {
+            let params: Vec<bsqlite.OwnedVal> = [
+                bloodkit.sqlite.sql_text(project_id),
+                bloodkit.sqlite.sql_text(wf_id),
+            ]
+            match try store.db.query_params(
+                "SELECT state, COUNT(*) FROM workflow_instances WHERE project_id = ?1 AND workflow_id = ?2 GROUP BY state",
+                params.view_of(),
+            ) {
+                .Ok(r) => r,
+                .Err(_) => fail storage_err("count_by_state", "Failed counting workflow states."),
+            }
+        },
+        .None => {
+            let params: Vec<bsqlite.OwnedVal> = [bloodkit.sqlite.sql_text(project_id)]
+            match try store.db.query_params(
+                "SELECT state, COUNT(*) FROM workflow_instances WHERE project_id = ?1 GROUP BY state",
+                params.view_of(),
+            ) {
+                .Ok(r) => r,
+                .Err(_) => fail storage_err("count_by_state", "Failed counting workflow states."),
+            }
+        },
+    }
+    let out: Map<str, u64> = Map.new()
+    for row in rs.rows {
+        let st = bloodkit.sqlite.row_str(row, 0u64)
+        let cnt = bloodkit.sqlite.row_i64(row, 1u64)
+        if cnt > 0i64 {
+            out.insert(st, cnt.to_u64())
+        }
+    }
+    out
+}
+
+pub fn SqliteWorkflowStore.append_event(
+    mut store: SqliteWorkflowStore,
+    event: bloodflows.core.WorkflowEvent,
+) needs { std.sys.Fs } fails { bloodflows.core.WorkflowError } {
+    let sql = "INSERT INTO workflow_events (project_id, instance_id, seq, workflow_id, from_state, to_state, action, actor_id, actor_role, rev, version, idempotency_key, note, by_clock, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)"
+    let params: Vec<bsqlite.OwnedVal> = [
+        bloodkit.sqlite.sql_text(event.project_id),
+        bloodkit.sqlite.sql_text(event.instance_id),
+        bloodkit.sqlite.sql_int(event.seq),
+        bloodkit.sqlite.sql_text(event.workflow_id),
+        opt_text_param(event.from_state),
+        bloodkit.sqlite.sql_text(event.to_state),
+        bloodkit.sqlite.sql_text(event.action),
+        bloodkit.sqlite.sql_text(event.actor_id),
+        bloodkit.sqlite.sql_text(event.actor_role),
+        bloodkit.sqlite.sql_int(event.rev),
+        bloodkit.sqlite.sql_int(event.version),
+        bloodkit.sqlite.sql_text(event.idempotency_key),
+        opt_text_param(event.note),
+        bloodkit.sqlite.sql_bool(event.by_clock),
+        bloodkit.sqlite.sql_int(event.at),
+    ]
+    match try store.db.exec_params(sql, params.view_of()) {
+        .Ok(n) => {
+            if n > 0i64 {
+                store.stats.rows_affected = store.stats.rows_affected + n.to_u64()
+            }
+        },
+        .Err(_) => fail storage_err("append_event", "Failed inserting workflow audit event."),
+    }
+}
+
+pub fn SqliteWorkflowStore.get_event(
+    mut store: SqliteWorkflowStore,
+    project_id: str,
+    instance_id: str,
+    seq: i64,
+) -> Option<bloodflows.core.WorkflowEvent> needs { std.sys.Fs } fails { bloodflows.core.WorkflowError } {
+    let sql = "$SQL_SELECT_EVENT_COLS WHERE project_id = ?1 AND instance_id = ?2 AND seq = ?3"
+    let params: Vec<bsqlite.OwnedVal> = [
+        bloodkit.sqlite.sql_text(project_id),
+        bloodkit.sqlite.sql_text(instance_id),
+        bloodkit.sqlite.sql_int(seq),
+    ]
+    let rs = match try store.db.query_params(sql, params.view_of()) {
+        .Ok(r) => r,
+        .Err(_) => fail storage_err("get_event", "Failed fetching workflow event."),
+    }
+    if rs.rows.is_empty() {
+        return .None
+    }
+    .Some(row_to_event(rs.rows[0u64]))
+}
+
+pub fn SqliteWorkflowStore.list_events(
+    mut store: SqliteWorkflowStore,
+    query: bloodflows.core.ListEventsQuery,
+) -> Vec<bloodflows.core.WorkflowEvent> needs { std.sys.Fs } fails { bloodflows.core.WorkflowError } {
+    let lim = clamp_adapter_limit(query.limit, 100u64, 1000u64)
+    let after = query.after_seq ?? 0i64
+    let sql = "$SQL_SELECT_EVENT_COLS WHERE project_id = ?1 AND instance_id = ?2 AND seq > ?3 ORDER BY seq ASC LIMIT ?4"
+    let params: Vec<bsqlite.OwnedVal> = [
+        bloodkit.sqlite.sql_text(query.project_id),
+        bloodkit.sqlite.sql_text(query.instance_id),
+        bloodkit.sqlite.sql_int(after),
+        bloodkit.sqlite.sql_int(lim.to_i64()),
+    ]
+    let rs = match try store.db.query_params(sql, params.view_of()) {
+        .Ok(r) => r,
+        .Err(_) => fail storage_err("list_events", "Failed listing workflow events."),
+    }
+    let out: Vec<bloodflows.core.WorkflowEvent> = []
+    for row in rs.rows {
+        out.push(row_to_event(row))
+    }
+    out
+}
+
+pub fn SqliteWorkflowStore.get_idempotency(
+    mut store: SqliteWorkflowStore,
+    project_id: str,
+    instance_id: str,
+    idempotency_key: str,
+) -> Option<bloodflows.core.StoredIdempotency> needs { std.sys.Fs } fails { bloodflows.core.WorkflowError } {
+    let sql = "SELECT instance_id, rev, event_seq, outbox_ids, request_hash FROM workflow_idempotency WHERE project_id = ?1 AND instance_id = ?2 AND idempotency_key = ?3"
+    let params: Vec<bsqlite.OwnedVal> = [
+        bloodkit.sqlite.sql_text(project_id),
+        bloodkit.sqlite.sql_text(instance_id),
+        bloodkit.sqlite.sql_text(idempotency_key),
+    ]
+    let rs = match try store.db.query_params(sql, params.view_of()) {
+        .Ok(r) => r,
+        .Err(_) => fail storage_err("get_idempotency", "Failed reading workflow_idempotency."),
+    }
+    if rs.rows.is_empty() {
+        return .None
+    }
+    let r = rs.rows[0u64]
+    let ids = decode_string_vec(bloodkit.sqlite.row_str(r, 3u64))?
+    .Some(bloodflows.core.StoredIdempotency {
+        instance_id: bloodkit.sqlite.row_str(r, 0u64),
+        rev: bloodkit.sqlite.row_i64(r, 1u64),
+        event_seq: bloodkit.sqlite.row_i64(r, 2u64),
+        outbox_ids: ids,
+        request_hash: bloodkit.sqlite.row_str(r, 4u64),
+    })
+}
+
+pub fn SqliteWorkflowStore.save_idempotency(
+    mut store: SqliteWorkflowStore,
+    project_id: str,
+    instance_id: str,
+    idempotency_key: str,
+    result: bloodflows.core.StoredIdempotency,
+    created_at: i64,
+) needs { std.sys.Fs } fails { bloodflows.core.WorkflowError } {
+    let sql = "INSERT OR IGNORE INTO workflow_idempotency (project_id, instance_id, idempotency_key, rev, event_seq, outbox_ids, request_hash, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"
+    let params: Vec<bsqlite.OwnedVal> = [
+        bloodkit.sqlite.sql_text(project_id),
+        bloodkit.sqlite.sql_text(instance_id),
+        bloodkit.sqlite.sql_text(idempotency_key),
+        bloodkit.sqlite.sql_int(result.rev),
+        bloodkit.sqlite.sql_int(result.event_seq),
+        bloodkit.sqlite.sql_text(encode_string_vec(result.outbox_ids.view_of())),
+        bloodkit.sqlite.sql_text(result.request_hash),
+        bloodkit.sqlite.sql_int(created_at),
+    ]
+    match try store.db.exec_params(sql, params.view_of()) {
+        .Ok(n) => {
+            if n > 0i64 {
+                store.stats.rows_affected = store.stats.rows_affected + n.to_u64()
+            }
+        },
+        .Err(_) => fail storage_err("save_idempotency", "Failed saving workflow_idempotency."),
+    }
+}
+
+pub fn SqliteWorkflowStore.enqueue_outbox(
+    mut store: SqliteWorkflowStore,
+    items: [bloodflows.core.WorkflowOutboxItem],
+) needs { std.sys.Fs } fails { bloodflows.core.WorkflowError } {
+    let sql = "INSERT OR IGNORE INTO workflow_outbox (project_id, id, instance_id, workflow_id, topic, channel, mode, payload_json, status, attempts, max_attempts, next_attempt_at, last_error, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)"
+    for it in items {
+        let mode_str = if it.is_test_mode { "test" } else { "live" }
+        let params: Vec<bsqlite.OwnedVal> = [
+            bloodkit.sqlite.sql_text(it.project_id),
+            bloodkit.sqlite.sql_text(it.id),
+            bloodkit.sqlite.sql_text(it.instance_id),
+            bloodkit.sqlite.sql_text(it.workflow_id),
+            bloodkit.sqlite.sql_text(it.topic),
+            bloodkit.sqlite.sql_text(bloodflows.core.outbox_channel_key(it.channel)),
+            bloodkit.sqlite.sql_text(mode_str),
+            bloodkit.sqlite.sql_text(it.payload_json),
+            bloodkit.sqlite.sql_text(bloodflows.core.outbox_status_key(it.status)),
+            bloodkit.sqlite.sql_int(it.attempts),
+            bloodkit.sqlite.sql_int(it.max_attempts),
+            bloodkit.sqlite.sql_int(it.next_attempt_at),
+            opt_text_param(it.last_error),
+            bloodkit.sqlite.sql_int(it.created_at),
+            bloodkit.sqlite.sql_int(it.updated_at),
+        ]
+        match try store.db.exec_params(sql, params.view_of()) {
+            .Ok(n) => {
+                if n > 0i64 {
+                    store.stats.rows_affected = store.stats.rows_affected + n.to_u64()
+                }
+            },
+            .Err(_) => fail storage_err("enqueue_outbox", "Failed inserting workflow_outbox item."),
+        }
+    }
+}
+
+pub fn SqliteWorkflowStore.get_outbox_by_ids(
+    mut store: SqliteWorkflowStore,
+    project_id: str,
+    ids: [str],
+) -> Vec<bloodflows.core.WorkflowOutboxItem> needs { std.sys.Fs } fails { bloodflows.core.WorkflowError } {
+    let sql = "$SQL_SELECT_OUTBOX_COLS WHERE project_id = ?1 AND id = ?2"
+    let out: Vec<bloodflows.core.WorkflowOutboxItem> = []
+    for id in ids {
+        let params: Vec<bsqlite.OwnedVal> = [
+            bloodkit.sqlite.sql_text(project_id),
+            bloodkit.sqlite.sql_text(id),
+        ]
+        let rs = match try store.db.query_params(sql, params.view_of()) {
+            .Ok(r) => r,
+            .Err(_) => fail storage_err("get_outbox_by_ids", "Failed querying workflow_outbox."),
+        }
+        if !rs.rows.is_empty() {
+            out.push(row_to_outbox(rs.rows[0u64]))
+        }
+    }
+    out
+}
+
+pub fn SqliteWorkflowStore.list_due_outbox(
+    mut store: SqliteWorkflowStore,
+    project_id: str,
+    now_ms: i64,
+    limit: u64,
+) -> Vec<bloodflows.core.WorkflowOutboxItem> needs { std.sys.Fs } fails { bloodflows.core.WorkflowError } {
+    let lim = clamp_adapter_limit(limit, 50u64, 500u64)
+    let sql = "$SQL_SELECT_OUTBOX_COLS WHERE project_id = ?1 AND status = 'pending' AND next_attempt_at <= ?2 ORDER BY next_attempt_at ASC, created_at ASC, id ASC LIMIT ?3"
+    let params: Vec<bsqlite.OwnedVal> = [
+        bloodkit.sqlite.sql_text(project_id),
+        bloodkit.sqlite.sql_int(now_ms),
+        bloodkit.sqlite.sql_int(lim.to_i64()),
+    ]
+    let rs = match try store.db.query_params(sql, params.view_of()) {
+        .Ok(r) => r,
+        .Err(_) => fail storage_err("list_due_outbox", "Failed listing due workflow_outbox items."),
+    }
+    let out: Vec<bloodflows.core.WorkflowOutboxItem> = []
+    for row in rs.rows {
+        out.push(row_to_outbox(row))
+    }
+    out
+}
+
+pub fn SqliteWorkflowStore.list_dead_letter_outbox(
+    mut store: SqliteWorkflowStore,
+    project_id: str,
+    limit: u64,
+) -> Vec<bloodflows.core.WorkflowOutboxItem> needs { std.sys.Fs } fails { bloodflows.core.WorkflowError } {
+    let lim = clamp_adapter_limit(limit, 50u64, 500u64)
+    let sql = "$SQL_SELECT_OUTBOX_COLS WHERE project_id = ?1 AND status = 'dead_letter' ORDER BY updated_at DESC, id ASC LIMIT ?2"
+    let params: Vec<bsqlite.OwnedVal> = [
+        bloodkit.sqlite.sql_text(project_id),
+        bloodkit.sqlite.sql_int(lim.to_i64()),
+    ]
+    let rs = match try store.db.query_params(sql, params.view_of()) {
+        .Ok(r) => r,
+        .Err(_) => fail storage_err("list_dead_letter_outbox", "Failed listing dead-letter outbox items."),
+    }
+    let out: Vec<bloodflows.core.WorkflowOutboxItem> = []
+    for row in rs.rows {
+        out.push(row_to_outbox(row))
+    }
+    out
+}
+
+pub fn SqliteWorkflowStore.update_outbox(
+    mut store: SqliteWorkflowStore,
+    item: bloodflows.core.WorkflowOutboxItem,
+) needs { std.sys.Fs } fails { bloodflows.core.WorkflowError } {
+    let sql = "UPDATE workflow_outbox SET status = ?1, attempts = ?2, next_attempt_at = ?3, last_error = ?4, updated_at = ?5 WHERE project_id = ?6 AND id = ?7"
+    let params: Vec<bsqlite.OwnedVal> = [
+        bloodkit.sqlite.sql_text(bloodflows.core.outbox_status_key(item.status)),
+        bloodkit.sqlite.sql_int(item.attempts),
+        bloodkit.sqlite.sql_int(item.next_attempt_at),
+        opt_text_param(item.last_error),
+        bloodkit.sqlite.sql_int(item.updated_at),
+        bloodkit.sqlite.sql_text(item.project_id),
+        bloodkit.sqlite.sql_text(item.id),
+    ]
+    match try store.db.exec_params(sql, params.view_of()) {
+        .Ok(n) => {
+            if n > 0i64 {
+                store.stats.rows_affected = store.stats.rows_affected + n.to_u64()
+            }
+        },
+        .Err(_) => fail storage_err("update_outbox", "Failed updating workflow_outbox item."),
+    }
+}
+
+pub fn SqliteWorkflowStore.archive_closed_events(
+    mut store: SqliteWorkflowStore,
+    project_id: str,
+    terminal_states: [str],
+    older_than_ms: i64,
+) -> u64 needs { std.sys.Fs } fails { bloodflows.core.WorkflowError } {
+    if terminal_states.is_empty() {
+        return 0u64
+    }
+    if terminal_states.len > 64u64 {
+        fail bloodflows.core.wf_error(
+            .InvalidInput,
+            400u16,
+            "Too many terminal states passed to archive_closed_events",
+            "Terminal state archive list is capped at 64 states.",
+            "Pass compiled.spec.terminal_states.",
+        )
+    }
+    let sql = "DELETE FROM workflow_events WHERE project_id = ?1 AND instance_id IN (SELECT id FROM workflow_instances WHERE project_id = ?2 AND state = ?3 AND updated_at < ?4) AND seq < (SELECT max(seq) FROM workflow_events e2 WHERE e2.project_id = workflow_events.project_id AND e2.instance_id = workflow_events.instance_id)"
+    let deleted = 0u64
+    for state in terminal_states {
+        let params: Vec<bsqlite.OwnedVal> = [
+            bloodkit.sqlite.sql_text(project_id),
+            bloodkit.sqlite.sql_text(project_id),
+            bloodkit.sqlite.sql_text(state),
+            bloodkit.sqlite.sql_int(older_than_ms),
+        ]
+        let n = match try store.db.exec_params(sql, params.view_of()) {
+            .Ok(c) => c,
+            .Err(_) => fail storage_err("archive_closed_events", "Failed archiving closed workflow events."),
+        }
+        if n > 0i64 {
+            deleted = deleted + n.to_u64()
+        }
+    }
+    deleted
+}

@@ -1,0 +1,477 @@
+namespace bloodflows.adapters
+
+priv struct SqliteSettleOutcome {
+    instance: bloodflows.core.WorkflowInstance,
+    settled_count: u64,
+    outbox: Vec<bloodflows.core.WorkflowOutboxItem>,
+}
+
+priv fn sqlite_try_replay_idem(
+    mut store: SqliteWorkflowStore,
+    project_id: str,
+    instance_id: str,
+    idempotency_key: str,
+    req_hash: str,
+) -> Option<bloodflows.core.TransitionResult> needs { std.sys.Fs } fails { bloodflows.core.WorkflowError } {
+    let .Some(prev) = store.get_idempotency(project_id, instance_id, idempotency_key)? else {
+        return .None
+    }
+    if !prev.request_hash.is_empty() && prev.request_hash != req_hash {
+        fail bloodflows.core.wf_error(
+            .IdempotencyConflict,
+            409u16,
+            "Idempotency key \"$idempotency_key\" already used for a different request",
+            "Mismatched idempotency replay is refused.",
+            "Generate a fresh idempotency_key for each distinct action.",
+        )
+    }
+    let .Some(inst) = store.get_instance(project_id, instance_id)? else { return .None }
+    let .Some(ev) = store.get_event(project_id, instance_id, prev.event_seq)? else { return .None }
+    let outbox = store.get_outbox_by_ids(project_id, prev.outbox_ids.view_of())?
+    .Some(bloodflows.core.TransitionResult {
+        instance: inst,
+        event: ev,
+        outbox_enqueued: outbox,
+        settled_count: 0u64,
+        replayed: true,
+    })
+}
+
+priv fn sqlite_settle_in_tx(
+    compiled: bloodflows.core.CompiledWorkflow,
+    mut store: SqliteWorkflowStore,
+    initial: bloodflows.core.WorkflowInstance,
+    now_ms: i64,
+) -> SqliteSettleOutcome needs { std.sys.Fs } fails { bloodflows.core.WorkflowError } {
+    let current = initial.clone()
+    let count = 0u64
+    let outbox: Vec<bloodflows.core.WorkflowOutboxItem> = []
+    loop {
+        let .Some(step) = bloodflows.core.evaluate_clock_step(compiled, current, now_ms, count)? else { break }
+        if !store.update_instance_cas(step.instance, current.rev)? {
+            fail bloodflows.core.wf_error(
+                .StaleRevision,
+                409u16,
+                "Concurrent update during clock settlement",
+                "Another writer updated this workflow first.",
+                "Reload and retry.",
+            )
+        }
+        store.append_event(step.event)?
+        if !step.outbox.is_empty() {
+            store.enqueue_outbox(step.outbox.view_of())?
+            for item in move step.outbox {
+                outbox.push(move item)
+            }
+        }
+        current = step.instance
+        count = count + 1u64
+    }
+    SqliteSettleOutcome { instance: current, settled_count: count, outbox }
+}
+
+priv fn sqlite_load_instance_for_wf(
+    compiled: bloodflows.core.CompiledWorkflow,
+    mut store: SqliteWorkflowStore,
+    project_id: str,
+    instance_id: str,
+) -> bloodflows.core.WorkflowInstance needs { std.sys.Fs } fails { bloodflows.core.WorkflowError } {
+    let .Some(loaded) = store.get_instance(project_id, instance_id)? else {
+        fail bloodflows.core.wf_error(
+            .NotFound,
+            404u16,
+            "Workflow instance \"$instance_id\" not found",
+            "Unknown instance or wrong project.",
+            "Verify instance_id and project_id.",
+        )
+    }
+    if loaded.workflow_id != compiled.spec.id {
+        fail bloodflows.core.wf_error(
+            .NotFound,
+            404u16,
+            "Workflow instance \"$instance_id\" not found",
+            "Instance belongs to a different workflow.",
+            "Verify workflow_id and instance_id.",
+        )
+    }
+    loaded
+}
+
+priv fn sqlite_create_in_tx(
+    mut store: SqliteWorkflowStore,
+    req: bloodflows.core.CreateInstanceRequest,
+    computed: bloodflows.core.ComputedCreate,
+) -> bloodflows.core.TransitionResult needs { std.sys.Fs } fails { bloodflows.core.WorkflowError } {
+    if sqlite_try_replay_idem(mut store, req.project_id, req.id, req.idempotency_key, computed.idem.request_hash)? is .Some(rep) {
+        return rep
+    }
+    if !store.insert_instance(computed.instance)? {
+        fail bloodflows.core.wf_error(
+            .AlreadyExists,
+            409u16,
+            "Workflow instance \"${req.id}\" already exists",
+            "Duplicate create with a different idempotency_key is refused.",
+            "Use a unique id or reuse the original idempotency_key.",
+        )
+    }
+    store.append_event(computed.event)?
+    store.save_idempotency(req.project_id, req.id, req.idempotency_key, computed.idem, req.now_ms)?
+    bloodflows.core.TransitionResult {
+        instance: computed.instance.clone(),
+        event: computed.event.clone(),
+        outbox_enqueued: [],
+        settled_count: 0u64,
+        replayed: false,
+    }
+}
+
+pub fn sqlite_create_workflow_instance(
+    compiled: bloodflows.core.CompiledWorkflow,
+    mut store: SqliteWorkflowStore,
+    req: bloodflows.core.CreateInstanceRequest,
+) -> bloodflows.core.TransitionResult needs { std.sys.Fs, std.sys.Clock } fails { bloodflows.core.WorkflowError } {
+    let computed = bloodflows.core.evaluate_create(compiled, req)?
+    store.begin_immediate()?
+    match try sqlite_create_in_tx(mut store, req, computed) {
+        .Ok(res) => {
+            store.commit()?
+            res
+        },
+        .Err(e) => {
+            store.rollback()
+            fail e
+        },
+    }
+}
+
+priv fn validate_sqlite_actor_req(
+    project_id: str,
+    instance_id: str,
+    actor_id: str,
+    idempotency_key: str,
+    now_ms: i64,
+) fails { bloodflows.core.WorkflowError } {
+    bloodflows.core.assert_valid_project_id(project_id)?
+    bloodflows.core.assert_valid_identifier("instance_id", instance_id, bloodflows.core.MAX_INSTANCE_ID_LENGTH)?
+    bloodflows.core.assert_valid_identifier("actor_id", actor_id, bloodflows.core.MAX_ACTOR_ID_LENGTH)?
+    bloodflows.core.assert_valid_identifier("idempotency_key", idempotency_key, bloodflows.core.MAX_IDEMPOTENCY_KEY_LENGTH)?
+    bloodflows.core.assert_valid_timestamp(now_ms)?
+}
+
+priv fn needs_clock_settlement(
+    compiled: bloodflows.core.CompiledWorkflow,
+    peek: bloodflows.core.WorkflowInstance,
+    now_ms: i64,
+) -> bool {
+    let .Some(due) = peek.due_at else { return false }
+    if now_ms < due {
+        return false
+    }
+    !(compiled.spec.policy.freeze_on_payment_hold && peek.held_at.is_some())
+}
+
+pub fn sqlite_read_and_settle_instance(
+    compiled: bloodflows.core.CompiledWorkflow,
+    mut store: SqliteWorkflowStore,
+    project_id: str,
+    instance_id: str,
+    now_ms: i64,
+) -> Option<bloodflows.core.WorkflowInstance> needs { std.sys.Fs, std.sys.Clock } fails { bloodflows.core.WorkflowError } {
+    bloodflows.core.assert_valid_project_id(project_id)?
+    bloodflows.core.assert_valid_identifier("instance_id", instance_id, bloodflows.core.MAX_INSTANCE_ID_LENGTH)?
+    bloodflows.core.assert_valid_timestamp(now_ms)?
+    let .Some(peek) = store.get_instance(project_id, instance_id)? else { return .None }
+    if peek.workflow_id != compiled.spec.id {
+        return .None
+    }
+    if !needs_clock_settlement(compiled, peek, now_ms) {
+        return .Some(peek)
+    }
+    store.begin_immediate()?
+    let live_res = try store.get_instance(project_id, instance_id)
+    let .Ok(live_opt) = live_res else {
+        store.rollback()
+        fail storage_err("read_and_settle", "Failed reloading workflow instance inside transaction.")
+    }
+    let .Some(live) = live_opt else {
+        store.commit()?
+        return .None
+    }
+    if live.workflow_id != compiled.spec.id {
+        store.commit()?
+        return .None
+    }
+    match try sqlite_settle_in_tx(compiled, mut store, live, now_ms) {
+        .Ok(outcome) => {
+            store.commit()?
+            .Some(outcome.instance)
+        },
+        .Err(e) => {
+            store.rollback()
+            fail e
+        },
+    }
+}
+
+priv fn sqlite_transition_in_tx(
+    compiled: bloodflows.core.CompiledWorkflow,
+    mut store: SqliteWorkflowStore,
+    req: bloodflows.core.TransitionRequest,
+) -> bloodflows.core.TransitionResult needs { std.sys.Fs } fails { bloodflows.core.WorkflowError } {
+    let req_hash = bloodflows.core.transition_request_hash(req)
+    if sqlite_try_replay_idem(mut store, req.project_id, req.instance_id, req.idempotency_key, req_hash)? is .Some(rep) {
+        return rep
+    }
+    let loaded = sqlite_load_instance_for_wf(compiled, mut store, req.project_id, req.instance_id)?
+    if req.now_ms < loaded.updated_at {
+        fail bloodflows.core.wf_error(
+            .ClockRegression,
+            409u16,
+            "Timestamp ${req.now_ms} predates updated_at ${loaded.updated_at}",
+            "Monotonic timestamps prevent backdating.",
+            "Pass a current epoch timestamp.",
+        )
+    }
+    let settled = sqlite_settle_in_tx(compiled, mut store, loaded, req.now_ms)?
+    let settled_ids: Vec<str> = []
+    for ob in settled.outbox {
+        settled_ids.push(ob.id.clone())
+    }
+    let step = bloodflows.core.evaluate_transition(compiled, settled.instance, req, settled_ids.view_of())?
+    if !store.update_instance_cas(step.instance, settled.instance.rev)? {
+        fail bloodflows.core.wf_error(
+            .StaleRevision,
+            409u16,
+            "Concurrent workflow update detected",
+            "Another request committed first.",
+            "Reload and retry.",
+        )
+    }
+    store.append_event(step.event)?
+    if !step.outbox.is_empty() {
+        store.enqueue_outbox(step.outbox.view_of())?
+    }
+    let all_outbox = settled.outbox
+    for item in move step.outbox {
+        all_outbox.push(move item)
+    }
+    store.save_idempotency(req.project_id, req.instance_id, req.idempotency_key, step.idem, req.now_ms)?
+    bloodflows.core.TransitionResult {
+        instance: step.instance,
+        event: step.event,
+        outbox_enqueued: all_outbox,
+        settled_count: settled.settled_count,
+        replayed: false,
+    }
+}
+
+pub fn sqlite_transition_workflow(
+    compiled: bloodflows.core.CompiledWorkflow,
+    mut store: SqliteWorkflowStore,
+    req: bloodflows.core.TransitionRequest,
+) -> bloodflows.core.TransitionResult needs { std.sys.Fs, std.sys.Clock } fails { bloodflows.core.WorkflowError } {
+    validate_sqlite_actor_req(req.project_id, req.instance_id, req.actor_id, req.idempotency_key, req.now_ms)?
+    let _ = bloodflows.core.assert_safe_note(req.note)?
+    let _ = bloodflows.core.assert_safe_metadata(req.metadata_patch)?
+    store.begin_immediate()?
+    match try sqlite_transition_in_tx(compiled, mut store, req) {
+        .Ok(res) => {
+            store.commit()?
+            res
+        },
+        .Err(e) => {
+            store.rollback()
+            fail e
+        },
+    }
+}
+
+priv fn sqlite_hold_in_tx(
+    compiled: bloodflows.core.CompiledWorkflow,
+    mut store: SqliteWorkflowStore,
+    req: bloodflows.core.HoldRequest,
+) -> bloodflows.core.WorkflowInstance needs { std.sys.Fs } fails { bloodflows.core.WorkflowError } {
+    let req_hash = bloodflows.core.hold_request_hash(req)
+    if store.get_idempotency(req.project_id, req.instance_id, req.idempotency_key)? is .Some(prev) {
+        if !prev.request_hash.is_empty() && prev.request_hash != req_hash {
+            fail bloodflows.core.wf_error(
+                .IdempotencyConflict,
+                409u16,
+                "Idempotency key \"${req.idempotency_key}\" already used for a different hold action",
+                "Mismatched replay is refused.",
+                "Use a fresh idempotency_key.",
+            )
+        }
+        if store.get_instance(req.project_id, req.instance_id)? is .Some(existing) {
+            return existing
+        }
+    }
+    let current = sqlite_load_instance_for_wf(compiled, mut store, req.project_id, req.instance_id)?
+    let computed = bloodflows.core.evaluate_hold(compiled, current, req)?
+    if !store.update_instance_cas(computed.instance, current.rev)? {
+        fail bloodflows.core.wf_error(
+            .StaleRevision,
+            409u16,
+            "Concurrent update while toggling hold",
+            "Another writer committed first.",
+            "Reload and retry.",
+        )
+    }
+    store.append_event(computed.event)?
+    store.save_idempotency(req.project_id, req.instance_id, req.idempotency_key, computed.idem, req.now_ms)?
+    computed.instance
+}
+
+pub fn sqlite_set_workflow_hold(
+    compiled: bloodflows.core.CompiledWorkflow,
+    mut store: SqliteWorkflowStore,
+    req: bloodflows.core.HoldRequest,
+) -> bloodflows.core.WorkflowInstance needs { std.sys.Fs, std.sys.Clock } fails { bloodflows.core.WorkflowError } {
+    validate_sqlite_actor_req(req.project_id, req.instance_id, req.actor_id, req.idempotency_key, req.now_ms)?
+    let _ = bloodflows.core.assert_safe_note(req.reason)?
+    store.begin_immediate()?
+    match try sqlite_hold_in_tx(compiled, mut store, req) {
+        .Ok(inst) => {
+            store.commit()?
+            inst
+        },
+        .Err(e) => {
+            store.rollback()
+            fail e
+        },
+    }
+}
+
+pub fn sqlite_sweep_overdue_workflows(
+    compiled: bloodflows.core.CompiledWorkflow,
+    mut store: SqliteWorkflowStore,
+    project_id: str,
+    now_ms: i64,
+    limit: u64,
+) -> Vec<bloodflows.core.WorkflowInstance> needs { std.sys.Fs, std.sys.Clock } fails { bloodflows.core.WorkflowError } {
+    bloodflows.core.assert_valid_project_id(project_id)?
+    bloodflows.core.assert_valid_timestamp(now_ms)?
+    let candidates = store.list_overdue(project_id, compiled.spec.id, now_ms, limit)?
+    let settled: Vec<bloodflows.core.WorkflowInstance> = []
+    for c in candidates {
+        if compiled.spec.policy.freeze_on_payment_hold && c.held_at.is_some() {
+            continue
+        }
+        store.begin_immediate()?
+        let live_opt = match try store.get_instance(project_id, c.id) {
+            .Ok(v) => v,
+            .Err(e) => {
+                store.rollback()
+                fail e
+            },
+        }
+        let .Some(live) = live_opt else {
+            store.commit()?
+            continue
+        }
+        if live.workflow_id != compiled.spec.id {
+            store.commit()?
+            continue
+        }
+        match try sqlite_settle_in_tx(compiled, mut store, live, now_ms) {
+            .Ok(outcome) => {
+                store.commit()?
+                if outcome.settled_count > 0u64 {
+                    settled.push(move outcome.instance)
+                }
+            },
+            .Err(e) => {
+                store.rollback()
+                fail e
+            },
+        }
+    }
+    settled
+}
+
+priv fn persist_outbox_update(
+    mut store: SqliteWorkflowStore,
+    next_item: bloodflows.core.WorkflowOutboxItem,
+) needs { std.sys.Fs, std.sys.Clock } fails { bloodflows.core.WorkflowError } {
+    store.begin_immediate()?
+    match try store.update_outbox(next_item) {
+        .Ok(()) => store.commit()?,
+        .Err(e) => {
+            store.rollback()
+            fail e
+        },
+    }
+}
+
+pub fn sqlite_drain_workflow_outbox(
+    mut store: SqliteWorkflowStore,
+    project_id: str,
+    now_ms: i64,
+    limit: u64,
+    base_backoff_ms: i64,
+    allow_test_mode: bool,
+    deliver: bloodflows.core.WorkflowOutboxItem -> Result<(), str>,
+) -> bloodflows.core.OutboxDeliveryOutcome needs { std.sys.Fs, std.sys.Clock } fails { bloodflows.core.WorkflowError } {
+    bloodflows.core.assert_valid_project_id(project_id)?
+    bloodflows.core.assert_valid_timestamp(now_ms)?
+    let due = store.list_due_outbox(project_id, now_ms, limit)?
+    let delivered = 0u64
+    let retried = 0u64
+    let dead_lettered = 0u64
+    for item in due {
+        if bloodflows.core.is_outbox_tampered(item, project_id) {
+            persist_outbox_update(
+                mut store,
+                bloodflows.core.WorkflowOutboxItem {
+                    status: .DeadLetter,
+                    attempts: item.max_attempts,
+                    last_error: .Some("tampered_outbox_payload"),
+                    updated_at: now_ms,
+                    ..item.clone()
+                },
+            )?
+            dead_lettered = dead_lettered + 1u64
+            continue
+        }
+        if item.is_test_mode && !allow_test_mode {
+            persist_outbox_update(
+                mut store,
+                bloodflows.core.WorkflowOutboxItem {
+                    status: .Delivered,
+                    attempts: item.attempts + 1i64,
+                    last_error: .None,
+                    updated_at: now_ms,
+                    ..item.clone()
+                },
+            )?
+            delivered = delivered + 1u64
+            continue
+        }
+        match deliver(item) {
+            .Ok(()) => {
+                persist_outbox_update(
+                    mut store,
+                    bloodflows.core.WorkflowOutboxItem {
+                        status: .Delivered,
+                        attempts: item.attempts + 1i64,
+                        last_error: .None,
+                        updated_at: now_ms,
+                        ..item.clone()
+                    },
+                )?
+                delivered = delivered + 1u64
+            },
+            .Err(msg) => {
+                let next_item = bloodflows.core.compute_outbox_retry(item, now_ms, base_backoff_ms, msg)
+                let is_dlq = next_item.status == .DeadLetter
+                persist_outbox_update(mut store, next_item)?
+                if is_dlq {
+                    dead_lettered = dead_lettered + 1u64
+                } else {
+                    retried = retried + 1u64
+                }
+            },
+        }
+    }
+    bloodflows.core.OutboxDeliveryOutcome { delivered, retried, dead_lettered }
+}
