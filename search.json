@@ -1,0 +1,154 @@
+[
+  {
+    "id": "page-home",
+    "title": "bloodflows Overview",
+    "kind": "Page",
+    "href": "./",
+    "snippet": "Headless transactional workflow engine, 30 reusable business blueprints, and SQLite/UI adapters.",
+    "keywords": "bloodflows infra Apache-2.0 home overview"
+  },
+  {
+    "id": "page-playground",
+    "title": "bloodflows Interactive Playground",
+    "kind": "Playground",
+    "href": "playground/",
+    "snippet": "Zero-install browser playground to test bloodflows workflows live with zero network calls.",
+    "keywords": "playground interactive demo try browser live"
+  },
+  {
+    "id": "page-compare",
+    "title": "bloodflows vs Temporal & Inngest",
+    "kind": "Page",
+    "href": "compare/",
+    "snippet": "Embedded transactional state-machine engine with 30 ready business blueprints vs distributed durable-execution clusters and hosted queues.",
+    "keywords": "compare vs alternatives tradeoffs Temporal Inngest"
+  },
+  {
+    "id": "page-features",
+    "title": "bloodflows Features",
+    "kind": "Page",
+    "href": "features/",
+    "snippet": "Pure Zero-I/O State Machine Core · 30 Ready-to-Use Business Blueprints · Atomic SQLite WAL + Outbox Adapter · Human-in-the-Loop Policies & Visual Playground",
+    "keywords": "features capabilities layer"
+  },
+  {
+    "id": "page-use-cases",
+    "title": "bloodflows Use Cases",
+    "kind": "Page",
+    "href": "use-cases/",
+    "snippet": "Blood & Spine Builders · Open-Source Maintainers · Self-Hosted Engineering Fleets",
+    "keywords": "use cases audience workflows"
+  },
+  {
+    "id": "page-materials",
+    "title": "bloodflows Materials & Specs",
+    "kind": "Page",
+    "href": "materials/",
+    "snippet": "bloodflows Quickstart & Source README · Agent Context (/llms.txt & /llms-full.txt) · Honest Comparison & Trade-Offs",
+    "keywords": "materials specs llms architecture"
+  },
+  {
+    "id": "page-docs",
+    "title": "bloodflows Documentation & Quickstart",
+    "kind": "Page",
+    "href": "docs/",
+    "snippet": "Install, build, verify, and run bloodflows locally.",
+    "keywords": "docs quickstart install readme cli"
+  },
+  {
+    "id": "page-llms",
+    "title": "Agent Context (/llms.txt)",
+    "kind": "Page",
+    "href": "llms.txt",
+    "snippet": "Concise machine-readable index for AI coding agents consuming bloodflows.",
+    "keywords": "llms.txt ai agent skill context mcp"
+  },
+  {
+    "id": "cmd-0",
+    "title": "Quickstart Command",
+    "kind": "Command",
+    "href": "docs/#quickstart",
+    "snippet": "# Run live self-diagnostics (lifecycle, fail-closed money gate, SQLite WAL, 31/31 formal BFS) | blood run packages/cli -- doctor --json",
+    "keywords": "# Run live self-diagnostics (lifecycle, fail-closed money gate, SQLite WAL, 31/31 formal BFS)\nblood run packages/cli -- doctor --json\n\n# Launch the interactive local inspector over synthetic demo data (auto-cleaned on Ctrl+C)\nblood run packages/cli -- dev --demo\n\n# Browse blueprints or verify all 31 specs formally\nblood run packages/cli -- list --json\nblood run packages/cli -- formal --all --json cli shell command"
+  },
+  {
+    "id": "cmd-1",
+    "title": "Example Workflow 2",
+    "kind": "Command",
+    "href": "docs/#quickstart",
+    "snippet": "cd examples/quickstart && blood pkg lock && blood check && blood run",
+    "keywords": "cd examples/quickstart && blood pkg lock && blood check && blood run cli shell command"
+  },
+  {
+    "id": "cmd-2",
+    "title": "Example Workflow 3",
+    "kind": "Command",
+    "href": "docs/#quickstart",
+    "snippet": "bloodflows list && bloodflows find money refund | bloodflows init --out ./src/flows --namespace my_app.flows",
+    "keywords": "bloodflows list && bloodflows find money refund\nbloodflows init --out ./src/flows --namespace my_app.flows\nbloodflows add quotation refund approval:explicit --out ./src/flows cli shell command"
+  },
+  {
+    "id": "ex-0",
+    "title": "Pure Zero-I/O State Machine Core",
+    "kind": "Example",
+    "href": "features/",
+    "snippet": "bloodflows.core and bloodflows.blueprints declare caps: [] for deterministic simulation, Wasm testing, and zero side-effect leakage.",
+    "keywords": "Pure Zero-I/O State Machine Core bloodflows.core and bloodflows.blueprints declare caps: [] for deterministic simulation, Wasm testing, and zero side-effect leakage."
+  },
+  {
+    "id": "ex-1",
+    "title": "30 Ready-to-Use Business Blueprints",
+    "kind": "Example",
+    "href": "features/",
+    "snippet": "Battle-tested graphs for checkouts, subscriptions, refunds, payouts, invites, GDPR consent, disputes, bookings, and human approvals.",
+    "keywords": "30 Ready-to-Use Business Blueprints Battle-tested graphs for checkouts, subscriptions, refunds, payouts, invites, GDPR consent, disputes, bookings, and human approvals."
+  },
+  {
+    "id": "ex-2",
+    "title": "Atomic SQLite WAL + Outbox Adapter",
+    "kind": "Example",
+    "href": "features/",
+    "snippet": "Commits state transitions, audit logs, idempotency keys, and side-effect jobs in one ACID transaction with optimistic locking.",
+    "keywords": "Atomic SQLite WAL + Outbox Adapter Commits state transitions, audit logs, idempotency keys, and side-effect jobs in one ACID transaction with optimistic locking."
+  },
+  {
+    "id": "ex-3",
+    "title": "Human-in-the-Loop Policies & Visual Playground",
+    "kind": "Example",
+    "href": "features/",
+    "snippet": "Built-in Four-Stops approval policies, auto-generated state diagrams, and an offline Wasm simulator.",
+    "keywords": "Human-in-the-Loop Policies & Visual Playground Built-in Four-Stops approval policies, auto-generated state diagrams, and an offline Wasm simulator."
+  },
+  {
+    "id": "faq-0",
+    "title": "Is bloodflows free and open-source?",
+    "kind": "FAQ",
+    "href": "docs/#faq",
+    "snippet": "Yes. bloodflows is released under Apache-2.0 at github.com/henriquemeireles7/bloodflows with 100% of core functionality available for local and self-hosted use.",
+    "keywords": "Is bloodflows free and open-source? Yes. bloodflows is released under Apache-2.0 at github.com/henriquemeireles7/bloodflows with 100% of core functionality available for local and self-hosted use. faq help"
+  },
+  {
+    "id": "faq-1",
+    "title": "Does bloodflows collect telemetry or require an account?",
+    "kind": "FAQ",
+    "href": "docs/#faq",
+    "snippet": "No. bloodflows ships with zero background telemetry and runs completely locally without sign-ups or cloud lock-in.",
+    "keywords": "Does bloodflows collect telemetry or require an account? No. bloodflows ships with zero background telemetry and runs completely locally without sign-ups or cloud lock-in. faq help"
+  },
+  {
+    "id": "faq-2",
+    "title": "What is the status of optional managed Cloud (bloodflows.getzeny.app)?",
+    "kind": "FAQ",
+    "href": "docs/#faq",
+    "snippet": "Self-hosting from GitHub is the primary supported path today. Optional managed hosting on bloodflows.getzeny.app is planned later for teams that want hands-off hosting while keeping the same open-source core.",
+    "keywords": "What is the status of optional managed Cloud (bloodflows.getzeny.app)? Self-hosting from GitHub is the primary supported path today. Optional managed hosting on bloodflows.getzeny.app is planned later for teams that want hands-off hosting while keeping the same open-source core. faq help"
+  },
+  {
+    "id": "faq-3",
+    "title": "How do AI coding agents learn bloodflows?",
+    "kind": "FAQ",
+    "href": "docs/#faq",
+    "snippet": "Point any agent at /llms.txt (concise index) or /llms-full.txt (full README + SKILL.md) on this site, or read skills/bloodflows/SKILL.md in the repository.",
+    "keywords": "How do AI coding agents learn bloodflows? Point any agent at /llms.txt (concise index) or /llms-full.txt (full README + SKILL.md) on this site, or read skills/bloodflows/SKILL.md in the repository. faq help"
+  }
+]

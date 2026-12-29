@@ -1,0 +1,33 @@
+# bloodflows
+
+> Headless transactional workflow engine, 30 reusable business blueprints, and SQLite/UI adapters.
+
+- Kind: infra (Layer 2)
+- License: Apache-2.0
+- Stage: core
+- Repository: https://github.com/henriquemeireles7/bloodflows
+- Website: https://henriquemeireles7.github.io/bloodflows/
+- Telemetry: none (local-first, fail-closed defaults)
+
+## Documentation & Machine-Readable Endpoints
+
+- [Full Agent Context (README + SKILL)](https://henriquemeireles7.github.io/bloodflows/llms-full.txt): Complete single-file context for coding agents.
+- [Docs & Quickstart](https://henriquemeireles7.github.io/bloodflows/docs/): Build commands, local verification, and FAQs.
+- [Interactive Playground](https://henriquemeireles7.github.io/bloodflows/playground/): Zero-install browser simulator.
+- [Honest Comparison](https://henriquemeireles7.github.io/bloodflows/compare/): Side-by-side matrix and explicit trade-offs.
+- [Search Index JSON](https://henriquemeireles7.github.io/bloodflows/search.json): Structured page, command, and FAQ index.
+- [Repository Agent Skill](https://github.com/henriquemeireles7/bloodflows/blob/main/skills/bloodflows/SKILL.md): Canonical read-only-first workflow.
+
+## Quickstart
+
+```sh
+# Run live self-diagnostics (lifecycle, fail-closed money gate, SQLite WAL, 31/31 formal BFS)
+blood run packages/cli -- doctor --json
+
+# Launch the interactive local inspector over synthetic demo data (auto-cleaned on Ctrl+C)
+blood run packages/cli -- dev --demo
+
+# Browse blueprints or verify all 31 specs formally
+blood run packages/cli -- list --json
+blood run packages/cli -- formal --all --json
+```
