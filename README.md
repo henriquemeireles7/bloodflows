@@ -9,6 +9,7 @@
 [![Blood 0.0.23](https://img.shields.io/badge/blood-0.0.23-dc1f3a.svg)](blood-toolchain.toml)
 [![Layer 2](https://img.shields.io/badge/layer-2%20OSS-18181b.svg)](#architecture)
 [![30 Blueprints](https://img.shields.io/badge/blueprints-30%20verified%20(9%2F9%20BFS)-16a34a.svg)](#30-canonical-blueprints--explicit-approval-preset)
+[![BloodPkg](https://bloodpkg.org/badge/henriquemeireles7/bloodflows.svg)](https://bloodpkg.org/pkg/henriquemeireles7/bloodflows/)
 
 [Quickstart](#quickstart) · [Examples](#examples) · [Architecture](#architecture) · [Integrations](docs/INTEGRATIONS.md) · [Agent Skill](skills/bloodflows/SKILL.md) · [Contributing](CONTRIBUTING.md)
 
