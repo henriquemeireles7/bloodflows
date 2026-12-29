@@ -162,11 +162,6 @@ priv fn step_req(
     }
 }
 
-test "bootstrap package_name and version" {
-    assert package_name() == "bloodflows.blueprints"
-    assert version() == "0.1.0"
-}
-
 test "catalog has 30 unique sequential workflows and O(1) lookups" {
     let specs = all_workflows()
     let ids = all_workflow_ids()

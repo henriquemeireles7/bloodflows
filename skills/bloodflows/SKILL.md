@@ -26,7 +26,9 @@ blood run packages/cli -- dev --demo
 
 - `doctor --json` verifies engine lifecycle, fail-closed money gate, SQLite WAL round-trip, 31/31 formal BFS specs, and registry integrity.
 - `dev --demo` launches a local loopback inspector over synthetic demo data and auto-cleans the temp DB on `Ctrl+C`.
-- Keep `--json` stdout pure single-document JSON; diagnostics go to stderr; exit `0` clean, `1` finding/error.
+- Keep `--json` stdout pure single-document JSON; diagnostics go to stderr; exit `0` clean, `1` finding/error. Honors `NO_COLOR=1`.
+- Shell completions: `bloodflows completions <bash|zsh|fish>`.
+- Machine schemas & editor/CI setup: [`schemas/doctor.schema.json`](../../schemas/doctor.schema.json), [`schemas/blueprint.schema.json`](../../schemas/blueprint.schema.json), and [`docs/INTEGRATIONS.md`](../../docs/INTEGRATIONS.md).
 
 ## Non-Negotiable Transactional Contracts
 

@@ -1,0 +1,115 @@
+namespace bloodflows.cli
+
+/// Returns true when the standard `NO_COLOR` environment variable is set and non-empty.
+pub fn no_color_enabled() -> bool needs { std.sys.Env } {
+    match std.sys.Env.var("NO_COLOR") {
+        .Some(v) => !v.is_empty()
+        .None => false
+    }
+}
+
+/// Strips ANSI CSI escape sequences from `s` (zero-copy fast path when no ESC byte is present).
+pub fn strip_ansi(s: str) -> str {
+    if !s.contains("\x1b") {
+        return s.clone()
+    }
+    let raw: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b = raw[i]
+        if b == 27u8 && i + 1u64 < raw.len() && raw[i + 1u64] == 91u8 {
+            i = i + 2u64
+            while i < raw.len() {
+                let c = raw[i]
+                i = i + 1u64
+                if c >= 64u8 && c <= 126u8 {
+                    break
+                }
+            }
+        } else {
+            out.push_byte(b)
+            i = i + 1u64
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Applies `NO_COLOR=1` suppression to CLI output streams.
+pub fn sanitize_cli_output(s: str) -> str needs { std.sys.Env } {
+    if no_color_enabled() {
+        return strip_ansi(s)
+    }
+    s.clone()
+}
+
+/// Generates shell completion scripts for `bash`, `zsh`, or `fish`.
+pub fn generate_completions(shell: str) -> Option<str> {
+    if shell == "bash" {
+        return .Some("# bash completion for bloodflows\n_bloodflows_completions() {\n  local cur=\"$${COMP_WORDS[COMP_CWORD]}\"\n  local cmds=\"list find paths graph formal verify fork bulk schedule bench-billing doctor bench registry pack-catalog init add codegen diff upgrade mcp dev completions version help\"\n  if [[ $${COMP_CWORD} -eq 1 ]]; then\n    COMPREPLY=( $$(compgen -W \"$${cmds}\" -- \"$${cur}\") )\n    return 0\n  fi\n  case \"$${COMP_WORDS[1]}\" in\n    completions) COMPREPLY=( $$(compgen -W \"bash zsh fish\" -- \"$${cur}\") ) ;;\n    list) COMPREPLY=( $$(compgen -W \"--category --json\" -- \"$${cur}\") ) ;;\n    formal) COMPREPLY=( $$(compgen -W \"--all --tla --trace-format --require-prior --json\" -- \"$${cur}\") ) ;;\n    verify) COMPREPLY=( $$(compgen -W \"--all --sqlite --json\" -- \"$${cur}\") ) ;;\n    doctor) COMPREPLY=( $$(compgen -W \"--json\" -- \"$${cur}\") ) ;;\n    dev) COMPREPLY=( $$(compgen -W \"--db --demo --port --assets\" -- \"$${cur}\") ) ;;\n    init|add) COMPREPLY=( $$(compgen -W \"--out --namespace --force --registry\" -- \"$${cur}\") ) ;;\n  esac\n}\ncomplete -F _bloodflows_completions bloodflows\n")
+    }
+    if shell == "zsh" {
+        return .Some("#compdef bloodflows\n_bloodflows() {\n  local -a commands\n  commands=(\n    'list:List all 30 blueprints + explicit-approval preset'\n    'find:Search blueprints by keyword, state, or risk family'\n    'paths:Shortest paths to states and transitions'\n    'graph:Emit Mermaid or DOT state diagram'\n    'formal:Run 9-theorem bounded BFS formal model checker'\n    'verify:Run 8-class runtime chaos suite'\n    'doctor:Run live engine, money-gate, SQLite, formal, and registry checks'\n    'bench:Run 6-workload median latency benchmarks'\n    'registry:Print deterministic registry.json'\n    'init:Scaffold Mode B zero-dependency flow runtime'\n    'add:Copy blueprint files into your project'\n    'codegen:Generate typed states, roles, and transitions'\n    'diff:Compare installed files against upstream registry'\n    'upgrade:Check or apply registry upgrades'\n    'mcp:Start read-only stdio MCP server'\n    'dev:Launch local loopback workflow inspector'\n    'completions:Print shell completions (bash, zsh, fish)'\n    'version:Print CLI version'\n    'help:Show CLI help'\n  )\n  if (( CURRENT == 2 )); then\n    _describe 'command' commands\n    return\n  fi\n  case \"$$words[2]\" in\n    completions) _values 'shell' bash zsh fish ;;\n  esac\n}\ncompdef _bloodflows bloodflows\n")
+    }
+    if shell == "fish" {
+        return .Some("# fish completion for bloodflows\ncomplete -c bloodflows -f\ncomplete -c bloodflows -n '__fish_use_subcommand' -a 'list' -d 'List all 30 blueprints + preset'\ncomplete -c bloodflows -n '__fish_use_subcommand' -a 'find' -d 'Search blueprints'\ncomplete -c bloodflows -n '__fish_use_subcommand' -a 'paths' -d 'Shortest state paths'\ncomplete -c bloodflows -n '__fish_use_subcommand' -a 'graph' -d 'Render Mermaid/DOT state diagram'\ncomplete -c bloodflows -n '__fish_use_subcommand' -a 'formal' -d 'Run 9-theorem formal BFS checker'\ncomplete -c bloodflows -n '__fish_use_subcommand' -a 'verify' -d 'Run 8-class chaos suite'\ncomplete -c bloodflows -n '__fish_use_subcommand' -a 'doctor' -d 'Run live self-diagnostics'\ncomplete -c bloodflows -n '__fish_use_subcommand' -a 'bench' -d 'Run latency benchmarks'\ncomplete -c bloodflows -n '__fish_use_subcommand' -a 'registry' -d 'Emit registry.json'\ncomplete -c bloodflows -n '__fish_use_subcommand' -a 'init' -d 'Scaffold Mode B runtime'\ncomplete -c bloodflows -n '__fish_use_subcommand' -a 'add' -d 'Copy blueprints locally'\ncomplete -c bloodflows -n '__fish_use_subcommand' -a 'mcp' -d 'Start stdio MCP server'\ncomplete -c bloodflows -n '__fish_use_subcommand' -a 'dev' -d 'Launch local inspector'\ncomplete -c bloodflows -n '__fish_use_subcommand' -a 'completions' -d 'Print shell completions'\ncomplete -c bloodflows -n '__fish_seen_subcommand_from completions' -a 'bash zsh fish'\n")
+    }
+    .None
+}
+
+/// Executes `bloodflows completions <bash|zsh|fish>`.
+pub fn cmd_completions(args: [str]) -> CliOutput {
+    if args.len == 1u64 && (args[0u64] == "--help" || args[0u64] == "-h") {
+        return ok_out("USAGE:\n  bloodflows completions <bash|zsh|fish>\n\nPrints shell completion script to stdout.\n")
+    }
+    if args.len != 1u64 {
+        return CliOutput {
+            exit_code: 2u8,
+            stdout: "",
+            stderr: "Usage: bloodflows completions <bash|zsh|fish>\n",
+        }
+    }
+    let sh = args[0u64]
+    match generate_completions(sh) {
+        .Some(script) => ok_out(script)
+        .None => CliOutput {
+            exit_code: 2u8,
+            stdout: "",
+            stderr: "Unsupported shell \"$sh\" (expected bash, zsh, or fish).\n",
+        }
+    }
+}
+
+test "cli completions generates bash zsh fish scripts and rejects invalid shells" {
+    provide { std.sys.Host } {
+        let b = run_cli(["completions", "bash"])
+        assert b.exit_code == 0u8 && b.stderr.is_empty()
+        assert b.stdout.contains("complete -F _bloodflows_completions bloodflows")
+        assert b.stdout.contains("doctor")
+
+        let z = run_cli(["completions", "zsh"])
+        assert z.exit_code == 0u8 && z.stderr.is_empty()
+        assert z.stdout.contains("#compdef bloodflows")
+        assert z.stdout.contains("compdef _bloodflows bloodflows")
+
+        let f = run_cli(["completions", "fish"])
+        assert f.exit_code == 0u8 && f.stderr.is_empty()
+        assert f.stdout.contains("complete -c bloodflows")
+        assert f.stdout.contains("bash zsh fish")
+
+        let h = run_cli(["completions", "--help"])
+        assert h.exit_code == 0u8 && h.stdout.contains("bloodflows completions")
+
+        let bad = run_cli(["completions", "tcsh"])
+        assert bad.exit_code == 2u8 && bad.stderr.contains("Unsupported shell")
+
+        let missing = run_cli(["completions"])
+        assert missing.exit_code == 2u8 && missing.stderr.contains("Usage:")
+    }
+}
+
+test "bloodflows strip_ansi strips ANSI CSI escapes and preserves plain text" {
+    assert strip_ansi("Status: HEALTHY\n") == "Status: HEALTHY\n"
+    assert strip_ansi("\x1b[32mPASS\x1b[0m formal_bfs_all\n") == "PASS formal_bfs_all\n"
+    assert strip_ansi("\x1b[1;31mFAIL\x1b[0m") == "FAIL"
+}

@@ -2,7 +2,6 @@ Package {
     name: "bloodflows_quickstart"
     version: "0.1.0"
     entry: "bloodflows_quickstart.main"
-    toolchain: "0.0.23"
     caps: [.Stdio]
     test_caps: []
     deps: [

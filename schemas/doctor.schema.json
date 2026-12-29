@@ -1,0 +1,64 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://bloodflows.getzeny.app/schemas/doctor.schema.json",
+  "title": "bloodflows doctor --json Report",
+  "description": "Machine-readable schema for the JSON health report emitted by `bloodflows doctor --json`.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "ok",
+    "name",
+    "version",
+    "engine_ok",
+    "money_gate_fail_closed",
+    "sqlite_ok",
+    "formal_ok",
+    "formal_passed",
+    "formal_total",
+    "registry_ok"
+  ],
+  "properties": {
+    "ok": {
+      "type": "boolean",
+      "description": "Overall fail-closed health status across all checks."
+    },
+    "name": {
+      "type": "string",
+      "const": "bloodflows"
+    },
+    "version": {
+      "type": "string",
+      "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.-]+)?$"
+    },
+    "engine_ok": {
+      "type": "boolean",
+      "description": "True when create, transition, idempotency replay, and outbox enqueue succeed."
+    },
+    "money_gate_fail_closed": {
+      "type": "boolean",
+      "description": "True when unapproved money-gated transition fails closed with MoneyGateBlocked."
+    },
+    "sqlite_ok": {
+      "type": "boolean",
+      "description": "True when SQLite WAL store round-trip and event history verification pass."
+    },
+    "formal_ok": {
+      "type": "boolean",
+      "description": "True when all workflows pass 9/9 bounded BFS formal theorems."
+    },
+    "formal_passed": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Count of catalog workflows passing bounded BFS formal verification."
+    },
+    "formal_total": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Total number of workflows checked (30 canonical blueprints + approval:explicit)."
+    },
+    "registry_ok": {
+      "type": "boolean",
+      "description": "True when deterministic registry.json generation matches expected schema and entries."
+    }
+  }
+}

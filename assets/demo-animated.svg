@@ -1,0 +1,131 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 400" width="860" height="400" role="img" aria-label="bloodflows animated demo: transactional state machine draft to pending_approval to approved to settled with optimistic lock and fail-closed money gate">
+  <style>
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .sans { font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+    @keyframes node1 {
+      0%, 22% { stroke: #38bdf8; fill: #0c1d2e; }
+      26%, 100% { stroke: #22c55e; fill: #0f2419; }
+    }
+    @keyframes node2 {
+      0%, 20% { stroke: #27272a; fill: #15171c; }
+      25%, 58% { stroke: #f59e0b; fill: #261c0c; }
+      62%, 100% { stroke: #22c55e; fill: #0f2419; }
+    }
+    @keyframes node3 {
+      0%, 56% { stroke: #27272a; fill: #15171c; }
+      60%, 76% { stroke: #38bdf8; fill: #0c1d2e; }
+      80%, 100% { stroke: #22c55e; fill: #0f2419; }
+    }
+    @keyframes node4 {
+      0%, 74% { stroke: #27272a; fill: #15171c; }
+      78%, 96% { stroke: #22c55e; fill: #0f2419; }
+      100% { stroke: #27272a; fill: #15171c; }
+    }
+    @keyframes gateDenied {
+      0%, 28% { opacity: 0.25; }
+      34%, 56% { opacity: 1; }
+      62%, 100% { opacity: 0.35; }
+    }
+    @keyframes gateApproved {
+      0%, 56% { opacity: 0.2; }
+      62%, 96% { opacity: 1; }
+      100% { opacity: 0.2; }
+    }
+    @keyframes lockRev {
+      0%, 24% { opacity: 1; }
+      25%, 100% { opacity: 0; }
+    }
+    @keyframes lockRev2 {
+      0%, 24% { opacity: 0; }
+      25%, 76% { opacity: 1; }
+      77%, 100% { opacity: 0; }
+    }
+    @keyframes lockRev3 {
+      0%, 76% { opacity: 0; }
+      77%, 100% { opacity: 1; }
+    }
+    .n1 { animation: node1 8s ease-in-out infinite; }
+    .n2 { animation: node2 8s ease-in-out infinite; }
+    .n3 { animation: node3 8s ease-in-out infinite; }
+    .n4 { animation: node4 8s ease-in-out infinite; }
+    .g-deny { animation: gateDenied 8s ease-in-out infinite; }
+    .g-ok { animation: gateApproved 8s ease-in-out infinite; }
+    .rev1 { animation: lockRev 8s linear infinite; }
+    .rev2 { animation: lockRev2 8s linear infinite; }
+    .rev3 { animation: lockRev3 8s linear infinite; }
+    @media (prefers-reduced-motion: reduce) {
+      .n1, .n2, .n3, .n4, .g-deny, .g-ok, .rev1, .rev2, .rev3 { animation: none !important; }
+      .n1, .n2, .n3, .n4 { stroke: #22c55e; fill: #0f2419; }
+      .g-deny, .g-ok { opacity: 1; }
+      .rev1, .rev2 { opacity: 0; }
+      .rev3 { opacity: 1; }
+    }
+  </style>
+
+  <!-- Outer dark frame -->
+  <rect x="0.5" y="0.5" width="859" height="399" rx="14" fill="#0d0e11" stroke="#27272a" stroke-width="1"/>
+  <circle cx="24" cy="22" r="5.5" fill="#ef4444"/>
+  <circle cx="42" cy="22" r="5.5" fill="#f59e0b"/>
+  <circle cx="60" cy="22" r="5.5" fill="#22c55e"/>
+  <text x="430" y="26" text-anchor="middle" class="mono" font-size="12" fill="#a1a1aa">bloodflows · Transactional Workflow Engine · 30 Blueprints · 9/9 BFS Theorems</text>
+  <line x1="0" y1="42" x2="860" y2="42" stroke="#27272a" stroke-width="1"/>
+
+  <!-- State machine diagram row -->
+  <text x="28" y="70" class="mono" font-size="11" fill="#dc1f3a" font-weight="700">STATE MACHINE · OPTIMISTIC LOCK + MONEY GATE</text>
+
+  <!-- Optimistic lock live badge -->
+  <rect x="614" y="54" width="220" height="24" rx="12" fill="#18181b" stroke="#3f3f46"/>
+  <text x="724" y="70" text-anchor="middle" class="mono rev1" font-size="11" fill="#38bdf8">expected_rev: 1 · v1</text>
+  <text x="724" y="70" text-anchor="middle" class="mono rev2" font-size="11" fill="#f59e0b">expected_rev: 2 · v2</text>
+  <text x="724" y="70" text-anchor="middle" class="mono rev3" font-size="11" fill="#22c55e">expected_rev: 4 · settled</text>
+
+  <!-- 4 States -->
+  <rect x="28" y="92" width="160" height="66" rx="10" fill="#15171c" stroke="#27272a" stroke-width="1.5" class="n1"/>
+  <text x="108" y="121" text-anchor="middle" class="mono" font-size="13" fill="#f4f4f5" font-weight="700">draft</text>
+  <text x="108" y="141" text-anchor="middle" class="mono" font-size="10.5" fill="#a1a1aa">actor: seller-1</text>
+
+  <line x1="188" y1="125" x2="226" y2="125" stroke="#52525b" stroke-width="2"/>
+  <polygon points="226,120 236,125 226,130" fill="#52525b"/>
+
+  <rect x="238" y="92" width="184" height="66" rx="10" fill="#15171c" stroke="#27272a" stroke-width="1.5" class="n2"/>
+  <text x="330" y="121" text-anchor="middle" class="mono" font-size="13" fill="#f4f4f5" font-weight="700">pending_approval</text>
+  <text x="330" y="141" text-anchor="middle" class="mono" font-size="10.5" fill="#fbbf24">money_gated: true</text>
+
+  <line x1="422" y1="125" x2="460" y2="125" stroke="#52525b" stroke-width="2"/>
+  <polygon points="460,120 470,125 460,130" fill="#52525b"/>
+
+  <rect x="472" y="92" width="164" height="66" rx="10" fill="#15171c" stroke="#27272a" stroke-width="1.5" class="n3"/>
+  <text x="554" y="121" text-anchor="middle" class="mono" font-size="13" fill="#f4f4f5" font-weight="700">approved</text>
+  <text x="554" y="141" text-anchor="middle" class="mono" font-size="10.5" fill="#38bdf8">actor: founder-2 (SoD)</text>
+
+  <line x1="636" y1="125" x2="674" y2="125" stroke="#52525b" stroke-width="2"/>
+  <polygon points="674,120 684,125 674,130" fill="#52525b"/>
+
+  <rect x="686" y="92" width="148" height="66" rx="10" fill="#15171c" stroke="#27272a" stroke-width="1.5" class="n4"/>
+  <text x="760" y="121" text-anchor="middle" class="mono" font-size="13" fill="#f4f4f5" font-weight="700">settled</text>
+  <text x="760" y="141" text-anchor="middle" class="mono" font-size="10.5" fill="#86efac">terminal · outbox</text>
+
+  <!-- Two proof cards: Fail-Closed Money Gate vs Approved + Idempotent Replay -->
+  <g class="g-deny">
+    <rect x="28" y="182" width="394" height="126" rx="10" fill="#1a1114" stroke="#dc1f3a" stroke-width="1.2"/>
+    <text x="46" y="206" class="mono" font-size="11" fill="#f87171" font-weight="700">1. FAIL-CLOSED MONEY GATE</text>
+    <text x="46" y="230" class="mono" font-size="12" fill="#e4e4e7">action: "approve"  actor_role: "system"</text>
+    <text x="46" y="250" class="mono" font-size="12" fill="#e4e4e7">money_approved: false  expected_rev: 2</text>
+    <text x="46" y="276" class="mono" font-size="12.5" fill="#ef4444" font-weight="700">ERR MoneyGateBlocked</text>
+    <text x="46" y="294" class="mono" font-size="11" fill="#a1a1aa">state unchanged (rev=2) · 0 outbox side-effects</text>
+  </g>
+
+  <g class="g-ok">
+    <rect x="438" y="182" width="396" height="126" rx="10" fill="#0f1d16" stroke="#22c55e" stroke-width="1.2"/>
+    <text x="456" y="206" class="mono" font-size="11" fill="#4ade80" font-weight="700">2. HUMAN APPROVAL + IDEMPOTENT REPLAY</text>
+    <text x="456" y="230" class="mono" font-size="12" fill="#e4e4e7">actor: "founder-2" != "seller-1" (SoD OK)</text>
+    <text x="456" y="250" class="mono" font-size="12" fill="#e4e4e7">money_approved: true · idempotency_key: "pay:42"</text>
+    <text x="456" y="276" class="mono" font-size="12.5" fill="#22c55e" font-weight="700">OK settled · replay =&gt; replayed: true</text>
+    <text x="456" y="294" class="mono" font-size="11" fill="#a1a1aa">SQLite WAL atomic commit · 1 outbox event</text>
+  </g>
+
+  <!-- Bottom terminal readout -->
+  <rect x="28" y="326" width="806" height="54" rx="8" fill="#111318" stroke="#27272a"/>
+  <text x="44" y="349" class="mono" font-size="12" fill="#a1a1aa">$ <tspan fill="#f4f4f5">bloodflows doctor --json</tspan></text>
+  <text x="44" y="369" class="mono" font-size="12" fill="#22c55e">OK<tspan fill="#d4d4d8">  {"ok":true,"engine_ok":true,"money_gate_fail_closed":true,"sqlite_ok":true,"formal_passed":31,"formal_total":31}</tspan></text>
+</svg>

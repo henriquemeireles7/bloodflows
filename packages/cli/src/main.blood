@@ -61,6 +61,7 @@ pub fn usage_text() -> str {
     out.push("  dev --db <path> [--port 4173] [--assets <root>]  Inspect SQLite on loopback\n")
     out.push("  dev --demo [--port 4173] [--assets <root>]       Same, over a fresh temp store of fake data (deleted on Ctrl+C)\n")
     out.push("OTHER:\n")
+    out.push("  completions <bash|zsh|fish>              Print shell completions to stdout\n")
     out.push("  version | --version                      Print CLI version\n")
     out.push("  help | --help                            Show this help\n")
     out
@@ -80,6 +81,9 @@ pub fn run_cli(args: [str]) -> CliOutput needs { std.sys.Fs, std.sys.Clock, std.
     }
     if cmd == "version" || cmd == "--version" || cmd == "-V" {
         return ok_out("${cli_version()}\n")
+    }
+    if cmd == "completions" {
+        return cmd_completions(rest.view_of())
     }
     if cmd == "mcp" { return cmd_mcp(rest.view_of()) }
     if cmd == "list" {
@@ -138,10 +142,10 @@ pub fn main() -> u8 {
             run_cli(args.view_of())
         }
         if !out.stdout.is_empty() {
-            let _ = try std.sys.Stdio.write_out(std.bytes.of_str(out.stdout))
+            let _ = try std.sys.Stdio.write_out(std.bytes.of_str(sanitize_cli_output(out.stdout)))
         }
         if !out.stderr.is_empty() {
-            let _ = try std.sys.Stdio.write_err_bytes(std.bytes.of_str(out.stderr))
+            let _ = try std.sys.Stdio.write_err_bytes(std.bytes.of_str(sanitize_cli_output(out.stderr)))
         }
         out.exit_code
     }

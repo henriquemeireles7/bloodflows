@@ -10,7 +10,11 @@
 [![Layer 2](https://img.shields.io/badge/layer-2%20OSS-18181b.svg)](#architecture)
 [![30 Blueprints](https://img.shields.io/badge/blueprints-30%20verified%20(9%2F9%20BFS)-16a34a.svg)](#30-canonical-blueprints--explicit-approval-preset)
 
-[Quickstart](#quickstart) · [Examples](#examples) · [Architecture](#architecture) · [Agent Skill](skills/bloodflows/SKILL.md) · [Contributing](CONTRIBUTING.md)
+[Quickstart](#quickstart) · [Examples](#examples) · [Architecture](#architecture) · [Integrations](docs/INTEGRATIONS.md) · [Agent Skill](skills/bloodflows/SKILL.md) · [Contributing](CONTRIBUTING.md)
+
+<br />
+
+<img src="assets/demo-animated.svg" alt="bloodflows animated demo: draft to settled transactional state machine with optimistic lock and fail-closed money gate" width="820" />
 
 </div>
 
@@ -163,6 +167,7 @@ Each copied `<id>.blood` file compiles directly alongside `flow_runtime.blood` w
 | `bloodflows doctor [--json]` | Live engine lifecycle, fail-closed money gate, SQLite WAL, formal BFS (31/31), registry check |
 | `bloodflows bench [--runs <N>] [--json]` | Run reproducible 6-workload median latency benchmark suite (warmup=1) |
 | `bloodflows init` / `add <id>...` / `registry` | Scaffold Mode B zero-dependency runtime & copy blueprints or emit `registry.json` |
+| `bloodflows completions <bash\|zsh\|fish>` | Print shell completions to stdout (CLI also honors `NO_COLOR=1`) |
 
 ---
 
@@ -180,7 +185,8 @@ Each copied `<id>.blood` file compiles directly alongside `flow_runtime.blood` w
 | `packages/ui` | `bloodflows.ui`: triage inbox and email approval card HTML built on `bloodui` | `[]` |
 | `packages/transport` | `bloodflows.transport`: optional HTTP handlers for callbacks, event streams, and signed webhook delivery | host I/O |
 | `packages/wasm` | `bloodflows.wasm`: freestanding `wasm32-unknown-unknown` cdylib (`93.2 KiB` raw / `37.4 KiB` gz) over a 64 KB fixed byte arena | `[]` |
-| `packages/cli` | `bloodflows.cli`: catalog search, formal/chaos verification, `doctor`, `dev --demo`, `mcp` stdio server, Mode B scaffolding | host I/O |
+| `packages/cli` | `bloodflows.cli`: catalog search, formal/chaos verification, `doctor`, `dev --demo`, `mcp` stdio server, Mode B scaffolding, `completions` (`bash\|zsh\|fish`) | host I/O |
+| `schemas/` | Checked-in JSON Schemas: [`doctor.schema.json`](schemas/doctor.schema.json) and [`blueprint.schema.json`](schemas/blueprint.schema.json) | — |
 | `examples/` | Runnable standalone starters ([`examples/quickstart/`](examples/quickstart/README.md)) | `std.sys.Stdio` |
 | `skills/bloodflows/` | AI coding-agent skill ([`SKILL.md`](skills/bloodflows/SKILL.md)), paired with [`AGENTS.md`](AGENTS.md) and [`CLAUDE.md`](CLAUDE.md) | — |
 
@@ -253,5 +259,5 @@ Full methodology and hardening receipt: [Benchmarks](docs/benchmarks.md). Build 
 
 ## Documentation & Community
 
-- [Quickstart](docs/quickstart.md) · [Examples](examples/README.md) · [Architecture](docs/architecture.md) · [API & Blueprint Reference](docs/reference.md) · [Policies](docs/policies.md) · [Recovery](docs/recovery.md) · [Bridge](docs/bridge.md) · [Recipes](docs/recipes.md) · [Benchmarks](docs/benchmarks.md)
-- [Frozen Contract](CONTRACT.md) · [Agent Skill](skills/bloodflows/SKILL.md) · [AGENTS.md](AGENTS.md) · [CLAUDE.md](CLAUDE.md) · [Contributing](CONTRIBUTING.md) · [Code of Conduct](CODE_OF_CONDUCT.md) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md) · [License (Apache-2.0)](LICENSE)
+- [Quickstart](docs/quickstart.md) · [Examples](examples/README.md) · [Integrations](docs/INTEGRATIONS.md) · [Architecture](docs/architecture.md) · [API & Blueprint Reference](docs/reference.md) · [Policies](docs/policies.md) · [Recovery](docs/recovery.md) · [Bridge](docs/bridge.md) · [Recipes](docs/recipes.md) · [Benchmarks](docs/benchmarks.md)
+- [Schemas (`doctor`, `blueprint`)](schemas/doctor.schema.json) · [Frozen Contract](CONTRACT.md) · [Agent Skill](skills/bloodflows/SKILL.md) · [AGENTS.md](AGENTS.md) · [CLAUDE.md](CLAUDE.md) · [Contributing](CONTRIBUTING.md) · [Code of Conduct](CODE_OF_CONDUCT.md) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md) · [License (Apache-2.0)](LICENSE)

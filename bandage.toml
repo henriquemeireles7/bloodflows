@@ -1,6 +1,0 @@
-public_packages = [
-    "bloodflows.core",
-    "bloodflows.blueprints",
-    "bloodflows.adapters",
-    "bloodflows.ui",
-]

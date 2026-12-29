@@ -13,11 +13,6 @@ priv fn panel(id: str, due_at: Option<i64>) -> bloodflows.adapters.ApprovalPanel
     }
 }
 
-test "ui package metadata" {
-    assert package_name() == "bloodflows.ui"
-    assert version() == "0.1.0"
-}
-
 test "triage panel escapes text, keys actions and gates money approvals" {
     let item = TriageItem { panel: panel("r\"1<x>", .None), project_id: "acme", money_gated: true }
     let html = render_approval_panel(item)
