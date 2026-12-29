@@ -1,0 +1,733 @@
+namespace bloodflows.core
+
+pub struct CompiledWorkflow {
+    pub spec: WorkflowSpec,
+    pub states: Set<str>,
+    pub terminals: Set<str>,
+    pub roles: Set<str>,
+    pub transitions_by_pair: Map<str, u64>,
+    pub transitions_by_state: Map<str, Vec<u64>>,
+    pub deadlines_by_state: Map<str, u64>,
+}
+
+pub struct ComputedCreate {
+    pub instance: WorkflowInstance,
+    pub event: WorkflowEvent,
+    pub idem: StoredIdempotency,
+}
+
+pub struct ComputedStep {
+    pub instance: WorkflowInstance,
+    pub event: WorkflowEvent,
+    pub outbox: Vec<WorkflowOutboxItem>,
+    pub idem: StoredIdempotency,
+}
+
+pub struct ComputedClockStep {
+    pub instance: WorkflowInstance,
+    pub event: WorkflowEvent,
+    pub outbox: Vec<WorkflowOutboxItem>,
+}
+
+pub struct ComputedHold {
+    pub instance: WorkflowInstance,
+    pub event: WorkflowEvent,
+    pub idem: StoredIdempotency,
+}
+
+pub fn compile_workflow(spec: WorkflowSpec) -> CompiledWorkflow fails { WorkflowError } {
+    let res = validate_and_compile_spec(spec)
+    fail_first_spec_issue(res.issues.view_of())?
+    res.compiled
+}
+
+pub fn compute_due_at(compiled: CompiledWorkflow, state: str, at_ms: i64) -> Option<i64> {
+    timer_after(compiled, state, at_ms, 0i64)
+}
+
+priv fn build_outbox_payload_json(
+    workflow_id: str,
+    instance: WorkflowInstance,
+    event: WorkflowEvent,
+) -> str {
+    let mode_tok = if instance.is_test_mode { "\"test\"" } else { "\"live\"" }
+    let out = "{\"action\":"
+    push_json_str(mut out, event.action)
+    out.push(",\"at\":${event.at},\"fromState\":")
+    match event.from_state {
+        .Some(fs) => push_json_str(mut out, fs),
+        .None => out.push("null"),
+    }
+    out.push(",\"instanceId\":")
+    push_json_str(mut out, instance.id)
+    out.push(",\"mode\":")
+    out.push(mode_tok)
+    out.push(",\"projectId\":")
+    push_json_str(mut out, instance.project_id)
+    out.push(",\"rev\":${event.rev},\"toState\":")
+    push_json_str(mut out, event.to_state)
+    out.push(",\"version\":${event.version},\"workflowId\":")
+    push_json_str(mut out, workflow_id)
+    out.push("}")
+    out
+}
+
+priv fn build_outbox_items(
+    compiled: CompiledWorkflow,
+    tr: WorkflowTransitionSpec,
+    instance: WorkflowInstance,
+    event: WorkflowEvent,
+) -> Vec<WorkflowOutboxItem> {
+    if tr.outbox.is_empty() {
+        return []
+    }
+    let payload_json = build_outbox_payload_json(compiled.spec.id, instance, event)
+    let out: Vec<WorkflowOutboxItem> = []
+    for idx in 0u64..tr.outbox.len() {
+        let ob = tr.outbox[idx]
+        out.push(WorkflowOutboxItem {
+            id: "${instance.id}:${event.seq}:$idx:${ob.topic}",
+            project_id: instance.project_id.clone(),
+            instance_id: instance.id.clone(),
+            workflow_id: compiled.spec.id.clone(),
+            topic: ob.topic.clone(),
+            channel: ob.channel,
+            is_test_mode: instance.is_test_mode,
+            payload_json: payload_json.clone(),
+            status: .Pending,
+            attempts: 0i64,
+            max_attempts: 5i64,
+            next_attempt_at: event.at,
+            last_error: .None,
+            created_at: event.at,
+            updated_at: event.at,
+        })
+    }
+    out
+}
+
+pub fn evaluate_create(
+    compiled: CompiledWorkflow,
+    req: CreateInstanceRequest,
+) -> ComputedCreate fails { WorkflowError } {
+    assert_valid_project_id(req.project_id)?
+    assert_valid_identifier("id", req.id, MAX_INSTANCE_ID_LENGTH)?
+    assert_valid_identifier("actor_id", req.actor_id, MAX_ACTOR_ID_LENGTH)?
+    assert_valid_identifier("idempotency_key", req.idempotency_key, MAX_IDEMPOTENCY_KEY_LENGTH)?
+    assert_valid_timestamp(req.now_ms)?
+    if !compiled.roles.contains(req.actor_role) {
+        fail wf_error(
+            .RoleForbidden,
+            403u16,
+            "Role \"${req.actor_role}\" is not declared on workflow \"${compiled.spec.id}\"",
+            "Only declared workflow roles can create instances.",
+            "Pass a declared workflow role.",
+        )
+    }
+    let clean_note = assert_safe_note(req.note)?
+    let clean_meta = assert_safe_metadata(req.metadata)?
+    let req_hash = create_request_hash_clean(compiled.spec.id, req, clean_note, clean_meta)
+    let actors: Map<str, str> = Map.new()
+    actors.insert("__create__", req.actor_id.clone())
+    let instance = WorkflowInstance {
+        spec_version: compiled.spec.spec_version,
+        money_gated: compiled.spec.policy.money_gated,
+        id: req.id.clone(),
+        project_id: req.project_id.clone(),
+        workflow_id: compiled.spec.id.clone(),
+        state: compiled.spec.initial_state.clone(),
+        rev: 1i64,
+        version: 1i64,
+        revisions_used: 0i64,
+        retries_used: 0i64,
+        due_at: compute_due_at(compiled, compiled.spec.initial_state, req.now_ms),
+        held_at: .None,
+        hold_reason: .None,
+        is_test_mode: req.is_test_mode,
+        actors_by_action: actors,
+        metadata: clean_meta,
+        created_at: req.now_ms,
+        updated_at: req.now_ms,
+    }
+    let event = WorkflowEvent {
+        spec_version: compiled.spec.spec_version,
+        replay_json: .Some(encode_create_input(instance)),
+        seq: 1i64,
+        instance_id: req.id.clone(),
+        project_id: req.project_id.clone(),
+        workflow_id: compiled.spec.id.clone(),
+        from_state: .None,
+        to_state: compiled.spec.initial_state.clone(),
+        action: "__create__",
+        actor_id: req.actor_id.clone(),
+        actor_role: req.actor_role.clone(),
+        rev: 1i64,
+        version: 1i64,
+        idempotency_key: req.idempotency_key.clone(),
+        note: clean_note,
+        by_clock: false,
+        at: req.now_ms,
+    }
+    let idem = StoredIdempotency {
+        instance_id: req.id.clone(),
+        rev: 1i64,
+        event_seq: 1i64,
+        outbox_ids: [],
+        request_hash: req_hash,
+    }
+    ComputedCreate { instance, event, idem }
+}
+
+pub fn evaluate_clock_step(
+    compiled: CompiledWorkflow,
+    current: WorkflowInstance,
+    now_ms: i64,
+    hops_so_far: u64,
+) -> Option<ComputedClockStep> fails { WorkflowError } {
+    check_spec_version(compiled, current)?
+    let .Some(due_at) = current.due_at else { return .None }
+    if now_ms < due_at {
+        return .None
+    }
+    if hops_so_far >= MAX_CLOCK_HOPS {
+        fail wf_error(
+            .ClockHopLimit,
+            500u16,
+            "Clock settlement exceeded $MAX_CLOCK_HOPS hops on \"${current.id}\"",
+            "Bounded clock hops prevent infinite loops.",
+            "Ensure deadline chains terminate within $MAX_CLOCK_HOPS hops.",
+        )
+    }
+    if compiled.spec.policy.freeze_on_payment_hold && current.held_at.is_some() {
+        return .None
+    }
+    if next_reminder(compiled.spec, current.state, current.reminder_offset_ms) is .Some(i) {
+        return .Some(reminder_step(compiled, current, due_at, compiled.spec.reminders[i]))
+    }
+    let .Some(dl_idx) = compiled.deadlines_by_state.lookup(current.state) else { return .None }
+    let dl = compiled.spec.deadlines[dl_idx]
+    let .Some(tr_idx) = compiled.transitions_by_pair.lookup(make_pair_key(current.state, dl.action)) else {
+        return .None
+    }
+    let tr = compiled.spec.transitions[tr_idx]
+    if !tr.by_clock || (compiled.spec.policy.money_gated && tr.requires_money_approval) {
+        return .None
+    }
+    let next_rev = sat_add_i64(current.rev, 1i64)
+    let settled_at = std.num.max(due_at, current.updated_at)
+    let next = WorkflowInstance {
+        terminal: compiled.terminals.contains(tr.to),
+        money_gated: compiled.spec.policy.money_gated,
+        state: tr.to.clone(),
+        rev: next_rev,
+        due_at: compute_due_at(compiled, tr.to, due_at),
+        reminder_offset_ms: 0i64,
+        updated_at: settled_at,
+        ..current.clone()
+    }
+    let event = WorkflowEvent {
+        spec_version: current.spec_version,
+        seq: next_rev,
+        instance_id: current.id.clone(),
+        project_id: current.project_id.clone(),
+        workflow_id: compiled.spec.id.clone(),
+        from_state: .Some(current.state.clone()),
+        to_state: tr.to.clone(),
+        action: tr.action.clone(),
+        actor_id: "system:clock",
+        actor_role: "system",
+        rev: next_rev,
+        version: next.version,
+        idempotency_key: "clock:${current.id}:${current.rev}:${tr.action}",
+        note: .None,
+        by_clock: true,
+        at: due_at,
+    }
+    let outbox = build_outbox_items(compiled, tr, next, event)
+    .Some(ComputedClockStep { instance: next, event, outbox })
+}
+
+priv fn validate_common_actor_inputs(
+    project_id: str,
+    instance_id: str,
+    actor_id: str,
+    idempotency_key: str,
+    now_ms: i64,
+    expected_rev: i64,
+) fails { WorkflowError } {
+    assert_valid_project_id(project_id)?
+    assert_valid_identifier("instance_id", instance_id, MAX_INSTANCE_ID_LENGTH)?
+    assert_valid_identifier("actor_id", actor_id, MAX_ACTOR_ID_LENGTH)?
+    assert_valid_identifier("idempotency_key", idempotency_key, MAX_IDEMPOTENCY_KEY_LENGTH)?
+    assert_valid_timestamp(now_ms)?
+    if expected_rev < 1i64 {
+        fail wf_error(
+            .InvalidInput,
+            400u16,
+            "Invalid expected_rev",
+            "Optimistic locking requires expected_rev >= 1.",
+            "Pass current instance.rev.",
+        )
+    }
+}
+
+pub fn validate_transition_request_inputs(req: TransitionRequest) fails { WorkflowError } {
+    validate_common_actor_inputs(
+        req.project_id,
+        req.instance_id,
+        req.actor_id,
+        req.idempotency_key,
+        req.now_ms,
+        req.expected_rev,
+    )?
+    assert_valid_action(req.action)?
+    if req.expected_version is .Some(ev) && ev < 1i64 {
+        fail wf_error(
+            .InvalidInput,
+            400u16,
+            "Invalid expected_version",
+            "Version locking requires expected_version >= 1.",
+            "Pass the screen's version.",
+        )
+    }
+}
+
+priv fn validate_optimistic_lock(
+    spec: WorkflowSpec,
+    current: WorkflowInstance,
+    req: TransitionRequest,
+) fails { WorkflowError } {
+    if current.rev != req.expected_rev {
+        fail wf_error(
+            .StaleRevision,
+            409u16,
+            "Stale revision: expected rev ${req.expected_rev}, current is ${current.rev}",
+            "The workflow changed on another device or a deadline settled.",
+            "Reload before retrying.",
+        )
+    }
+    if req.expected_version is .Some(ev) && current.version != ev {
+        fail wf_error(
+            .StaleVersion,
+            409u16,
+            "Stale version: expected version $ev, current is ${current.version}",
+            "A newer revision exists.",
+            "Review the latest version before acting.",
+        )
+    }
+    if spec.policy.require_version_match && req.expected_version.is_none() {
+        fail wf_error(
+            .StaleVersion,
+            409u16,
+            "Missing expected_version",
+            "Workflow \"${spec.id}\" requires expected_version to prevent stale-screen approvals.",
+            "Include expected_version from the screen.",
+        )
+    }
+}
+
+priv fn resolve_authorized_transition(
+    compiled: CompiledWorkflow,
+    current: WorkflowInstance,
+    req: TransitionRequest,
+) -> u64 fails { WorkflowError } {
+    let pkey = make_pair_key(current.state, req.action)
+    let .Some(tr_idx) = compiled.transitions_by_pair.lookup(pkey) else {
+        fail wf_error(
+            .TransitionNotAllowed,
+            409u16,
+            "Action \"${req.action}\" is not allowed from state \"${current.state}\"",
+            "No transition matches the requested state and action.",
+            "Reload and choose an allowed action.",
+        )
+    }
+    let tr = compiled.spec.transitions[tr_idx]
+    if is_clock_only_transition(tr) {
+        fail wf_error(
+            .TransitionNotAllowed,
+            409u16,
+            "Action \"${req.action}\" is clock-only and cannot be triggered manually",
+            "Deadline transitions settle deterministically at due_at.",
+            "Wait until due_at or choose a human action.",
+        )
+    }
+    if compiled.spec.policy.freeze_on_payment_hold && current.held_at.is_some() && !tr.allowed_while_held {
+        fail wf_error(
+            .PaymentHeld,
+            409u16,
+            "Workflow \"${current.id}\" is frozen by an active payment hold",
+            "Downstream steps pause during payment holds.",
+            "Release the payment hold first.",
+        )
+    }
+    if !tr.allowed_roles.contains(req.actor_role) {
+        fail wf_error(
+            .RoleForbidden,
+            403u16,
+            "Role \"${req.actor_role}\" cannot perform \"${req.action}\"",
+            "The actor's role is not in this transition's allow-list.",
+            "Act with an authorized role.",
+        )
+    }
+    tr_idx
+}
+
+priv fn assert_transition_guards(
+    spec: WorkflowSpec,
+    current: WorkflowInstance,
+    tr: WorkflowTransitionSpec,
+    req: TransitionRequest,
+) fails { WorkflowError } {
+    if spec.policy.money_gated && tr.requires_money_approval {
+        if !req.money_approved || req.actor_role == "system" {
+            fail wf_error(
+                .MoneyGateBlocked,
+                403u16,
+                "Action \"${req.action}\" requires explicit human money approval",
+                "Money-gated workflows fail closed unless money_approved=true by a non-system human.",
+                "Obtain explicit human approval and pass money_approved=true.",
+            )
+        }
+    }
+    if tr.guard is .Some(expr) && !(guard_match(expr, current.metadata) ?? false) {
+        fail wf_error(.GuardFailed, 409u16, "Guard failed: ${guard_explanation(expr, current.metadata)}",
+            "The stored metadata does not satisfy this action.", "Update the workflow data before retrying.")
+    }
+    if !tr.forbid_same_actor_as.is_empty() {
+        let norm = ascii_lower_str(req.actor_id)
+        for prior in tr.forbid_same_actor_as {
+            if current.actors_by_action.lookup(prior) is .Some(prev_actor) {
+                if ascii_lower_str(prev_actor) == norm {
+                    fail wf_error(
+                        .SeparationOfDuties,
+                        403u16,
+                        "Actor \"${req.actor_id}\" cannot perform \"${req.action}\" after \"$prior\"",
+                        "Separation of duties prevents self-approval or reviewing your own decision.",
+                        "Have another authorized person act.",
+                    )
+                }
+            }
+        }
+    }
+    if tr.counts_as_revision {
+        if spec.policy.max_revisions is .Some(mr) && current.revisions_used >= mr {
+            fail wf_error(
+                .GuardFailed,
+                409u16,
+                "Revision limit reached (${current.revisions_used}/$mr)",
+                "No revision rounds remain.",
+                "Approve, reject, or escalate instead.",
+            )
+        }
+    }
+    if tr.counts_as_retry {
+        if spec.policy.max_retries is .Some(mt) && current.retries_used >= mt {
+            fail wf_error(
+                .GuardFailed,
+                409u16,
+                "Retry limit reached (${current.retries_used}/$mt)",
+                "Maximum retries exhausted.",
+                "Move to failure or refund path.",
+            )
+        }
+    }
+}
+
+pub fn evaluate_transition_validated(
+    compiled: CompiledWorkflow,
+    current: WorkflowInstance,
+    req: TransitionRequest,
+    settled_outbox_ids: [str],
+    clean_note: Option<str>,
+    clean_patch: Map<str, str>,
+    req_hash: str,
+) -> ComputedStep fails { WorkflowError } {
+    if req.now_ms < current.updated_at {
+        fail wf_error(
+            .ClockRegression,
+            409u16,
+            "Timestamp ${req.now_ms} predates updated_at ${current.updated_at}",
+            "Monotonic timestamps prevent backdating.",
+            "Pass a current epoch timestamp.",
+        )
+    }
+    check_spec_version(compiled, current)?
+    validate_optimistic_lock(compiled.spec, current, req)?
+    let idx = resolve_authorized_transition(compiled, current, req)?
+    let tr = compiled.spec.transitions[idx]
+    assert_transition_guards(compiled.spec, current, tr, req)?
+    validate_review_patch(tr, current, clean_patch, req.actor_role)?
+
+    let next_rev = sat_add_i64(current.rev, 1i64)
+    let next_version = if tr.bumps_version { sat_add_i64(current.version, 1i64) } else { current.version }
+    let next_actors = current.actors_by_action.clone()
+    next_actors.insert(req.action.clone(), req.actor_id.clone())
+    let next_meta = if clean_patch.is_empty() && current.metadata.is_empty() {
+        Map.new()
+    } else {
+        current.metadata.clone()
+    }
+    if !clean_patch.is_empty() {
+        for k in clean_patch.keys_view() {
+            if clean_patch.lookup(k) is .Some(v) {
+                next_meta.insert(k.clone(), move v)
+            }
+        }
+    }
+    let next = WorkflowInstance {
+        spec_version: current.spec_version,
+        terminal: compiled.terminals.contains(tr.to),
+        money_gated: compiled.spec.policy.money_gated,
+        forked_from_id: current.forked_from_id.clone(),
+        forked_from_seq: current.forked_from_seq,
+        id: current.id.clone(),
+        project_id: current.project_id.clone(),
+        workflow_id: current.workflow_id.clone(),
+        state: tr.to.clone(),
+        rev: next_rev,
+        version: next_version,
+        revisions_used: if tr.counts_as_revision { sat_add_i64(current.revisions_used, 1i64) } else { current.revisions_used },
+        retries_used: if tr.counts_as_retry { sat_add_i64(current.retries_used, 1i64) } else { current.retries_used },
+        due_at: compute_due_at(compiled, tr.to, req.now_ms),
+        held_at: current.held_at,
+        hold_reason: current.hold_reason.clone(),
+        is_test_mode: current.is_test_mode,
+        actors_by_action: move next_actors,
+        metadata: move next_meta,
+        created_at: current.created_at,
+        updated_at: req.now_ms,
+    }
+    let event = make_step_event(
+        compiled.spec.id,
+        next,
+        current.state,
+        tr.action,
+        req.actor_id,
+        req.actor_role,
+        req.idempotency_key,
+        clean_note,
+        req.now_ms,
+    )
+    let outbox = build_outbox_items(compiled, tr, next, event)
+    event.patch_diff_json = patch_diff(current.metadata, clean_patch)
+    if req.money_approved { event.replay_json = .Some("true") }
+    let all_ids: Vec<str> = []
+    for sid in settled_outbox_ids {
+        all_ids.push(sid.clone())
+    }
+    for ob in outbox {
+        all_ids.push(ob.id.clone())
+    }
+    let idem = StoredIdempotency {
+        instance_id: next.id.clone(),
+        rev: next_rev,
+        event_seq: event.seq,
+        outbox_ids: all_ids,
+        request_hash: req_hash.clone(),
+    }
+    ComputedStep { instance: next, event, outbox, idem }
+}
+
+pub fn evaluate_transition(
+    compiled: CompiledWorkflow,
+    current: WorkflowInstance,
+    req: TransitionRequest,
+    settled_outbox_ids: [str],
+) -> ComputedStep fails { WorkflowError } {
+    validate_transition_request_inputs(req)?
+    let clean_note = assert_safe_note(req.note)?
+    let clean_patch = assert_safe_metadata(req.metadata_patch)?
+    let req_hash = transition_request_hash_clean(compiled.spec.id, req, clean_note, clean_patch)
+    evaluate_transition_validated(compiled, current, req, settled_outbox_ids, clean_note, clean_patch, req_hash)?
+}
+
+priv fn make_step_event(
+    workflow_id: str,
+    next: WorkflowInstance,
+    from_state: str,
+    action: str,
+    actor_id: str,
+    actor_role: str,
+    idempotency_key: str,
+    note: Option<str>,
+    at: i64,
+) -> WorkflowEvent {
+    WorkflowEvent {
+        spec_version: next.spec_version,
+        seq: next.rev,
+        instance_id: next.id.clone(),
+        project_id: next.project_id.clone(),
+        workflow_id: workflow_id.clone(),
+        from_state: .Some(from_state.clone()),
+        to_state: next.state.clone(),
+        action: action.clone(),
+        actor_id: actor_id.clone(),
+        actor_role: actor_role.clone(),
+        rev: next.rev,
+        version: next.version,
+        idempotency_key: idempotency_key.clone(),
+        note: note.clone(),
+        by_clock: false,
+        at,
+    }
+}
+
+pub fn validate_hold_request_inputs(req: HoldRequest) -> Option<str> fails { WorkflowError } {
+    validate_common_actor_inputs(
+        req.project_id,
+        req.instance_id,
+        req.actor_id,
+        req.idempotency_key,
+        req.now_ms,
+        req.expected_rev,
+    )?
+    if !is_hold_authorized_role(req.actor_role) {
+        fail wf_error(
+            .RoleForbidden,
+            403u16,
+            "Role \"${req.actor_role}\" cannot toggle payment holds",
+            "Only privileged billing/system roles may toggle holds.",
+            "Execute via verified billing webhook or finance role.",
+        )
+    }
+    assert_safe_note(req.reason)?
+}
+
+priv fn is_hold_authorized_role(role: str) -> bool {
+    role == "system"
+        || role == "finance"
+        || role == "founder"
+        || role == "admin"
+        || role == "owner"
+        || role == "operator"
+}
+
+priv fn assert_hold_preconditions(
+    compiled: CompiledWorkflow,
+    current: WorkflowInstance,
+    req: HoldRequest,
+) fails { WorkflowError } {
+    if !compiled.spec.policy.freeze_on_payment_hold {
+        fail wf_error(
+            .TransitionNotAllowed,
+            409u16,
+            "Workflow \"${compiled.spec.id}\" does not support payment holds",
+            "Payment holds are only valid when policy.freeze_on_payment_hold is enabled.",
+            "Enable freeze_on_payment_hold on the workflow policy if holds are required.",
+        )
+    }
+    if compiled.terminals.contains(current.state) {
+        fail wf_error(
+            .TransitionNotAllowed,
+            409u16,
+            "Cannot modify hold on terminal state \"${current.state}\"",
+            "Terminal instances are immutable.",
+            "Open a dispute or refund workflow instead.",
+        )
+    }
+    if req.now_ms < current.updated_at {
+        fail wf_error(
+            .ClockRegression,
+            409u16,
+            "Timestamp ${req.now_ms} predates updated_at ${current.updated_at}",
+            "Hold timestamps must be monotonic.",
+            "Pass a current epoch timestamp.",
+        )
+    }
+    if current.rev != req.expected_rev {
+        fail wf_error(
+            .StaleRevision,
+            409u16,
+            "Stale revision: expected ${req.expected_rev}, current is ${current.rev}",
+            "Reload before updating hold.",
+            "Retry with latest rev.",
+        )
+    }
+    if req.hold && current.held_at.is_some() {
+        fail wf_error(
+            .PaymentHeld,
+            409u16,
+            "Workflow \"${current.id}\" is already held",
+            "Double-holding would overwrite the original held_at timestamp.",
+            "Release the active hold before placing a new one.",
+        )
+    }
+    if !req.hold && current.held_at.is_none() {
+        fail wf_error(
+            .TransitionNotAllowed,
+            409u16,
+            "Workflow \"${current.id}\" is not currently held",
+            "Cannot release a hold when no hold is active.",
+            "Reload the instance state before retrying.",
+        )
+    }
+}
+
+pub fn evaluate_hold_validated(
+    compiled: CompiledWorkflow,
+    current: WorkflowInstance,
+    req: HoldRequest,
+    clean_reason: Option<str>,
+    req_hash: str,
+) -> ComputedHold fails { WorkflowError } {
+    check_spec_version(compiled, current)?
+    assert_hold_preconditions(compiled, current, req)?
+    let next_rev = sat_add_i64(current.rev, 1i64)
+    let extend_ms = if !req.hold {
+        match (current.held_at, current.due_at) {
+            (.Some(h), .Some(_)) => std.num.max(0i64, sat_sub_i64(req.now_ms, h)),
+            _ => 0i64,
+        }
+    } else {
+        0i64
+    }
+    let next_due: Option<i64> = match current.due_at {
+        .Some(d) => .Some(sat_add_i64(d, extend_ms)),
+        .None => .None,
+    }
+    let next_reason: Option<str> = if req.hold {
+        .Some(clean_reason.clone() ?? "payment_dispute")
+    } else {
+        .None
+    }
+    let next = WorkflowInstance {
+        rev: next_rev,
+        terminal: compiled.terminals.contains(current.state),
+        money_gated: compiled.spec.policy.money_gated,
+        due_at: next_due,
+        held_at: if req.hold { .Some(req.now_ms) } else { .None },
+        hold_reason: next_reason,
+        updated_at: req.now_ms,
+        ..current.clone()
+    }
+    let hold_action = if req.hold { "__hold__" } else { "__release_hold__" }
+    let event = make_step_event(
+        compiled.spec.id,
+        next,
+        current.state,
+        hold_action,
+        req.actor_id,
+        req.actor_role,
+        req.idempotency_key,
+        clean_reason,
+        req.now_ms,
+    )
+    let idem = StoredIdempotency {
+        instance_id: next.id.clone(),
+        rev: next_rev,
+        event_seq: next_rev,
+        outbox_ids: [],
+        request_hash: req_hash.clone(),
+    }
+    ComputedHold { instance: next, event, idem }
+}
+
+pub fn evaluate_hold(
+    compiled: CompiledWorkflow,
+    current: WorkflowInstance,
+    req: HoldRequest,
+) -> ComputedHold fails { WorkflowError } {
+    let clean_reason = validate_hold_request_inputs(req)?
+    let req_hash = hold_request_hash_clean(compiled.spec.id, req, clean_reason)
+    evaluate_hold_validated(compiled, current, req, clean_reason, req_hash)?
+}

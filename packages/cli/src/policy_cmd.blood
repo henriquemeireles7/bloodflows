@@ -1,0 +1,84 @@
+namespace bloodflows.cli
+
+pub fn cmd_paths(args: [str]) -> CliOutput {
+    if args.len == 0u64 || args.len > 2u64 || (args.len == 2u64 && args[1u64] != "--json") {
+        return err_out("Usage: bloodflows paths <id> [--json]\n")
+    }
+    let .Some(entry) = resolve_catalog_entry(args[0u64]) else { return err_out("Unknown workflow ID.\n") }
+    let .Ok(c) = try bloodflows.core.compile_workflow(entry.spec) else { return err_out("Invalid workflow.\n") }
+    let .Ok(paths) = try bloodflows.core.generate_mbt_paths(c) else { return err_out("Incomplete path coverage.\n") }
+    let json = args.len == 2u64
+    let out = if json { "[" } else { "" }
+    for i in 0u64..paths.len() {
+        let path = paths[i]
+        if json {
+            if i > 0u64 { out.push(",") }
+            out.push(bloodflows.core.export_itf_trace(entry.spec.id, path.view_of()))
+        } else {
+            for s in path {
+                if s.step > 0u64 { out.push(" --${s.action}--> ") }
+                out.push(s.state)
+            }
+            out.push("\n")
+        }
+    }
+    if json { out.push("]\n") }
+    ok_out(out)
+}
+
+priv fn formal_trace(entry: CatalogEntry, state: str, action: str) -> CliOutput {
+    let spec = entry.spec.clone()
+    if !state.is_empty() {
+        spec.custom_invariants.push(bloodflows.core.CustomInvariantSpec {
+            id: "required_prior_action", state: state.clone(), required_prior_actions: [action.clone()],
+        })
+    }
+    let report = bloodflows.core.formally_verify_workflow(spec, 0u64)
+    if report.truncated { return err_out("Incomplete verification.\n") }
+    let steps: Vec<bloodflows.core.TraceStep> = []
+    for invariant in report.custom_invariants {
+        if invariant.counterexample is .Some(ce) {
+            steps = ce.steps.clone()
+            break
+        }
+    }
+    if !report.ok && steps.is_empty() { return err_out("Check the workflow, state and action names.\n") }
+    let out = bloodflows.core.export_itf_trace(spec.id, steps.view_of())
+    CliOutput { stdout: "$out\n", stderr: "", exit_code: if report.ok { 0u8 } else { 1u8 } }
+}
+
+pub fn cmd_policy_formal(args: [str]) -> CliOutput {
+    let trace = false
+    for a in args { if a == "--trace-format" || a == "--require-prior" { trace = true } }
+    if !trace { return cmd_formal(args) }
+    let id = ""
+    let state = ""
+    let action = ""
+    let i = 0u64
+    while i < args.len {
+        let a = args[i]
+        if a == "--trace-format" && i + 1u64 < args.len && args[i + 1u64] == "itf" {
+            i = i + 2u64
+        } else if a == "--require-prior" && i + 2u64 < args.len {
+            state = args[i + 1u64].clone()
+            action = args[i + 2u64].clone()
+            i = i + 3u64
+        } else if !a.starts_with("-") && id.is_empty() {
+            id = a.clone()
+            i = i + 1u64
+        } else {
+            return err_out("Usage: bloodflows formal <id> --trace-format itf [--require-prior <state> <action>]\n")
+        }
+    }
+    let .Some(entry) = resolve_catalog_entry(id) else { return err_out("Supply one known workflow ID.\n") }
+    formal_trace(entry, state, action)
+}
+
+test "paths exports and formal traces distinguish missing approval history" {
+    let r = cmd_paths(["order", "--json"])
+    assert r.exit_code == 0u8 && r.stdout.contains("\"action\":\"mark_paid\"")
+    let failed = cmd_policy_formal(["order", "--trace-format", "itf", "--require-prior", "canceled", "mark_paid"])
+    assert failed.exit_code == 1u8 && failed.stdout.contains("\"action\":\"cancel\"")
+    let passed = cmd_policy_formal(["order", "--trace-format", "itf", "--require-prior", "completed", "mark_paid"])
+    assert passed.exit_code == 0u8 && passed.stdout.contains("\"states\":[]")
+}

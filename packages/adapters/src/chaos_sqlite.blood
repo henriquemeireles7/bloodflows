@@ -1,0 +1,380 @@
+namespace bloodflows.adapters
+
+// Where a chaos class keeps its store: a WAL file, a copy of the migrated
+// schema image, or a fresh in-memory database that runs every migration.
+priv enum ChaosDb {
+    File(str),
+    Image(WorkflowSchemaImage),
+    Fresh,
+}
+
+priv fn open_chaos_sqlite_store(
+    db: ChaosDb,
+) -> SqliteWorkflowStore needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bloodflows.core.WorkflowError } {
+    match db {
+        .File(p) => SqliteWorkflowStore.open_wal(p)?,
+        .Image(img) => SqliteWorkflowStore.open_memory_image(img)?,
+        .Fresh => SqliteWorkflowStore.open_memory()?,
+    }
+}
+
+priv fn walk_path_sqlite(
+    compiled: bloodflows.core.CompiledWorkflow,
+    mut store: SqliteWorkflowStore,
+    instance_id: str,
+    start: bloodflows.core.WorkflowInstance,
+    path: [bloodflows.core.WorkflowTransitionSpec],
+    prefix: str,
+    start_time: i64,
+) -> Option<WalkOutcome> needs { std.sys.Fs, std.sys.Clock } {
+    let inst = start.clone()
+    let t = start_time
+    for i in 0u64..path.len {
+        let step = path[i]
+        if step.by_clock && inst.due_at is .Some(due) {
+            t = due
+            let .Ok(.Some(settled)) = try sqlite_read_and_settle_instance(compiled, mut store, CHAOS_PROJ_A, instance_id, t) else {
+                return .None
+            }
+            inst = settled
+            continue
+        }
+        t = t + 1000i64
+        let req = chaos_step_req(compiled.spec, instance_id, CHAOS_PROJ_A, step, "actor-$prefix-$i", "$prefix-step-$i", inst.rev, inst.version, t)
+        let .Ok(res) = try sqlite_transition_workflow(compiled, mut store, req) else {
+            return .None
+        }
+        inst = res.instance
+    }
+    .Some(WalkOutcome { instance: inst, now_ms: t })
+}
+
+priv fn sqlite_class_1_legal(
+    compiled: bloodflows.core.CompiledWorkflow,
+    db: ChaosDb,
+) -> FailureClassResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let .Ok(store) = move try open_chaos_sqlite_store(db) else {
+        return FailureClassResult { class_id: .LegalTransitionsAndAudit, passed: false, detail: "Failed opening SQLite store." }
+    }
+    defer SqliteWorkflowStore.close(move store)
+    let .Some(edge) = first_initial_edge(compiled.spec) else {
+        return FailureClassResult { class_id: .LegalTransitionsAndAudit, passed: false, detail: "No initial transition found." }
+    }
+    let .Ok(created) = try sqlite_create_workflow_instance(compiled, mut store, chaos_create_req(compiled.spec, "inst-1", "create-1")) else {
+        return FailureClassResult { class_id: .LegalTransitionsAndAudit, passed: false, detail: "SQLite create failed." }
+    }
+    let ok = created.instance.state == compiled.spec.initial_state && created.instance.rev == 1i64
+    if ok && !edge.by_clock {
+        if compiled.spec.policy.money_gated && edge.requires_money_approval {
+            let blocked_req = bloodflows.core.TransitionRequest {
+                money_approved: false,
+                idempotency_key: "move-1-blocked",
+                ..chaos_step_req(compiled.spec, "inst-1", CHAOS_PROJ_A, edge, "actor-mover", "move-1", 1i64, 1i64, CHAOS_BASE_TIME + 1000i64)
+            }
+            if !is_wf_err_code(try sqlite_transition_workflow(compiled, mut store, blocked_req), .MoneyGateBlocked) {
+                return FailureClassResult { class_id: .LegalTransitionsAndAudit, passed: false, detail: "Money-gated transition did not fail closed on SQLite." }
+            }
+        }
+        let req = chaos_step_req(compiled.spec, "inst-1", CHAOS_PROJ_A, edge, "actor-mover", "move-1", 1i64, 1i64, CHAOS_BASE_TIME + 1000i64)
+        let .Ok(moved) = try sqlite_transition_workflow(compiled, mut store, req) else {
+            return FailureClassResult { class_id: .LegalTransitionsAndAudit, passed: false, detail: "SQLite initial transition failed." }
+        }
+        let .Ok(events) = try store.list_events(bloodflows.core.ListEventsQuery { project_id: CHAOS_PROJ_A, instance_id: "inst-1" }) else {
+            return FailureClassResult { class_id: .LegalTransitionsAndAudit, passed: false, detail: "SQLite list_events failed." }
+        }
+        ok = moved.instance.state == edge.to && moved.instance.rev == 2i64 && events.len() == 2u64
+        ok = ok && replay_matches(compiled, moved.instance, events.view_of())
+    }
+    let detail = if ok { "SQLite create + initial action committed and appended audit log." } else { "SQLite legal transition or audit append failed." }
+    FailureClassResult { class_id: .LegalTransitionsAndAudit, passed: ok, detail }
+}
+
+priv fn sqlite_class_2_illegal(
+    compiled: bloodflows.core.CompiledWorkflow,
+    db: ChaosDb,
+) -> FailureClassResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let .Ok(store) = move try open_chaos_sqlite_store(db) else {
+        return FailureClassResult { class_id: .IllegalTransitionRejected, passed: false, detail: "Failed opening SQLite store." }
+    }
+    defer SqliteWorkflowStore.close(move store)
+    let _ = try sqlite_create_workflow_instance(compiled, mut store, chaos_create_req(compiled.spec, "inst-2", "create-2"))
+    let ok = is_wf_err_code(try sqlite_transition_workflow(compiled, mut store, chaos_illegal_req(compiled.spec, "inst-2")), .TransitionNotAllowed)
+    let detail = if ok { "SQLite rejected unlisted action with 409 transition_not_allowed." } else { "SQLite did not reject illegal action." }
+    FailureClassResult { class_id: .IllegalTransitionRejected, passed: ok, detail }
+}
+
+priv fn sqlite_class_3_role(
+    compiled: bloodflows.core.CompiledWorkflow,
+    db: ChaosDb,
+) -> FailureClassResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let .Ok(store) = move try open_chaos_sqlite_store(db) else {
+        return FailureClassResult { class_id: .WrongRoleRejected, passed: false, detail: "Failed opening SQLite store." }
+    }
+    defer SqliteWorkflowStore.close(move store)
+    let .Some(edge) = first_initial_edge(compiled.spec) else {
+        return FailureClassResult { class_id: .WrongRoleRejected, passed: false, detail: "No initial transition found." }
+    }
+    let _ = try sqlite_create_workflow_instance(compiled, mut store, chaos_create_req(compiled.spec, "inst-3", "create-3"))
+    let ok = is_wf_err_code(try sqlite_transition_workflow(compiled, mut store, chaos_wrong_role_req(edge, "inst-3")), .RoleForbidden)
+    let detail = if ok { "SQLite rejected unauthorized role with 403 role_forbidden." } else { "SQLite did not reject unauthorized role." }
+    FailureClassResult { class_id: .WrongRoleRejected, passed: ok, detail }
+}
+
+priv fn sqlite_class_4_stale(
+    compiled: bloodflows.core.CompiledWorkflow,
+    db: ChaosDb,
+) -> FailureClassResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let .Ok(store) = move try open_chaos_sqlite_store(db) else {
+        return FailureClassResult { class_id: .StaleRevAndVersionRejected, passed: false, detail: "Failed opening SQLite store." }
+    }
+    defer SqliteWorkflowStore.close(move store)
+    let .Some(edge) = first_initial_edge(compiled.spec) else {
+        return FailureClassResult { class_id: .StaleRevAndVersionRejected, passed: false, detail: "No initial transition found." }
+    }
+    let _ = try sqlite_create_workflow_instance(compiled, mut store, chaos_create_req(compiled.spec, "inst-4", "create-4"))
+    let rev_req = chaos_step_req(compiled.spec, "inst-4", CHAOS_PROJ_A, edge, "actor-mover", "stale-rev", 99i64, 1i64, CHAOS_BASE_TIME + 1000i64)
+    let ver_req = chaos_step_req(compiled.spec, "inst-4", CHAOS_PROJ_A, edge, "actor-mover", "stale-ver", 1i64, 99i64, CHAOS_BASE_TIME + 1000i64)
+    let rev_ok = is_wf_err_code(try sqlite_transition_workflow(compiled, mut store, rev_req), .StaleRevision)
+    let ver_ok = is_wf_err_code(try sqlite_transition_workflow(compiled, mut store, ver_req), .StaleVersion)
+    let ok = rev_ok && ver_ok
+    let detail = if ok { "SQLite rejected stale rev and stale version with 409." } else { "SQLite stale check failed." }
+    FailureClassResult { class_id: .StaleRevAndVersionRejected, passed: ok, detail }
+}
+
+priv fn sqlite_class_5_idempotency(
+    compiled: bloodflows.core.CompiledWorkflow,
+    db: ChaosDb,
+) -> FailureClassResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let .Ok(store) = move try open_chaos_sqlite_store(db) else {
+        return FailureClassResult { class_id: .IdempotencyReplaySafe, passed: false, detail: "Failed opening SQLite store." }
+    }
+    defer SqliteWorkflowStore.close(move store)
+    let .Some(edge) = first_initial_edge(compiled.spec) else {
+        return FailureClassResult { class_id: .IdempotencyReplaySafe, passed: false, detail: "No initial transition found." }
+    }
+    let _ = try sqlite_create_workflow_instance(compiled, mut store, chaos_create_req(compiled.spec, "inst-5", "create-5"))
+    let r1_req = chaos_step_req(compiled.spec, "inst-5", CHAOS_PROJ_A, edge, "actor-mover", "dup-click-1", 1i64, 1i64, CHAOS_BASE_TIME + 1000i64)
+    let r2_req = bloodflows.core.TransitionRequest { now_ms: CHAOS_BASE_TIME + 2000i64, ..r1_req.clone() }
+    let .Ok(r1) = try sqlite_transition_workflow(compiled, mut store, r1_req) else {
+        return FailureClassResult { class_id: .IdempotencyReplaySafe, passed: false, detail: "SQLite first transition failed." }
+    }
+    let .Ok(r2) = try sqlite_transition_workflow(compiled, mut store, r2_req) else {
+        return FailureClassResult { class_id: .IdempotencyReplaySafe, passed: false, detail: "SQLite replay transition failed." }
+    }
+    let .Ok(evs) = try store.list_events(bloodflows.core.ListEventsQuery { project_id: CHAOS_PROJ_A, instance_id: "inst-5" }) else {
+        return FailureClassResult { class_id: .IdempotencyReplaySafe, passed: false, detail: "SQLite list_events failed." }
+    }
+    let ok = !r1.replayed && r2.replayed && r2.instance.rev == r1.instance.rev && evs.len() == 2u64
+    let detail = if ok { "SQLite duplicate idempotency_key replayed safely without mutating rev." } else { "SQLite idempotency replay failed." }
+    FailureClassResult { class_id: .IdempotencyReplaySafe, passed: ok, detail }
+}
+
+priv fn sqlite_class_6_deadline(
+    compiled: bloodflows.core.CompiledWorkflow,
+    db: ChaosDb,
+) -> FailureClassResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let .Ok(store) = move try open_chaos_sqlite_store(db) else {
+        return FailureClassResult { class_id: .ExactDeadlineBoundary, passed: false, detail: "Failed opening SQLite store." }
+    }
+    defer SqliteWorkflowStore.close(move store)
+    let .Ok(created) = try sqlite_create_workflow_instance(compiled, mut store, chaos_create_req(compiled.spec, "inst-6", "create-6")) else {
+        return FailureClassResult { class_id: .ExactDeadlineBoundary, passed: false, detail: "SQLite create failed." }
+    }
+    let path = match resolve_deadline_path_or_result(compiled, created.instance.due_at) {
+        .Ok(p) => p,
+        .Err(res) => return res,
+    }
+    let .Some(walked) = walk_path_sqlite(compiled, mut store, "inst-6", created.instance, path.view_of(), "dl", CHAOS_BASE_TIME) else {
+        return FailureClassResult { class_id: .ExactDeadlineBoundary, passed: false, detail: "SQLite walk to deadline state failed." }
+    }
+    let .Some(due) = walked.instance.due_at else {
+        return FailureClassResult { class_id: .ExactDeadlineBoundary, passed: false, detail: "due_at was None on deadline state." }
+    }
+    let before = (try sqlite_read_and_settle_instance(compiled, mut store, CHAOS_PROJ_A, "inst-6", due - 1i64)).ok() ?? .None
+    let exact = (try sqlite_read_and_settle_instance(compiled, mut store, CHAOS_PROJ_A, "inst-6", due)).ok() ?? .None
+    let repeat = (try sqlite_read_and_settle_instance(compiled, mut store, CHAOS_PROJ_A, "inst-6", due)).ok() ?? .None
+    let ok = is_deadline_boundary_ok(walked.instance.rev, before, exact, repeat)
+    let detail = if ok { "SQLite due_at - 1 did not fire; due_at settled once deterministically." } else { "SQLite deadline boundary check failed." }
+    FailureClassResult { class_id: .ExactDeadlineBoundary, passed: ok, detail }
+}
+
+priv fn sqlite_class_7_isolation(
+    compiled: bloodflows.core.CompiledWorkflow,
+    db: ChaosDb,
+) -> FailureClassResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let .Ok(store) = move try open_chaos_sqlite_store(db) else {
+        return FailureClassResult { class_id: .CrossProjectIsolation, passed: false, detail: "Failed opening SQLite store." }
+    }
+    defer SqliteWorkflowStore.close(move store)
+    let .Some(edge) = first_initial_edge(compiled.spec) else {
+        return FailureClassResult { class_id: .CrossProjectIsolation, passed: false, detail: "No initial transition found." }
+    }
+    let _ = try sqlite_create_workflow_instance(compiled, mut store, chaos_create_req(compiled.spec, "inst-7", "create-7"))
+    let hidden = match try sqlite_read_and_settle_instance(compiled, mut store, CHAOS_PROJ_B, "inst-7", CHAOS_BASE_TIME + 1000i64) {
+        .Ok(.None) => true,
+        _ => false,
+    }
+    let req = chaos_step_req(compiled.spec, "inst-7", CHAOS_PROJ_B, edge, "actor-b", "cross-proj", 1i64, 1i64, CHAOS_BASE_TIME + 1000i64)
+    let blocked = is_wf_err_code(try sqlite_transition_workflow(compiled, mut store, req), .NotFound)
+    let ok = hidden && blocked
+    let detail = if ok { "SQLite cross-project read returned None and write returned 404." } else { "SQLite cross-project isolation breached." }
+    FailureClassResult { class_id: .CrossProjectIsolation, passed: ok, detail }
+}
+
+priv fn sqlite_class_8_outbox(
+    compiled: bloodflows.core.CompiledWorkflow,
+    db: ChaosDb,
+) -> FailureClassResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let .Some(edge) = find_outbox_edge(compiled.spec) else {
+        return FailureClassResult { class_id: .OutboxCrashAndDlqRecovery, passed: true, detail: "No outbox side effects declared on this blueprint." }
+    }
+    let .Ok(store) = move try open_chaos_sqlite_store(db) else {
+        return FailureClassResult { class_id: .OutboxCrashAndDlqRecovery, passed: false, detail: "Failed opening SQLite store." }
+    }
+    defer SqliteWorkflowStore.close(move store)
+    let .Ok(created) = try sqlite_create_workflow_instance(compiled, mut store, chaos_create_req(compiled.spec, "inst-8", "create-8")) else {
+        return FailureClassResult { class_id: .OutboxCrashAndDlqRecovery, passed: false, detail: "SQLite create failed." }
+    }
+    let .Some(path) = find_path_to_state(compiled, edge.from) else {
+        return class_result(.OutboxCrashAndDlqRecovery, false, "No path to outbox transition.")
+    }
+    let .Some(walked) = walk_path_sqlite(compiled, mut store, "inst-8", created.instance, path.view_of(), "ob", CHAOS_BASE_TIME) else {
+        return FailureClassResult { class_id: .OutboxCrashAndDlqRecovery, passed: false, detail: "SQLite walk to outbox state failed." }
+    }
+    let t = walked.now_ms
+    let expected_enqueued = edge.outbox.len()
+    if edge.by_clock && walked.instance.due_at is .Some(due) {
+        t = due
+        let _ = try sqlite_read_and_settle_instance(compiled, mut store, CHAOS_PROJ_A, "inst-8", t)
+    } else {
+        t = t + 1000i64
+        let req = chaos_step_req(compiled.spec, "inst-8", CHAOS_PROJ_A, edge, "actor-ob-final", "ob-trigger", walked.instance.rev, walked.instance.version, t)
+        let .Ok(tr_res) = try sqlite_transition_workflow(compiled, mut store, req) else {
+            return FailureClassResult { class_id: .OutboxCrashAndDlqRecovery, passed: false, detail: "SQLite outbox trigger failed." }
+        }
+        expected_enqueued = tr_res.outbox_enqueued.len()
+    }
+    let .Ok(due_list) = try store.list_due_outbox(CHAOS_PROJ_A, t, 50u64) else {
+        return FailureClassResult { class_id: .OutboxCrashAndDlqRecovery, passed: false, detail: "SQLite list_due_outbox failed." }
+    }
+    let pending = due_list.len()
+    let .Ok(fail_once) = try sqlite_drain_workflow_outbox(mut store, CHAOS_PROJ_A, t, 50u64, 1000i64, false, { (_item: bloodflows.core.WorkflowOutboxItem) -> Result<(), str> => .Err("simulated_network_crash") }) else {
+        return FailureClassResult { class_id: .OutboxCrashAndDlqRecovery, passed: false, detail: "SQLite outbox fail-once drain errored." }
+    }
+    let .Ok(too_soon) = try sqlite_drain_workflow_outbox(mut store, CHAOS_PROJ_A, t + 500i64, 50u64, 1000i64, false, { (_item: bloodflows.core.WorkflowOutboxItem) -> Result<(), str> => .Ok(()) }) else {
+        return FailureClassResult { class_id: .OutboxCrashAndDlqRecovery, passed: false, detail: "SQLite outbox too-soon drain errored." }
+    }
+    let .Ok(recover) = try sqlite_drain_workflow_outbox(mut store, CHAOS_PROJ_A, t + 2000i64, 50u64, 1000i64, false, { (_item: bloodflows.core.WorkflowOutboxItem) -> Result<(), str> => .Ok(()) }) else {
+        return FailureClassResult { class_id: .OutboxCrashAndDlqRecovery, passed: false, detail: "SQLite outbox recovery drain errored." }
+    }
+    let .Ok(replay) = try sqlite_drain_workflow_outbox(mut store, CHAOS_PROJ_A, t + 10000i64, 50u64, 1000i64, false, { (_item: bloodflows.core.WorkflowOutboxItem) -> Result<(), str> => .Ok(()) }) else {
+        return FailureClassResult { class_id: .OutboxCrashAndDlqRecovery, passed: false, detail: "SQLite outbox replay drain errored." }
+    }
+    let ok = is_outbox_recovery_ok(expected_enqueued, pending, fail_once, too_soon, recover, replay)
+    let detail = if ok { "SQLite simulated delivery crash retried with backoff and delivered once." } else { "SQLite outbox crash recovery failed." }
+    FailureClassResult { class_id: .OutboxCrashAndDlqRecovery, passed: ok, detail }
+}
+
+priv fn chaos_db_for(dir: Option<str>, image: Option<WorkflowSchemaImage>, name: str) -> ChaosDb {
+    if dir is .Some(d) { return .File(std.path.join(d, name)) }
+    match image {
+        .Some(img) => .Image(img.clone()),
+        .None => .Fresh,
+    }
+}
+
+priv fn verify_workflow_spec_sqlite_impl(
+    spec: bloodflows.core.WorkflowSpec,
+    dir: Option<str>,
+    image: Option<WorkflowSchemaImage>,
+) -> WorkflowVerificationReport needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let (compiled, formal_ok) = match compile_and_formally_verify(spec) {
+        .Ok(pair) => pair,
+        .Err(rep) => return rep,
+    }
+    let classes: Vec<FailureClassResult> = [
+        sqlite_class_1_legal(compiled, chaos_db_for(dir, image, "c1.db")),
+        sqlite_class_2_illegal(compiled, chaos_db_for(dir, image, "c2.db")),
+        sqlite_class_3_role(compiled, chaos_db_for(dir, image, "c3.db")),
+        sqlite_class_4_stale(compiled, chaos_db_for(dir, image, "c4.db")),
+        sqlite_class_5_idempotency(compiled, chaos_db_for(dir, image, "c5.db")),
+        sqlite_class_6_deadline(compiled, chaos_db_for(dir, image, "c6.db")),
+        sqlite_class_7_isolation(compiled, chaos_db_for(dir, image, "c7.db")),
+        sqlite_class_8_outbox(compiled, chaos_db_for(dir, image, "c8.db")),
+    ]
+    build_verification_report(spec.id, formal_ok, classes)
+}
+
+/// In-memory run. Builds the schema image once for the 8 classes; when /tmp is
+/// not writable each class falls back to a fresh migrated store.
+pub fn verify_workflow_spec_sqlite(
+    spec: bloodflows.core.WorkflowSpec,
+) -> WorkflowVerificationReport needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    verify_workflow_spec_sqlite_impl(spec, .None, workflow_schema_image("/tmp"))
+}
+
+/// In-memory run that reuses one image across many specs (`bloodflows verify --all --sqlite`).
+/// Pass .None to migrate a fresh store per class.
+pub fn verify_workflow_spec_sqlite_image(
+    spec: bloodflows.core.WorkflowSpec,
+    image: Option<WorkflowSchemaImage>,
+) -> WorkflowVerificationReport needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    verify_workflow_spec_sqlite_impl(spec, .None, image)
+}
+
+pub fn verify_workflow_spec_sqlite_wal(
+    spec: bloodflows.core.WorkflowSpec,
+    db_dir: str,
+) -> WorkflowVerificationReport needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    verify_workflow_spec_sqlite_impl(spec, .Some(db_dir.clone()), .None)
+}
+
+priv fn race_sqlite_impl(
+    spec: bloodflows.core.WorkflowSpec,
+    db: ChaosDb,
+    contenders: u64,
+) -> ConcurrencyRaceResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let .Some(setup) = prepare_race_setup(spec) else {
+        return failed_race_result(spec.id, contenders)
+    }
+    let compiled = setup.compiled
+    let edge = setup.edge
+    let .Ok(store) = move try open_chaos_sqlite_store(db) else {
+        return failed_race_result(spec.id, contenders)
+    }
+    defer SqliteWorkflowStore.close(move store)
+    let _ = try sqlite_create_workflow_instance(compiled, mut store, chaos_race_create_req(spec))
+    let succeeded = 0u64
+    let conflict_rejected = 0u64
+    for i in 0u64..contenders {
+        let req = chaos_step_req(spec, "race-1", "race-proj", edge, "contender-$i", "race-click-$i", 1i64, 1i64, CHAOS_BASE_TIME + 100i64)
+        match try sqlite_transition_workflow(compiled, mut store, req) {
+            .Ok(_) => { succeeded = succeeded + 1u64 },
+            .Err(e) => {
+                if e.code == .StaleRevision {
+                    conflict_rejected = conflict_rejected + 1u64
+                }
+            },
+        }
+    }
+    let final_rev = match try store.get_instance("race-proj", "race-1") {
+        .Ok(.Some(inst)) => inst.rev,
+        _ => 0i64,
+    }
+    build_race_result(spec.id, contenders, succeeded, conflict_rejected, final_rev)
+}
+
+pub fn run_workflow_concurrency_race_sqlite(
+    spec: bloodflows.core.WorkflowSpec,
+    contenders: u64,
+) -> ConcurrencyRaceResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    race_sqlite_impl(spec, .Fresh, contenders)
+}
+
+pub fn run_workflow_concurrency_race_sqlite_wal(
+    spec: bloodflows.core.WorkflowSpec,
+    db_path: str,
+    contenders: u64,
+) -> ConcurrencyRaceResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    race_sqlite_impl(spec, .File(db_path.clone()), contenders)
+}

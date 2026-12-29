@@ -1,0 +1,87 @@
+namespace bloodflows.adapters
+
+priv fn txt(s: str) -> bsqlite.OwnedVal { bloodkit.sqlite.sql_text(s) }
+priv fn num(n: i64) -> bsqlite.OwnedVal { bloodkit.sqlite.sql_int(n) }
+priv fn field(r: bsqlite.OutRow, i: u64) -> str { bloodkit.sqlite.row_str(r, i) }
+priv fn number(r: bsqlite.OutRow, i: u64) -> i64 { bloodkit.sqlite.row_i64(r, i) }
+
+priv fn bridge_write(mut s: SqliteWorkflowStore, sql: str, move args: Vec<bsqlite.OwnedVal>) -> i64 needs { std.sys.Fs } fails { bloodflows.core.WorkflowError } {
+    match try s.db.exec_params(sql, args.view_of()) {
+        .Ok(n) => n,
+        .Err(_) => fail storage_err("bridge", "Write failed. Check schema and constraints."),
+    }
+}
+
+priv fn bridge_rows(mut s: SqliteWorkflowStore, sql: str, move args: Vec<bsqlite.OwnedVal>) -> Vec<bsqlite.OutRow> needs { std.sys.Fs } fails { bloodflows.core.WorkflowError } {
+    match try s.db.query_params(sql, args.view_of()) {
+        .Ok(rs) => move rs.rows,
+        .Err(_) => fail storage_err("bridge", "Read failed. Check schema."),
+    }
+}
+
+const SQL_BRIDGE_OBJECTS_COUNT: str = "SELECT COUNT(*) FROM sqlite_master WHERE type IN ('table','index') AND name IN ('workflow_awakeables','workflow_wait_subscriptions','idx_wf_wait_corr','workflow_batches','workflow_children','workflow_outbox_deliveries','idx_wf_delivery_time','idx_wf_delivery_recent','idx_wf_undo')"
+const BRIDGE_OBJECT_COUNT: i64 = 9i64
+
+priv fn workflow_bridge_installed(mut s: SqliteWorkflowStore) -> bool needs { std.sys.Fs } {
+    match try s.db.query(SQL_BRIDGE_OBJECTS_COUNT) {
+        .Ok(rs) => !rs.rows.is_empty() && number(rs.rows[0u64], 0u64) == BRIDGE_OBJECT_COUNT,
+        .Err(_) => false,
+    }
+}
+
+// Install once after opening the application database, outside any transaction.
+pub fn install_workflow_bridge(mut s: SqliteWorkflowStore) needs { std.sys.Fs, std.sys.Clock } fails { bloodflows.core.WorkflowError } {
+    if workflow_bridge_installed(mut s) {
+        return
+    }
+    let schema = [
+        "CREATE TABLE IF NOT EXISTS workflow_awakeables(project_id TEXT NOT NULL,handle TEXT NOT NULL,instance_id TEXT NOT NULL,name TEXT NOT NULL,state TEXT NOT NULL,rev INTEGER NOT NULL,version INTEGER NOT NULL,accept TEXT NOT NULL,reject TEXT NOT NULL,created_at INTEGER NOT NULL,expires_at INTEGER,resolved_at INTEGER,timeout_ms INTEGER NOT NULL,PRIMARY KEY(project_id,handle))",
+        "CREATE TABLE IF NOT EXISTS workflow_wait_subscriptions(project_id TEXT NOT NULL,handle TEXT NOT NULL,topic TEXT NOT NULL,corr_key TEXT NOT NULL,corr_val TEXT NOT NULL,PRIMARY KEY(project_id,handle))",
+        "CREATE INDEX IF NOT EXISTS idx_wf_wait_corr ON workflow_wait_subscriptions(project_id,topic,corr_key,corr_val,handle)",
+        "CREATE TABLE IF NOT EXISTS workflow_batches(project_id TEXT NOT NULL,id TEXT NOT NULL,parent_id TEXT NOT NULL,root_id TEXT NOT NULL,parent_rev INTEGER NOT NULL,total INTEGER NOT NULL,succeeded INTEGER NOT NULL DEFAULT 0,failed INTEGER NOT NULL DEFAULT 0,on_success TEXT NOT NULL,on_failure TEXT NOT NULL,fingerprint TEXT NOT NULL,PRIMARY KEY(project_id,id))",
+        "CREATE TABLE IF NOT EXISTS workflow_children(project_id TEXT NOT NULL,child_id TEXT NOT NULL,batch_id TEXT NOT NULL,ordinal INTEGER NOT NULL,outcome TEXT,compensation TEXT NOT NULL,success_state TEXT NOT NULL,failure_state TEXT NOT NULL,PRIMARY KEY(project_id,child_id),UNIQUE(project_id,batch_id,ordinal))",
+        "CREATE TABLE IF NOT EXISTS workflow_outbox_deliveries(project_id TEXT NOT NULL,item_id TEXT NOT NULL,attempt INTEGER NOT NULL,at INTEGER NOT NULL,http_status INTEGER NOT NULL,latency_ms INTEGER NOT NULL,snippet TEXT NOT NULL,PRIMARY KEY(project_id,item_id,attempt))",
+        "CREATE INDEX IF NOT EXISTS idx_wf_delivery_time ON workflow_outbox_deliveries(project_id,at DESC,item_id,attempt)",
+        // Newest attempts across projects, for the read-only dev inspector feed.
+        "CREATE INDEX IF NOT EXISTS idx_wf_delivery_recent ON workflow_outbox_deliveries(at DESC,project_id,item_id,attempt)",
+        "CREATE INDEX IF NOT EXISTS idx_wf_undo ON workflow_children(project_id,batch_id,ordinal DESC,child_id,compensation) WHERE outcome='succeeded' AND compensation<>''",
+    ]
+    s.begin_immediate()?
+    for sql in schema {
+        let written = try bridge_write(mut s, sql, [])
+        if written is .Err(err) {
+            s.rollback()
+            fail err
+        }
+    }
+    s.commit()?
+}
+
+priv fn run_locked(c: bloodflows.core.CompiledWorkflow, mut s: SqliteWorkflowStore, req: bloodflows.core.TransitionRequest) -> bloodflows.core.TransitionResult needs { std.sys.Fs } fails { bloodflows.core.WorkflowError } {
+    bloodflows.core.validate_transition_request_inputs(req)?
+    let note = bloodflows.core.assert_safe_note(req.note)?
+    let patch = bloodflows.core.assert_safe_metadata(req.metadata_patch)?
+    let hash = bloodflows.core.transition_request_hash_clean(c.spec.id, req, note, patch)
+    sqlite_transition_in_tx(c, mut s, req, note, patch, hash)?
+}
+
+priv fn finish_locked(mut s: SqliteWorkflowStore, move result: Result<bloodflows.core.TransitionResult, bloodflows.core.WorkflowError>) -> bloodflows.core.TransitionResult needs { std.sys.Fs, std.sys.Clock } fails { bloodflows.core.WorkflowError } {
+    match move result {
+        .Ok(r) => { s.commit()?; move r },
+        .Err(e) => { s.rollback(); fail e },
+    }
+}
+
+// BEGIN IMMEDIATE serializes SQLite writers with bounded busy backoff. Read
+// the revision under the lock. Never rebase an old approval onto a new state.
+pub struct KeyedEntityRunner {
+    pub project_id: str,
+    pub instance_id: str,
+}
+
+pub fn KeyedEntityRunner.run(runner: KeyedEntityRunner, c: bloodflows.core.CompiledWorkflow, mut s: SqliteWorkflowStore, req: bloodflows.core.TransitionRequest) -> bloodflows.core.TransitionResult needs { std.sys.Fs, std.sys.Clock } fails { bloodflows.core.WorkflowError } {
+    if runner.project_id != req.project_id || runner.instance_id != req.instance_id { fail bloodflows.core.wait_conflict() }
+    s.begin_immediate()?
+    let result = try run_locked(c, mut s, req)
+    finish_locked(mut s, move result)?
+}

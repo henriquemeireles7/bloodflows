@@ -1,0 +1,36 @@
+namespace bloodflows.wasm
+
+test "bf_* exports run zero-alloc on 64KB stack arena across all 31 workflows" {
+    assert bf_arena_size() == 65536u32
+    assert bf_catalog_count() == 31u32
+    assert bf_catalog_bytes_len() > 1000u32
+
+    let arena: [u8; 65536] = [0u8; 65536]
+    let out: [u8; 32768] = [0u8; 32768]
+
+    let cat_n = bf_catalog_summary_json(mut out)
+    assert cat_n > 100u32
+
+    for i in 0u32..31u32 {
+        assert bf_workflow_spec_json(i, mut out) > 100u32
+        assert bf_formal_verify(mut arena, i) == 1u32
+    }
+
+    let proj = std.bytes.of_str("proj-wasm")
+    let inst = std.bytes.of_str("q-wasm-1")
+    let alice = std.bytes.of_str("alice")
+    let bob = std.bytes.of_str("bob")
+    let k1 = std.bytes.of_str("k-init")
+    let k2 = std.bytes.of_str("k-send")
+    let k3 = std.bytes.of_str("k-acc0")
+    let k4 = std.bytes.of_str("k-acc1")
+    let empty: [u8; 1] = [0u8; 1]
+
+    assert bf_init(mut arena, 0u32, proj.view_of(), inst.view_of(), alice.view_of(), 0u32, k1.view_of(), 1000u64, 1u32) == 0u32
+    assert bf_step(mut arena, 0u32, alice.view_of(), 0u32, k2.view_of(), 1u32, 1u32, 2000u64, 0u32, empty[0u64..0u64]) == 0u32
+    assert bf_step(mut arena, 4u32, bob.view_of(), 1u32, k3.view_of(), 2u32, 1u32, 3000u64, 0u32, empty[0u64..0u64]) == 13u32
+    assert bf_step(mut arena, 4u32, bob.view_of(), 1u32, k4.view_of(), 2u32, 1u32, 3000u64, 1u32, empty[0u64..0u64]) == 0u32
+    let snap_n = bf_snapshot_json(arena, mut out)
+    assert snap_n > 100u32
+    assert bf_checksum(arena) != 0u32
+}

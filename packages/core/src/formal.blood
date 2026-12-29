@@ -1,0 +1,524 @@
+namespace bloodflows.core
+
+@derive(Copy, Eq, Hash, Show)
+pub enum FormalTheoremId {
+    PolicyConsistency,
+    ReachabilityCompleteness,
+    DeadlockFreedom,
+    TerminalReachabilityLiveness,
+    TerminalAbsorptionSafety,
+    ExplicitApprovalClockSafety,
+    SeparationOfDutiesSafety,
+    PaymentHoldFreezeSafety,
+    CustomInvariant,
+    CycleBoundedness,
+}
+
+pub fn theorem_key(t: FormalTheoremId) -> str {
+    match t {
+        .PolicyConsistency => "policy_consistency",
+        .ReachabilityCompleteness => "reachability_completeness",
+        .DeadlockFreedom => "deadlock_freedom",
+        .TerminalReachabilityLiveness => "terminal_reachability_liveness",
+        .TerminalAbsorptionSafety => "terminal_absorption_safety",
+        .ExplicitApprovalClockSafety => "explicit_approval_clock_safety",
+        .SeparationOfDutiesSafety => "separation_of_duties_safety",
+        .PaymentHoldFreezeSafety => "payment_hold_freeze_safety",
+        .CustomInvariant => "custom_invariant",
+        .CycleBoundedness => "cycle_boundedness",
+    }
+}
+
+@derive(Eq, Show)
+pub struct FormalCounterexample {
+    pub theorem: FormalTheoremId,
+    pub summary: str,
+    pub trace: Vec<str>,
+    pub steps: Vec<TraceStep> = [],
+}
+
+@derive(Eq, Show)
+pub struct FormalTheoremResult {
+    pub theorem: FormalTheoremId,
+    pub passed: bool,
+    pub detail: str,
+    pub counterexample: Option<FormalCounterexample>,
+}
+
+@derive(Eq, Show)
+pub struct FormalVerificationReport {
+    pub workflow_id: str,
+    pub workflow_name: str,
+    pub ok: bool,
+    pub explored_configurations: u64,
+    pub explored_transitions: u64,
+    pub reachable_states: Vec<str>,
+    pub unreachable_states: Vec<str>,
+    pub theorems: Vec<FormalTheoremResult>,
+    pub custom_invariants: Vec<FormalTheoremResult> = [],
+    pub truncated: bool = false,
+}
+
+@derive(Copy, Eq, Show)
+priv struct ConfigNode {
+    history: u64 = 0u64,
+    state_idx: u64,
+    revisions_used: u64,
+    retries_used: u64,
+    held: bool,
+}
+
+priv const PARENT_INIT: i64 = -1i64
+priv const PARENT_HOLD: i64 = -2i64
+priv const PARENT_RELEASE_HOLD: i64 = -3i64
+
+priv struct DenseGraph {
+    state_to_idx: Map<str, u64>,
+    edges_by_state: Vec<Vec<u64>>,
+    tr_to_idx: Vec<u64>,
+    is_terminal: Vec<bool>,
+    is_approval_terminal: Vec<bool>,
+}
+
+priv struct ExplorationState {
+    bits: Map<str, u64>,
+    truncated: bool = false,
+    key_to_dense: Map<u64, u64>,
+    queue: Vec<ConfigNode>,
+    parent_dense: Vec<i64>,
+    parent_edge: Vec<i64>,
+    rev_head: Vec<i64>,
+    rev_next: Vec<i64>,
+    rev_src: Vec<u64>,
+    max_configs: u64,
+    max_rev_cap: u64,
+    max_retry_cap: u64,
+    can_hold: bool,
+    strict_clock_approval: bool,
+    explored_transitions: u64,
+    deadlock: Option<FormalCounterexample>,
+    terminal_absorption: Option<FormalCounterexample>,
+    explicit_clock: Option<FormalCounterexample>,
+    hold_freeze: Option<FormalCounterexample>,
+}
+
+priv fn encode_config(state_idx: u64, rev: u64, ret: u64, held: bool) -> u64 {
+    let held_bit = if held { 1u64 } else { 0u64 }
+    (state_idx << 14u64) | ((rev & 63u64) << 8u64) | ((ret & 63u64) << 2u64) | held_bit
+}
+
+priv fn build_dense_graph(spec: WorkflowSpec, _compiled: CompiledWorkflow) -> DenseGraph {
+    let n_states = spec.states.len()
+    let state_to_idx: Map<str, u64> = Map.new()
+    let is_terminal = Vec.filled(n_states, false)
+    let is_approval_terminal = Vec.filled(n_states, false)
+    let edges_by_state: Vec<Vec<u64>> = []
+    for i in 0u64..n_states {
+        state_to_idx.insert(spec.states[i].clone(), i)
+        let empty: Vec<u64> = []
+        edges_by_state.push(move empty)
+    }
+    for t in spec.terminal_states {
+        if state_to_idx.lookup(t) is .Some(idx) {
+            is_terminal[idx] = true
+        }
+    }
+    for a in spec.approval_terminal_states {
+        if state_to_idx.lookup(a) is .Some(idx) {
+            is_approval_terminal[idx] = true
+        }
+    }
+    let tr_to_idx: Vec<u64> = []
+    for i in 0u64..spec.transitions.len() {
+        let tr = spec.transitions[i]
+        if state_to_idx.lookup(tr.from) is .Some(fidx) {
+            edges_by_state[fidx].push(i)
+        }
+        tr_to_idx.push(state_to_idx.lookup(tr.to) ?? 0u64)
+    }
+    DenseGraph {
+        state_to_idx,
+        edges_by_state,
+        tr_to_idx,
+        is_terminal,
+        is_approval_terminal,
+    }
+}
+
+priv fn format_parent_label(spec: WorkflowSpec, edge_code: i64) -> str {
+    if edge_code == PARENT_HOLD {
+        return "__hold__"
+    }
+    if edge_code == PARENT_RELEASE_HOLD {
+        return "__release_hold__"
+    }
+    let tr = spec.transitions[edge_code.to_u64()]
+    let prefix = if tr.by_clock { "clock:" } else { "" }
+    "$prefix${tr.action}->${tr.to}"
+}
+
+priv fn rebuild_trace_dense(
+    spec: WorkflowSpec,
+    dense_id: u64,
+    parent_dense: [i64],
+    parent_edge: [i64],
+) -> Vec<str> {
+    let steps: Vec<str> = []
+    let cur = dense_id.to_i64()
+    let guard = 0u64
+    while cur >= 0i64 && guard < 10000u64 {
+        guard = guard + 1u64
+        let idx = cur.to_u64()
+        let ec = parent_edge[idx]
+        if ec == PARENT_INIT {
+            break
+        }
+        steps.push(format_parent_label(spec, ec))
+        cur = parent_dense[idx]
+    }
+    steps.push("INIT:${spec.initial_state}")
+    steps.reverse()
+    steps
+}
+
+priv fn add_reverse_edge_dense(mut ex: ExplorationState, target_dense: u64, source_dense: u64) {
+    let edge_idx = ex.rev_src.len().to_i64()
+    ex.rev_src.push(source_dense)
+    ex.rev_next.push(ex.rev_head[target_dense])
+    ex.rev_head[target_dense] = edge_idx
+}
+
+priv fn register_or_get_dense(
+    mut ex: ExplorationState,
+    key: u64,
+    node: ConfigNode,
+    parent_id: u64,
+    edge_code: i64,
+) -> Option<u64> {
+    if ex.key_to_dense.lookup(key) is .Some(existing) {
+        return .Some(existing)
+    }
+    if ex.queue.len() >= ex.max_configs {
+        ex.truncated = true
+        return .None
+    }
+    let new_id = ex.queue.len()
+    ex.key_to_dense.insert(key, new_id)
+    ex.queue.push(node)
+    ex.parent_dense.push(parent_id.to_i64())
+    ex.parent_edge.push(edge_code)
+    ex.rev_head.push(-1i64)
+    .Some(new_id)
+}
+
+priv fn is_edge_blocked(
+    spec: WorkflowSpec,
+    cur: ConfigNode,
+    tr: WorkflowTransitionSpec,
+    can_hold: bool,
+) -> bool {
+    if spec.formal_metadata is .Some(meta) && tr.guard is .Some(g) {
+        if !(guard_match(g, meta) ?? false) { return true }
+    }
+    if tr.counts_as_revision {
+        if spec.policy.max_revisions is .Some(mr) && cur.revisions_used.to_i64() >= mr {
+            return true
+        }
+    }
+    if tr.counts_as_retry {
+        if spec.policy.max_retries is .Some(mt) && cur.retries_used.to_i64() >= mt {
+            return true
+        }
+    }
+    cur.held && can_hold && !tr.allowed_while_held
+}
+
+priv fn check_edge_safety(
+    spec: WorkflowSpec,
+    graph: DenseGraph,
+    mut ex: ExplorationState,
+    cur: ConfigNode,
+    cur_dense: u64,
+    tr: WorkflowTransitionSpec,
+    to_idx: u64,
+) {
+    if !graph.is_approval_terminal[to_idx] {
+        return
+    }
+    if cur.held && ex.can_hold && tr.allowed_while_held && ex.hold_freeze.is_none() {
+        let trace = rebuild_trace_dense(spec, cur_dense, ex.parent_dense.view_of(), ex.parent_edge.view_of())
+        trace.push("HOLD:${tr.action}->${tr.to}")
+        ex.hold_freeze = .Some(FormalCounterexample {
+            theorem: .PaymentHoldFreezeSafety,
+            summary: "Transition \"${tr.action}\" reaches approval terminal \"${tr.to}\" while payment hold is active.",
+            trace,
+        })
+    }
+    if ex.strict_clock_approval && tr.by_clock && ex.explicit_clock.is_none() {
+        let trace = rebuild_trace_dense(spec, cur_dense, ex.parent_dense.view_of(), ex.parent_edge.view_of())
+        trace.push("CLOCK:${tr.action}->${tr.to}")
+        ex.explicit_clock = .Some(FormalCounterexample {
+            theorem: .ExplicitApprovalClockSafety,
+            summary: "Clock transition \"${tr.action}\" enters approval terminal \"${tr.to}\" despite explicit-approval or money-gate policy.",
+            trace,
+        })
+    }
+}
+
+priv fn step_single_edge(
+    spec: WorkflowSpec,
+    graph: DenseGraph,
+    mut ex: ExplorationState,
+    cur: ConfigNode,
+    cur_dense: u64,
+    tr_idx: u64,
+    tr: WorkflowTransitionSpec,
+) {
+    let to_idx = graph.tr_to_idx[tr_idx]
+    check_edge_safety(spec, graph, mut ex, cur, cur_dense, tr, to_idx)
+    ex.explored_transitions = ex.explored_transitions + 1u64
+    let next_rev = if tr.counts_as_revision {
+        std.num.min(cur.revisions_used + 1u64, ex.max_rev_cap)
+    } else {
+        cur.revisions_used
+    }
+    let next_ret = if tr.counts_as_retry {
+        std.num.min(cur.retries_used + 1u64, ex.max_retry_cap)
+    } else {
+        cur.retries_used
+    }
+    let history = if ex.bits.len() == 0u64 { 0u64 } else { cur.history | (ex.bits.lookup(tr.action) ?? 0u64) }
+    let nk = encode_config(to_idx, next_rev, next_ret, cur.held) | (history << 32u64)
+    let next_node = ConfigNode {
+        history,
+        state_idx: to_idx,
+        revisions_used: next_rev,
+        retries_used: next_ret,
+        held: cur.held,
+    }
+    if register_or_get_dense(mut ex, nk, next_node, cur_dense, tr_idx.to_i64()) is .Some(target_dense) {
+        add_reverse_edge_dense(mut ex, target_dense, cur_dense)
+    }
+}
+
+priv fn explore_hold_toggle(mut ex: ExplorationState, cur: ConfigNode, cur_dense: u64) {
+    if !ex.can_hold {
+        return
+    }
+    let next_held = !cur.held
+    let tk = encode_config(cur.state_idx, cur.revisions_used, cur.retries_used, next_held) | (cur.history << 32u64)
+    let toggled = ConfigNode {
+        history: cur.history,
+        state_idx: cur.state_idx,
+        revisions_used: cur.revisions_used,
+        retries_used: cur.retries_used,
+        held: next_held,
+    }
+    let code = if next_held { PARENT_HOLD } else { PARENT_RELEASE_HOLD }
+    if register_or_get_dense(mut ex, tk, toggled, cur_dense, code) is .Some(target_dense) {
+        add_reverse_edge_dense(mut ex, target_dense, cur_dense)
+    }
+}
+
+priv fn expand_config_node(
+    spec: WorkflowSpec,
+    graph: DenseGraph,
+    mut ex: ExplorationState,
+    cur: ConfigNode,
+    cur_dense: u64,
+) {
+    let edges = graph.edges_by_state[cur.state_idx].view_of()
+    if graph.is_terminal[cur.state_idx] {
+        if !edges.is_empty() && ex.terminal_absorption.is_none() {
+            let cur_state = spec.states[cur.state_idx]
+            let first_tr = spec.transitions[edges[0u64]]
+            let trace = rebuild_trace_dense(spec, cur_dense, ex.parent_dense.view_of(), ex.parent_edge.view_of())
+            trace.push("${first_tr.action}->${first_tr.to}")
+            ex.terminal_absorption = .Some(FormalCounterexample {
+                theorem: .TerminalAbsorptionSafety,
+                summary: "Terminal state \"$cur_state\" has enabled outgoing edge \"${first_tr.action}\".",
+                trace,
+            })
+        }
+        return
+    }
+    let enabled = 0u64
+    for tr_idx in edges {
+        let tr = spec.transitions[tr_idx]
+        if is_edge_blocked(spec, cur, tr, ex.can_hold) {
+            continue
+        }
+        enabled = enabled + 1u64
+        step_single_edge(spec, graph, mut ex, cur, cur_dense, tr_idx, tr)
+    }
+    explore_hold_toggle(mut ex, cur, cur_dense)
+    if !cur.held && enabled == 0u64 && ex.deadlock.is_none() {
+        let cur_state = spec.states[cur.state_idx]
+        ex.deadlock = .Some(FormalCounterexample {
+            theorem: .DeadlockFreedom,
+            summary: "Non-terminal configuration ($cur_state|rev=${cur.revisions_used}|ret=${cur.retries_used}) has zero enabled transitions.",
+            trace: rebuild_trace_dense(spec, cur_dense, ex.parent_dense.view_of(), ex.parent_edge.view_of()),
+        })
+    }
+}
+
+priv fn explore_state_space(
+    spec: WorkflowSpec,
+    graph: DenseGraph,
+    max_configs: u64,
+) -> ExplorationState {
+    let init_idx = graph.state_to_idx.lookup(spec.initial_state) ?? 0u64
+    let initial = ConfigNode { state_idx: init_idx, revisions_used: 0u64, retries_used: 0u64, held: false }
+    let init_key = encode_config(init_idx, 0u64, 0u64, false)
+    let key_to_dense: Map<u64, u64> = Map.new()
+    key_to_dense.insert(init_key, 0u64)
+    let max_rev_raw = match spec.policy.max_revisions {
+        .Some(m) => std.num.max(m, 0i64).to_u64(),
+        .None => 2u64,
+    }
+    let max_ret_raw = match spec.policy.max_retries {
+        .Some(m) => std.num.max(m, 0i64).to_u64(),
+        .None => 2u64,
+    }
+    for inv in spec.custom_invariants {
+        if inv.max_revisions is .Some(n) { max_rev_raw = std.num.max(max_rev_raw, n + 1u64) }
+        if inv.max_retries is .Some(n) { max_ret_raw = std.num.max(max_ret_raw, n + 1u64) }
+    }
+    let bits: Map<str, u64> = if spec.custom_invariants.is_empty() { Map.new() } else { action_bits(spec) }
+    let ex = ExplorationState {
+        bits,
+        key_to_dense,
+        queue: [initial],
+        parent_dense: [PARENT_INIT],
+        parent_edge: [PARENT_INIT],
+        rev_head: [-1i64],
+        rev_next: [],
+        rev_src: [],
+        max_configs,
+        max_rev_cap: std.num.min(max_rev_raw, 63u64),
+        max_retry_cap: std.num.min(max_ret_raw, 63u64),
+        can_hold: spec.policy.freeze_on_payment_hold,
+        strict_clock_approval: spec.policy.requires_explicit_approval || spec.policy.money_gated,
+        explored_transitions: 0u64,
+        deadlock: .None,
+        terminal_absorption: .None,
+        explicit_clock: .None,
+        hold_freeze: .None,
+    }
+    let head = 0u64
+    while head < ex.queue.len() && ex.queue.len() <= max_configs {
+        let cur = ex.queue[head]
+        expand_config_node(spec, graph, mut ex, cur, head)
+        head = head + 1u64
+    }
+    ex
+}
+
+priv fn failed_policy_report(
+    spec: WorkflowSpec,
+    policy_theorem: FormalTheoremResult,
+) -> FormalVerificationReport {
+    FormalVerificationReport {
+        workflow_id: spec.id.clone(),
+        workflow_name: spec.name.clone(),
+        ok: false,
+        explored_configurations: 0u64,
+        explored_transitions: 0u64,
+        reachable_states: [],
+        unreachable_states: spec.states.clone(),
+        theorems: [policy_theorem.clone()],
+    }
+}
+
+priv fn verify_compiled_with_policy(
+    compiled: CompiledWorkflow,
+    move policy_theorem: FormalTheoremResult,
+    max_configurations: u64,
+) -> FormalVerificationReport {
+    let spec = compiled.spec
+    let cap = if max_configurations == 0u64 { 25000u64 } else { max_configurations }
+    let graph = build_dense_graph(spec, compiled)
+    let ex = explore_state_space(spec, graph, cap)
+    let reachable_flag = Vec.filled(spec.states.len(), false)
+    for node in ex.queue {
+        reachable_flag[node.state_idx] = true
+    }
+    let reachable_states: Vec<str> = []
+    let unreachable_states: Vec<str> = []
+    for i in 0u64..spec.states.len() {
+        if reachable_flag[i] {
+            reachable_states.push(spec.states[i].clone())
+        } else {
+            unreachable_states.push(spec.states[i].clone())
+        }
+    }
+    let clock_detail = if ex.strict_clock_approval {
+        "Proved no clock transition enters an approval terminal."
+    } else {
+        "Explicit approval clock restriction not active."
+    }
+    let hold_detail = if ex.can_hold {
+        "Proved no approval transition is reachable while held."
+    } else {
+        "Payment-hold freeze not active."
+    }
+    let theorems: Vec<FormalTheoremResult> = [
+        move policy_theorem,
+        build_reachability_theorem(spec, unreachable_states.view_of()),
+        build_optional_ce_theorem(
+            .DeadlockFreedom,
+            ex.deadlock,
+            "Zero deadlocks across ${ex.queue.len()} explored configurations.",
+        ),
+        check_terminal_liveness(spec, graph, ex),
+        build_optional_ce_theorem(
+            .TerminalAbsorptionSafety,
+            ex.terminal_absorption,
+            "All ${spec.terminal_states.len()} terminal states are strictly absorbing.",
+        ),
+        build_optional_ce_theorem(.ExplicitApprovalClockSafety, ex.explicit_clock, clock_detail),
+        check_separation_of_duties(spec, graph),
+        build_optional_ce_theorem(.PaymentHoldFreezeSafety, ex.hold_freeze, hold_detail),
+        check_cycle_boundedness(spec, graph),
+    ]
+    let all_ok = !ex.truncated
+    let custom = check_invariants(spec, ex, graph)
+    for result in custom { if !result.passed { all_ok = false } }
+    for th in theorems {
+        if !th.passed {
+            all_ok = false
+        }
+    }
+    FormalVerificationReport {
+        workflow_id: spec.id.clone(),
+        workflow_name: spec.name.clone(),
+        ok: all_ok,
+        custom_invariants: move custom,
+        truncated: ex.truncated,
+        explored_configurations: ex.queue.len(),
+        explored_transitions: ex.explored_transitions,
+        reachable_states,
+        unreachable_states,
+        theorems,
+    }
+}
+
+pub fn formally_verify_compiled(
+    compiled: CompiledWorkflow,
+    max_configurations: u64,
+) -> FormalVerificationReport {
+    let policy_theorem = build_policy_theorem([])
+    verify_compiled_with_policy(compiled, move policy_theorem, max_configurations)
+}
+
+pub fn formally_verify_workflow(
+    spec: WorkflowSpec,
+    max_configurations: u64,
+) -> FormalVerificationReport {
+    let res = validate_and_compile_spec(spec)
+    let policy_theorem = build_policy_theorem(res.issues.view_of())
+    if !res.issues.is_empty() {
+        return failed_policy_report(spec, policy_theorem)
+    }
+    verify_compiled_with_policy(res.compiled, move policy_theorem, max_configurations)
+}

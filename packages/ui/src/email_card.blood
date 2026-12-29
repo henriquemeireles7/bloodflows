@@ -1,0 +1,34 @@
+namespace bloodflows.ui
+
+priv fn valid_https_origin(origin: str) -> bool {
+    if !origin.starts_with("https://") || origin.len() <= 8u64 || origin.len() > 256u64 {
+        return false
+    }
+    for i in 8u64..origin.len() {
+        let b = origin.byte(i)
+        let ok = (b >= 48u8 && b <= 57u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || b == 45u8 || b == 46u8 || b == 58u8 || b == 91u8 || b == 93u8
+        if !ok { return false }
+    }
+    origin.byte(8u64) != 46u8 && origin.byte(8u64) != 58u8
+}
+
+priv fn valid_fragment_token(token: str) -> bool {
+    if token.is_empty() || token.len() > 512u64 { return false }
+    for i in 0u64..token.len() {
+        let b = token.byte(i)
+        if b <= 32u8 || b >= 127u8 || b == 34u8 || b == 39u8 || b == 60u8 || b == 62u8 || b == 92u8 {
+            return false
+        }
+    }
+    true
+}
+
+// A fragment avoids transmitting the grant in a GET or Referer header.
+pub fn to_email_approval_html(title: str, token: str, origin: str) -> str fails { bloodflows.core.WorkflowError } {
+    if !valid_https_origin(origin) || !valid_fragment_token(token) { fail bloodflows.core.signature_error() }
+    let href = bloodui.core.escape_attr("$origin/v1/waitpoints/review#$token")
+    bloodui.core.render_card(.Section,.Neutral,title,"<a rel=\"noreferrer\" href=\"$href\">Review request</a>")
+}

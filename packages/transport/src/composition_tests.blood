@@ -1,0 +1,66 @@
+namespace bloodflows.transport
+
+priv fn batch_action(id: str, action: str, role: str, rev: i64, now: i64) -> bloodflows.core.TransitionRequest {
+    bloodflows.core.TransitionRequest {
+        project_id:"acme",instance_id:id.clone(),actor_id:role.clone(),actor_role:role.clone(),
+        now_ms:now,idempotency_key:"$action:$id",expected_rev:rev,action:action.clone(),
+        money_approved:role == "finance",
+    }
+}
+
+priv fn start_batch(parent: bloodflows.core.CompiledWorkflow, mut s: bloodflows.adapters.SqliteWorkflowStore, b: bloodflows.core.WorkflowBatch, specs: [bloodflows.core.CompiledWorkflow]) needs { std.sys.Fs, std.sys.Clock } fails { bloodflows.core.WorkflowError } {
+    bloodflows.adapters.install_workflow_bridge(mut s)?
+    let req = bloodflows.core.CreateInstanceRequest { project_id:"acme",id:"parent",actor_id:"op",actor_role:"operator",now_ms:1000i64,idempotency_key:"init",is_test_mode:true }
+    let _ = bloodflows.adapters.sqlite_create_workflow_instance(parent,mut s,req)?
+    let _ = bloodflows.adapters.sqlite_spawn_child_workflow(parent,mut s,batch_action("parent","spawn","operator",1i64,1100i64),b,specs)?
+}
+
+test "failed payment undoes only the reserved inventory under the same lock" {
+    provide { std.sys.Host } {
+        let .Ok(parent) = try bloodflows.core.compile_workflow(bloodflows.blueprints.batch_coordinator()) else { assert false; return }
+        let .Ok(inv) = try bloodflows.core.compile_workflow(bloodflows.blueprints.saga_reservation()) else { assert false; return }
+        let .Ok(pay) = try bloodflows.core.compile_workflow(bloodflows.blueprints.payment_workflow()) else { assert false; return }
+        let .Ok(s) = move try bloodflows.adapters.SqliteWorkflowStore.open_memory() else { assert false; return }
+        defer bloodflows.adapters.SqliteWorkflowStore.close(move s)
+        let specs = [inv.clone(),pay.clone()]
+        let b = bloodflows.blueprints.order_fulfillment_saga("order")
+        assert (try start_batch(parent,mut s,b,specs)) is .Ok(_)
+        let reserve = batch_action("child:order:0","reserve","system",1i64,1200i64)
+        let failed = batch_action("child:order:1","fail","system",1i64,1300i64)
+        assert (try bloodflows.adapters.sqlite_rollup_saga(inv,parent,mut s,reserve,specs)) is .Ok(_)
+        assert (try bloodflows.adapters.sqlite_rollup_saga(pay,parent,mut s,failed,[pay.clone()])) is .Err(_)
+        let .Ok(.Some(before)) = try s.get_instance("acme","child:order:1") else { assert false; return }
+        assert before.state == "initiated"
+        assert (try bloodflows.adapters.sqlite_rollup_saga(pay,parent,mut s,failed,specs)) is .Ok(_)
+        let .Ok(.Some(after)) = try s.get_instance("acme","child:order:0") else { assert false; return }
+        assert after.state == "released"
+        let .Ok(.Some(p)) = try s.get_instance("acme","parent") else { assert false; return }
+        assert p.state == "needs_recovery"
+        let .Ok(rep) = try bloodflows.adapters.sqlite_rollup_saga(pay,parent,mut s,failed,specs) else { assert false; return }
+        assert rep.replayed
+    }
+}
+
+test "monthly payout waits for all 25 independently approved children" {
+    provide { std.sys.Host } {
+        let .Ok(parent) = try bloodflows.core.compile_workflow(bloodflows.blueprints.batch_coordinator()) else { assert false; return }
+        let .Ok(c) = try bloodflows.core.compile_workflow(bloodflows.blueprints.commission_payout_workflow()) else { assert false; return }
+        let .Ok(s) = move try bloodflows.adapters.SqliteWorkflowStore.open_memory() else { assert false; return }
+        defer bloodflows.adapters.SqliteWorkflowStore.close(move s)
+        let .Ok(b) = try bloodflows.blueprints.monthly_payout_batch("monthly",25u64) else { assert false; return }
+        assert (try start_batch(parent,mut s,b,[c.clone()])) is .Ok(_)
+        for i in 0u64..25u64 {
+            let id = "child:monthly:$i"
+            let hold = batch_action(id,"start_hold_window","system",1i64,1200i64)
+            assert (try bloodflows.adapters.sqlite_transition_workflow(c,mut s,hold)) is .Ok(_)
+            let now = 1200i64 + 14i64 * 86400000i64
+            let .Ok(.Some(eligible)) = try bloodflows.adapters.sqlite_read_and_settle_instance(c,mut s,"acme",id,now) else { assert false; return }
+            let reserve = batch_action(id,"reserve_payout","finance",eligible.rev,now)
+            let .Ok(res) = try bloodflows.adapters.sqlite_transition_workflow(c,mut s,reserve) else { assert false; return }
+            let pay = batch_action(id,"mark_paid","finance",res.instance.rev,now)
+            assert (try bloodflows.adapters.sqlite_rollup_child_completion(c,parent,mut s,pay)) is .Ok(_)
+            let .Ok(.Some(p)) = try s.get_instance("acme","parent") else { assert false; return }
+            assert p.state == (if i == 24u64 { "batch_ready" } else { "waiting" })
+        }
+    }
+}

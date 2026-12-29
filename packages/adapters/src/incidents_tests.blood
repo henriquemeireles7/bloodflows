@@ -1,0 +1,201 @@
+namespace bloodflows.adapters
+
+test "incident resolution checks project, lifecycle, time and retry target" {
+    provide { std.sys.Host } {
+        let .Ok(store) = move try SqliteWorkflowStore.open_memory() else { assert false; return }
+        defer SqliteWorkflowStore.close(move store)
+        let incident = WorkflowIncident {
+            project_id: "tenant", id: "hold:a:1", instance_id: "a", kind: "overdue_hold", opened_at: 20i64, item_id: .None,
+        }
+        assert (try record_incident(mut store, incident)).is_ok()
+        assert (try record_incident(mut store, incident)).is_ok()
+        let .Ok(open) = try list_open_incidents(mut store, "tenant", 10u64) else { assert false; return }
+        assert open.len() == 1u64
+        assert (try resolve_incident(mut store, "other", incident.id, "ops", 25i64, false)) is .Ok(false)
+        assert (try resolve_incident(mut store, "tenant", incident.id, "ops", 19i64, false)) is .Ok(false)
+        assert (try resolve_incident(mut store, "tenant", incident.id, "ops", 25i64, true)) is .Ok(false)
+        assert (try resolve_incident(mut store, "tenant", incident.id, "ops", 25i64, false)) is .Ok(true)
+        assert (try resolve_incident(mut store, "tenant", incident.id, "ops", 26i64, false)) is .Ok(false)
+    }
+}
+
+test "a delivery incident requeues its dead letter once in one transaction" {
+    provide { std.sys.Host } {
+        let .Ok(store) = move try SqliteWorkflowStore.open_memory() else { assert false; return }
+        defer SqliteWorkflowStore.close(move store)
+        let .Ok(c) = try bloodflows.core.compile_workflow(test_money_approval_spec()) else { assert false; return }
+        let create = bloodflows.core.CreateInstanceRequest {
+            id: "p1", project_id: "tenant", actor_id: "alice", actor_role: "creator",
+            idempotency_key: "c1", now_ms: 0i64, is_test_mode: true,
+        }
+        assert (try sqlite_create_workflow_instance(c, mut store, create)).is_ok()
+        let submit = bloodflows.core.TransitionRequest {
+            instance_id: "p1", project_id: "tenant", actor_id: "alice", actor_role: "creator", action: "submit",
+            idempotency_key: "s1", expected_rev: 1i64, expected_version: .Some(1i64), now_ms: 1i64,
+        }
+        let .Ok(step) = try sqlite_transition_workflow(c, mut store, submit) else { assert false; return }
+        for i in 1i64..6i64 {
+            let attempt = try sqlite_drain_workflow_outbox(mut store, "tenant", i * 100000i64, 10u64,
+                100i64, true, { (_item: bloodflows.core.WorkflowOutboxItem) -> Result<(), str> => .Err("unavailable") })
+            assert attempt.is_ok()
+        }
+        let .Ok(open) = try list_open_incidents(mut store, "tenant", 10u64) else { assert false; return }
+        assert open.len() == 1u64 && open[0u64].item_id == .Some(step.outbox_enqueued[0u64].id.clone())
+        assert (try resolve_incident(mut store, "tenant", open[0u64].id, "bob", 600000i64, true)) is .Ok(true)
+        assert (try resolve_incident(mut store, "tenant", open[0u64].id, "bob", 600000i64, true)) is .Ok(false)
+        let .Ok(due) = try store.list_due_outbox("tenant", 600000i64, 10u64) else { assert false; return }
+        assert due.len() == 1u64 && due[0u64].attempts == 0i64 && due[0u64].status == .Pending
+    }
+}
+
+test "SQLite persists multiple reminder offsets and replays the final expiry at the pinned version" {
+    provide { std.sys.Host } {
+        let .Ok(store) = move try SqliteWorkflowStore.open_memory() else { assert false; return }
+        defer SqliteWorkflowStore.close(move store)
+        let spec = bloodflows.core.WorkflowSpec {
+            spec_version: 2u32, initial_state: "in_review",
+            reminders: [
+                bloodflows.core.WorkflowReminderSpec { id: "two", state: "in_review", after_ms: 2000i64, topic: "review.reminder" },
+                bloodflows.core.WorkflowReminderSpec { id: "one", state: "in_review", after_ms: 1000i64, topic: "review.reminder" },
+            ],
+            ..test_money_approval_spec()
+        }
+        let .Ok(c) = try bloodflows.core.compile_workflow(spec) else { assert false; return }
+        let create = bloodflows.core.CreateInstanceRequest {
+            id: "p1", project_id: "tenant", actor_id: "alice", actor_role: "creator",
+            idempotency_key: "c1", now_ms: 0i64, is_test_mode: true,
+        }
+        assert (try sqlite_create_workflow_instance(c, mut store, create)).is_ok()
+        for offset in [1000i64, 2000i64] {
+            for _i in 0u64..2u64 {
+                let .Ok(.Some(item)) = try sqlite_read_and_settle_instance(c, mut store, "tenant", "p1", offset) else { assert false; return }
+                assert item.reminder_offset_ms == offset && item.state == "in_review" && item.spec_version == 2u32
+            }
+        }
+        let .Ok(due) = try store.list_due_outbox("tenant", 2000i64, 10u64) else { assert false; return }
+        assert due.len() == 2u64
+        let .Ok(final) = try sqlite_sweep_overdue_workflows(c, mut store, "tenant", 5000i64, 10u64) else { assert false; return }
+        assert final.len() == 1u64 && final[0u64].state == "expired" && final[0u64].terminal
+        let .Ok(events) = try store.list_events(bloodflows.core.ListEventsQuery { project_id: "tenant", instance_id: "p1" }) else { assert false; return }
+        assert events.len() == 4u64
+        let .Ok(replay) = try bloodflows.core.replay_instance_from_events(c, events.view_of(), .None) else { assert false; return }
+        assert replay.rev == 4i64 && replay.state == "expired" && replay.spec_version == 2u32
+    }
+}
+
+test "v28 databases with the lazy incident table upgrade to an is_open index and keep tenants apart" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bf-v35-inc")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db_path = std.path.join(dir.path(), "upgrade.db")
+        {
+            let db = bloodkit.sqlite.open_wal_db(db_path.clone())?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("CREATE TABLE IF NOT EXISTS workflow_schema (version INTEGER PRIMARY KEY)")?
+            for m in workflow_migrations() {
+                if m.version <= 28i64 { let _ = db.exec(m.sql)? }
+            }
+            let _ = db.exec("INSERT INTO workflow_schema(version) VALUES (28)")?
+            // The shape and partial index that record_incident used to create on first use.
+            let _ = db.exec("CREATE TABLE workflow_incidents (project_id TEXT NOT NULL, id TEXT NOT NULL, instance_id TEXT NOT NULL, kind TEXT NOT NULL, opened_at INTEGER NOT NULL, item_id TEXT, resolved_at INTEGER, resolution TEXT, actor_id TEXT, PRIMARY KEY(project_id,id))")?
+            let _ = db.exec("CREATE INDEX workflow_incidents_open ON workflow_incidents(project_id, opened_at, id) WHERE resolved_at IS NULL")?
+            let _ = db.exec("INSERT INTO workflow_incidents VALUES('t','i-open','a','overdue_hold',10,NULL,NULL,NULL,NULL)")?
+            let _ = db.exec("INSERT INTO workflow_incidents VALUES('t','i-done','b','overdue_hold',5,NULL,7,'resolved','ops')")?
+            let _ = db.exec("INSERT INTO workflow_incidents VALUES('u','i-open','a','overdue_hold',3,NULL,NULL,NULL,NULL)")?
+        }
+        let .Ok(store) = move try SqliteWorkflowStore.open_wal(db_path) else { assert false; return }
+        defer SqliteWorkflowStore.close(move store)
+        let sv = store.db.query("SELECT MAX(version) FROM workflow_schema")?
+        assert bloodkit.sqlite.row_i64(sv.rows[0u64], 0u64) == 43i64
+        let flags = store.db.query("SELECT project_id,id,is_open FROM workflow_incidents ORDER BY project_id,id")?
+        assert flags.rows.len() == 3u64
+        assert bloodkit.sqlite.row_str(flags.rows[0u64], 1u64) == "i-done" && bloodkit.sqlite.row_i64(flags.rows[0u64], 2u64) == 0i64
+        assert bloodkit.sqlite.row_i64(flags.rows[1u64], 2u64) == 1i64 && bloodkit.sqlite.row_i64(flags.rows[2u64], 2u64) == 1i64
+        let legacy = store.db.query("SELECT name FROM sqlite_master WHERE type='index' AND name='workflow_incidents_open'")?
+        assert legacy.rows.is_empty()
+
+        let p: Vec<bsqlite.OwnedVal> = [bloodkit.sqlite.sql_text("t"), bloodkit.sqlite.sql_int(50i64)]
+        let open_q = store.db.query_params("SELECT id FROM workflow_incidents WHERE project_id=?1 AND is_open=1 ORDER BY opened_at,id LIMIT ?2", p.view_of())?
+        assert !(open_q.outcome.plan is .TableScan) && open_q.rows.len() == 1u64
+        for sql in [
+            "SELECT project_id,id FROM workflow_incidents ORDER BY opened_at DESC,project_id,id LIMIT 100",
+            "SELECT project_id,id FROM workflow_outbox ORDER BY updated_at DESC,project_id,id LIMIT 100",
+        ] {
+            let rs = store.db.query(sql)?
+            assert !(rs.outcome.plan is .TableScan)
+        }
+        let recent = store.db.query("SELECT project_id FROM workflow_incidents ORDER BY opened_at DESC,project_id,id LIMIT 100")?
+        assert bloodkit.sqlite.row_str(recent.rows[0u64], 0u64) == "t" && bloodkit.sqlite.row_str(recent.rows[2u64], 0u64) == "u"
+
+        let .Ok(open) = try list_open_incidents(mut store, "t", 10u64) else { assert false; return }
+        assert open.len() == 1u64 && open[0u64].id == "i-open"
+        assert (try resolve_incident(mut store, "t", "i-open", "ops", 20i64, false)) is .Ok(true)
+        let .Ok(none) = try list_open_incidents(mut store, "t", 10u64) else { assert false; return }
+        assert none.is_empty()
+        let .Ok(other) = try list_open_incidents(mut store, "u", 10u64) else { assert false; return }
+        assert other.len() == 1u64 && other[0u64].opened_at == 3i64
+        let after = store.db.query("SELECT is_open,resolved_at FROM workflow_incidents WHERE project_id='t' AND id='i-open'")?
+        assert bloodkit.sqlite.row_i64(after.rows[0u64], 0u64) == 0i64 && bloodkit.sqlite.row_i64(after.rows[0u64], 1u64) == 20i64
+    }
+}
+
+test "the delivery feed reads newest attempts across projects through idx_wf_delivery_recent" {
+    provide { std.sys.Host } {
+        let .Ok(store) = move try SqliteWorkflowStore.open_memory() else { assert false; return }
+        defer SqliteWorkflowStore.close(move store)
+        assert (try install_workflow_bridge(mut store)).is_ok()
+        let _ = store.db.exec("INSERT INTO workflow_outbox_deliveries VALUES('b','o1',1,30,200,5,''),('a','o2',1,30,500,9,''),('a','o1',1,10,200,4,'')")?
+        let rs = store.db.query("SELECT project_id,item_id FROM workflow_outbox_deliveries ORDER BY at DESC,project_id,item_id,attempt LIMIT 100")?
+        assert !(rs.outcome.plan is .TableScan) && rs.rows.len() == 3u64
+        assert bloodkit.sqlite.row_str(rs.rows[0u64], 0u64) == "a" && bloodkit.sqlite.row_str(rs.rows[1u64], 0u64) == "b"
+        assert bloodkit.sqlite.row_str(rs.rows[2u64], 1u64) == "o1"
+    }
+}
+
+test "is_open follows resolved_at when an older build writes incidents" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bf-v38-inc")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db_path = std.path.join(dir.path(), "drift.db")
+        {
+            // A v35 database where an older build resolved an incident after the v31 backfill.
+            let db = bloodkit.sqlite.open_wal_db(db_path.clone())?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("CREATE TABLE IF NOT EXISTS workflow_schema (version INTEGER PRIMARY KEY)")?
+            for m in workflow_migrations() {
+                if m.version <= 35i64 { let _ = db.exec(m.sql)? }
+            }
+            let _ = db.exec("INSERT INTO workflow_schema(version) VALUES (35)")?
+            let _ = db.exec("INSERT INTO workflow_incidents(project_id,id,instance_id,kind,opened_at) VALUES('t','drift','a','overdue_hold',10)")?
+            let _ = db.exec("UPDATE workflow_incidents SET resolved_at=12,resolution='resolved' WHERE project_id='t' AND id='drift'")?
+        }
+        let .Ok(store) = move try SqliteWorkflowStore.open_wal(db_path) else { assert false; return }
+        defer SqliteWorkflowStore.close(move store)
+        let .Ok(repaired) = try list_open_incidents(mut store, "t", 10u64) else { assert false; return }
+        assert repaired.is_empty()
+
+        // Older-build writes after the upgrade: INSERT and UPDATE that never name is_open.
+        let _ = store.db.exec("INSERT INTO workflow_incidents(project_id,id,instance_id,kind,opened_at) VALUES('t','old-open','b','overdue_hold',20),('u','old-open','b','overdue_hold',21)")?
+        let _ = store.db.exec("INSERT INTO workflow_incidents(project_id,id,instance_id,kind,opened_at,resolved_at) VALUES('t','old-closed','c','overdue_hold',30,31)")?
+        // The old build also recreated its partial index on every call.
+        let _ = store.db.exec("CREATE INDEX IF NOT EXISTS workflow_incidents_open ON workflow_incidents(project_id, opened_at, id) WHERE resolved_at IS NULL")?
+        let .Ok(open) = try list_open_incidents(mut store, "t", 10u64) else { assert false; return }
+        assert open.len() == 1u64 && open[0u64].id == "old-open"
+        let _ = store.db.exec("UPDATE workflow_incidents SET resolved_at=25 WHERE project_id='t' AND id='old-open'")?
+        let .Ok(none) = try list_open_incidents(mut store, "t", 10u64) else { assert false; return }
+        assert none.is_empty()
+        let .Ok(other) = try list_open_incidents(mut store, "u", 10u64) else { assert false; return }
+        assert other.len() == 1u64
+        // Clearing resolved_at reopens it; the current resolver still closes it once.
+        let _ = store.db.exec("UPDATE workflow_incidents SET resolved_at=NULL WHERE project_id='t' AND id='old-open'")?
+        let .Ok(back) = try list_open_incidents(mut store, "t", 10u64) else { assert false; return }
+        assert back.len() == 1u64
+        assert (try resolve_incident(mut store, "t", "old-open", "ops", 40i64, false)) is .Ok(true)
+        assert (try resolve_incident(mut store, "t", "old-open", "ops", 41i64, false)) is .Ok(false)
+        let drift = store.db.query("SELECT COUNT(*) FROM workflow_incidents WHERE is_open <> (resolved_at IS NULL)")?
+        assert bloodkit.sqlite.row_i64(drift.rows[0u64], 0u64) == 0i64
+        let p: Vec<bsqlite.OwnedVal> = [bloodkit.sqlite.sql_text("t"), bloodkit.sqlite.sql_int(50i64)]
+        let plan = store.db.query_params("SELECT id FROM workflow_incidents WHERE project_id=?1 AND is_open=1 ORDER BY opened_at,id LIMIT ?2", p.view_of())?
+        assert !(plan.outcome.plan is .TableScan)
+    }
+}

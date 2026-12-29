@@ -1,0 +1,94 @@
+namespace bloodflows.core
+
+@derive(std.Json)
+priv struct EventField {
+    key: str,
+    value: str,
+}
+
+@derive(std.Json)
+priv struct CreateInput {
+    test_mode: bool,
+    fields: Vec<EventField>,
+}
+
+@derive(std.Json)
+priv struct PatchEdit {
+    key: str,
+    before: Option<str>,
+    after: str,
+}
+
+priv fn sorted_field_names(m: Map<str, str>) -> Vec<str> {
+    let names: Vec<str> = []
+    for key in m.keys_view() { names.push(key.clone()) }
+    names.sort()
+    names
+}
+
+priv fn record_fields(m: Map<str, str>) -> Vec<EventField> {
+    let fields: Vec<EventField> = []
+    for key in sorted_field_names(m) {
+        fields.push(EventField { key: key.clone(), value: m.lookup(key) ?? "" })
+    }
+    fields
+}
+
+priv fn restore_fields(fields: [EventField]) -> Map<str, str> {
+    let m: Map<str, str> = Map.new()
+    for entry in fields { m.insert(entry.key.clone(), entry.value.clone()) }
+    m
+}
+
+priv fn encode_create_input(instance: WorkflowInstance) -> str {
+    if instance.metadata.is_empty() {
+        return if instance.is_test_mode {
+            "{\"test_mode\":true,\"fields\":[]}"
+        } else {
+            "{\"test_mode\":false,\"fields\":[]}"
+        }
+    }
+    std.json.encode(CreateInput { test_mode: instance.is_test_mode, fields: record_fields(instance.metadata) })
+}
+
+priv fn patch_diff(current: Map<str, str>, patch: Map<str, str>) -> Option<str> {
+    if patch.len() == 0u64 { return .None }
+    let changes: Vec<PatchEdit> = []
+    for key in sorted_field_names(patch) {
+        changes.push(PatchEdit { key: key.clone(), before: current.lookup(key), after: patch.lookup(key) ?? "" })
+    }
+    .Some(std.json.encode(changes))
+}
+
+priv fn invalid_patch() -> WorkflowError {
+    wf_error(.InvalidInput, 422u16, "Invalid review patch.", "Fields or amounts exceed review authority.", "Submit only listed fields and a valid integer ceiling.")
+}
+
+priv fn parse_budget(raw: str) -> i64 fails { WorkflowError } {
+    if raw.is_empty() || raw.len() > 18u64 { fail invalid_patch() }
+    let cents = 0i64
+    for i in 0u64..raw.len() {
+        let c = raw.byte(i)
+        if c < 48u8 || c > 57u8 { fail invalid_patch() }
+        cents = cents * 10i64 + (c - 48u8).to_i64()
+    }
+    cents
+}
+
+priv fn validate_review_patch(
+    tr: WorkflowTransitionSpec,
+    current: WorkflowInstance,
+    patch: Map<str, str>,
+    role: str,
+) fails { WorkflowError } {
+    if tr.interrupt.is_none() && tr.editable_metadata_keys.is_empty() { return }
+    for k in patch.keys_view() {
+        if !tr.editable_metadata_keys.contains(k) { fail invalid_patch() }
+    }
+    let .Some(review) = tr.interrupt else { return }
+    if role == "system" { fail invalid_patch() }
+    if review.ceiling_key.is_empty() && review.cost_key.is_empty() { return }
+    let ceiling = parse_budget(patch.lookup(review.ceiling_key) ?? "")?
+    let cost = parse_budget(current.metadata.lookup(review.cost_key) ?? "")?
+    if ceiling < cost || ceiling == 0i64 { fail invalid_patch() }
+}

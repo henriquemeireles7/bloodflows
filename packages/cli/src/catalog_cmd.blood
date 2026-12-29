@@ -1,0 +1,327 @@
+namespace bloodflows.cli
+
+pub struct CatalogEntry {
+    pub canonical_id: str,
+    pub mode_b_stem: str,
+    pub is_preset: bool,
+    pub spec: bloodflows.core.WorkflowSpec,
+}
+
+pub fn all_catalog_entries() -> Vec<CatalogEntry> {
+    let specs = bloodflows.blueprints.all_workflows()
+    let out: Vec<CatalogEntry> = []
+    for wf in move specs {
+        let cid = wf.id.clone()
+        let stem = wf.id.clone()
+        out.push(CatalogEntry {
+            canonical_id: cid,
+            mode_b_stem: stem,
+            is_preset: false,
+            spec: move wf,
+        })
+    }
+    out.push(CatalogEntry {
+        canonical_id: "approval:explicit",
+        mode_b_stem: "approval_explicit",
+        is_preset: true,
+        spec: bloodflows.blueprints.explicit_approval_workflow(),
+    })
+    out
+}
+
+pub fn resolve_catalog_entry(id: str) -> Option<CatalogEntry> {
+    let trimmed = id.trim()
+    if trimmed == "approval:explicit" || trimmed == "approval:zeny-build" {
+        return .Some(CatalogEntry {
+            canonical_id: "approval:explicit",
+            mode_b_stem: "approval_explicit",
+            is_preset: true,
+            spec: bloodflows.blueprints.explicit_approval_workflow(),
+        })
+    }
+    match try bloodflows.blueprints.get_workflow_spec(trimmed) {
+        .Ok(wf) => .Some(CatalogEntry {
+            canonical_id: wf.id.clone(),
+            mode_b_stem: wf.id.clone(),
+            is_preset: false,
+            spec: move wf,
+        }),
+        .Err(_) => .None,
+    }
+}
+
+priv fn parse_category_filter(raw: str) -> Option<bloodflows.core.WorkflowCategory> {
+    match raw.trim() {
+        "money_commerce" | "money" | "commerce" => .Some(.MoneyCommerce),
+        "decisions_delivery" | "decisions" | "delivery" => .Some(.DecisionsDelivery),
+        "people_trust" | "people" | "trust" => .Some(.PeopleTrust),
+        "content_async" | "content" | "async" => .Some(.ContentAsync),
+        "growth_retention" | "growth" | "retention" => .Some(.GrowthRetention),
+        _ => .None,
+    }
+}
+
+priv fn pad_num(num: u64) -> str {
+    if num < 10u64 { "0$num" } else { "$num" }
+}
+
+priv fn format_entry_line(entry: CatalogEntry) -> str {
+    let sp = entry.spec
+    let mg = if sp.policy.money_gated { "money_gated" } else { "standard" }
+    let cat = bloodflows.core.category_key(sp.category)
+    let rf = bloodflows.core.risk_family_key(sp.risk_family)
+    let tag = if entry.is_preset { "preset" } else { pad_num(sp.num) }
+    "[$tag] ${entry.canonical_id} | $cat | risk=$rf | $mg | states=${sp.states.len()} | ${sp.summary}\n"
+}
+
+priv fn format_entry_json(entry: CatalogEntry) -> str {
+    let sp = entry.spec
+    let mg = if sp.policy.money_gated { "true" } else { "false" }
+    let ex = if sp.policy.requires_explicit_approval { "true" } else { "false" }
+    let pr = if entry.is_preset { "true" } else { "false" }
+    let out = "{\"num\":${sp.num},\"id\":${std.json.encode(entry.canonical_id)}"
+    out.push(",\"name\":${std.json.encode(sp.name)}")
+    out.push(",\"category\":${std.json.encode(bloodflows.core.category_key(sp.category))}")
+    out.push(",\"risk_family\":${std.json.encode(bloodflows.core.risk_family_key(sp.risk_family))}")
+    out.push(",\"money_gated\":$mg,\"requires_explicit_approval\":$ex,\"preset\":$pr")
+    out.push(",\"state_count\":${sp.states.len()},\"transition_count\":${sp.transitions.len()}")
+    out.push(",\"summary\":${std.json.encode(sp.summary)}}")
+    out
+}
+
+priv fn render_entries_output(entries: [CatalogEntry], as_json: bool) -> str {
+    if as_json {
+        let out = "["
+        for i in 0u64..entries.len {
+            if i > 0u64 { out.push(",") }
+            out.push(format_entry_json(entries[i]))
+        }
+        out.push("]\n")
+        return out
+    }
+    let out = ""
+    for e in entries {
+        out.push(format_entry_line(e))
+    }
+    out.push("Total: ${entries.len} workflows\n")
+    out
+}
+
+pub fn cmd_list(args: [str]) -> CliOutput {
+    let as_json = false
+    let cat_raw: Option<str> = .None
+    let i = 0u64
+    while i < args.len {
+        if args[i] == "--json" {
+            as_json = true
+            i = i + 1u64
+        } else if args[i] == "--category" && (i + 1u64) < args.len {
+            cat_raw = .Some(args[i + 1u64].clone())
+            i = i + 2u64
+        } else {
+            return err_out("Unknown option for 'list': \"${args[i]}\"\n")
+        }
+    }
+    let all = all_catalog_entries()
+    let filtered: Vec<CatalogEntry> = []
+    if cat_raw is .Some(raw) {
+        let .Some(want) = parse_category_filter(raw) else {
+            return err_out("Unknown category \"$raw\". Valid: money_commerce, decisions_delivery, people_trust, content_async, growth_retention.\n")
+        }
+        for e in move all {
+            if e.spec.category == want {
+                filtered.push(move e)
+            }
+        }
+    } else {
+        filtered = all
+    }
+    ok_out(render_entries_output(filtered.view_of(), as_json))
+}
+
+fn cli_ascii_lower(s: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            buf.push_byte(b + 32u8)
+        } else {
+            buf.push_byte(b)
+        }
+    }
+    (try buf.to_str()).ok() ?? s.clone()
+}
+
+priv fn split_query_terms(lower: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = lower.len()
+    let i = 0u64
+    while i < n {
+        while i < n && (lower.byte(i) == 32u8 || lower.byte(i) == 9u8 || lower.byte(i) == 10u8 || lower.byte(i) == 13u8) {
+            i = i + 1u64
+        }
+        let start = i
+        while i < n && lower.byte(i) != 32u8 && lower.byte(i) != 9u8 && lower.byte(i) != 10u8 && lower.byte(i) != 13u8 {
+            i = i + 1u64
+        }
+        if i > start {
+            out.push(lower[start..i].clone())
+        }
+    }
+    out
+}
+
+priv fn matches_preset_query(query: str) -> bool {
+    let lower = cli_ascii_lower(query.trim())
+    let terms = split_query_terms(lower)
+    if terms.is_empty() {
+        return false
+    }
+    let haystack = "07 approval:explicit approval:zeny-build approval explicit pause decisions_delivery realtime sign-off review"
+    for t in terms {
+        if !haystack.contains(t) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn cmd_find(args: [str]) -> CliOutput {
+    let as_json = false
+    let terms: Vec<str> = []
+    for a in args {
+        if a == "--json" {
+            as_json = true
+        } else {
+            terms.push(a.clone())
+        }
+    }
+    if terms.is_empty() {
+        return err_out("Usage: bloodflows find <query...> [--json]\n")
+    }
+    let query = ""
+    for i in 0u64..terms.len() {
+        if i > 0u64 { query.push(" ") }
+        query.push(terms[i])
+    }
+    render_matches(query, bloodflows.blueprints.find_workflows(query), as_json)
+}
+
+fn render_matches(query: str, move found: Vec<bloodflows.core.WorkflowSpec>, as_json: bool) -> CliOutput {
+    let entries: Vec<CatalogEntry> = []
+    for wf in move found {
+        let cid = wf.id.clone()
+        let stem = wf.id.clone()
+        entries.push(CatalogEntry {
+            canonical_id: cid,
+            mode_b_stem: stem,
+            is_preset: false,
+            spec: move wf,
+        })
+    }
+    if matches_preset_query(query) {
+        entries.push(CatalogEntry {
+            canonical_id: "approval:explicit",
+            mode_b_stem: "approval_explicit",
+            is_preset: true,
+            spec: bloodflows.blueprints.explicit_approval_workflow(),
+        })
+    }
+    ok_out(render_entries_output(entries.view_of(), as_json))
+}
+
+priv fn count_passed_theorems(report: bloodflows.core.FormalVerificationReport) -> u64 {
+    let n = 0u64
+    for th in report.theorems {
+        if th.passed { n = n + 1u64 }
+    }
+    n
+}
+
+priv fn format_formal_row_json(entry: CatalogEntry, rep: bloodflows.core.FormalVerificationReport) -> str {
+    let passed = count_passed_theorems(rep)
+    let total = rep.theorems.len()
+    let ok_s = if rep.ok { "true" } else { "false" }
+    let out = "{\"id\":${std.json.encode(entry.canonical_id)},\"ok\":$ok_s"
+    out.push(",\"theorems_passed\":$passed,\"theorems_total\":$total")
+    out.push(",\"explored_configurations\":${rep.explored_configurations}")
+    out.push(",\"explored_transitions\":${rep.explored_transitions}}")
+    out
+}
+
+priv fn run_formal_batch(entries: [CatalogEntry], as_json: bool) -> CliOutput {
+    let all_ok = true
+    let out = if as_json { "{\"ok\":" } else { "" }
+    let rows_json = "["
+    let passed_wfs = 0u64
+    for i in 0u64..entries.len {
+        let e = entries[i]
+        let rep = bloodflows.core.formally_verify_workflow(e.spec, 25000u64)
+        let p = count_passed_theorems(rep)
+        let tot = rep.theorems.len()
+        if rep.ok {
+            passed_wfs = passed_wfs + 1u64
+        } else {
+            all_ok = false
+        }
+        if as_json {
+            if i > 0u64 { rows_json.push(",") }
+            rows_json.push(format_formal_row_json(e, rep))
+        } else {
+            let status = if rep.ok { "PASS" } else { "FAIL" }
+            out.push("[$status] ${e.canonical_id} — $p/$tot theorems | configs=${rep.explored_configurations} transitions=${rep.explored_transitions}\n")
+        }
+    }
+    let code = if all_ok { 0u8 } else { 1u8 }
+    if as_json {
+        let ok_s = if all_ok { "true" } else { "false" }
+        rows_json.push("]")
+        out.push("$ok_s,\"passed\":$passed_wfs,\"total\":${entries.len},\"results\":$rows_json}\n")
+        return CliOutput { exit_code: code, stdout: out, stderr: "" }
+    }
+    out.push("Formal summary: $passed_wfs/${entries.len} workflows passed\n")
+    CliOutput { exit_code: code, stdout: out, stderr: "" }
+}
+
+pub fn cmd_formal(args: [str]) -> CliOutput {
+    let as_json = false
+    let run_all = false
+    let target_id: Option<str> = .None
+    let tla_id: Option<str> = .None
+    let i = 0u64
+    while i < args.len {
+        let a = args[i]
+        if a == "--json" {
+            as_json = true
+            i = i + 1u64
+        } else if a == "--all" {
+            run_all = true
+            i = i + 1u64
+        } else if a == "--tla" && (i + 1u64) < args.len {
+            tla_id = .Some(args[i + 1u64].clone())
+            i = i + 2u64
+        } else if !a.starts_with("-") {
+            target_id = .Some(a.clone())
+            i = i + 1u64
+        } else {
+            return err_out("Unknown option for 'formal': \"$a\"\n")
+        }
+    }
+    if tla_id is .Some(tid) {
+        let .Some(entry) = resolve_catalog_entry(tid) else {
+            return err_out("Unknown workflow id \"$tid\". Run 'bloodflows list' to see valid IDs.\n")
+        }
+        let tla = bloodflows.core.export_tla_plus_spec(entry.spec)
+        return ok_out("$tla\n")
+    }
+    if run_all || target_id.is_none() {
+        let entries = all_catalog_entries()
+        return run_formal_batch(entries.view_of(), as_json)
+    }
+    let tid = target_id ?? ""
+    let .Some(entry) = resolve_catalog_entry(tid) else {
+        return err_out("Unknown workflow id \"$tid\". Run 'bloodflows list' to see valid IDs.\n")
+    }
+    let single: Vec<CatalogEntry> = [entry]
+    run_formal_batch(single.view_of(), as_json)
+}

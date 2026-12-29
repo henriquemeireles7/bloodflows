@@ -1,0 +1,116 @@
+namespace bloodflows.core
+
+@derive(Copy, Eq, Show)
+pub enum HitPolicy { First, Unique, Priority }
+
+@derive(Eq, Show)
+pub struct DecisionColumn {
+    pub required_role: str,
+    pub route_action: str,
+    pub money_gated: bool = true,
+    pub sla_ms: Option<i64> = .None,
+}
+
+@derive(Eq, Show)
+pub struct DecisionRule {
+    pub id: str,
+    pub predicate: GuardExpr,
+    pub priority: i64 = 0i64,
+    pub output: DecisionColumn,
+}
+
+@derive(Eq, Show)
+pub struct DecisionTable {
+    pub policy: HitPolicy,
+    pub rules: Vec<DecisionRule>,
+    pub money_gated: bool = true,
+}
+
+@derive(Eq, Show)
+pub struct DecisionOutcome {
+    pub rule_id: str,
+    pub hit_policy: HitPolicy,
+    pub output: DecisionColumn,
+}
+
+priv fn decision_error(reason: str) -> WorkflowError {
+    wf_error(.PolicyContradiction, 409u16, reason,
+        "An approval route needs a single safe decision.", "Check policy flags, predicates and priorities.")
+}
+
+priv fn is_decision_system_role(role: str) -> bool {
+    if role.len() != 6u64 { return false }
+    let system = "system"
+    for i in 0u64..6u64 {
+        if ascii_lower_byte(role.byte(i)) != system.byte(i) { return false }
+    }
+    true
+}
+
+pub fn validate_decision_table(table: DecisionTable) fails { WorkflowError } {
+    if table.rules.is_empty() || table.rules.len() > 256u64 {
+        fail decision_error("Decision tables require 1 to 256 rules.")
+    }
+    let ids: Set<str> = Set.new()
+    for r in table.rules {
+        if ids.contains(r.id) || !is_valid_meta_key(r.id) || !valid_guard(r.predicate) {
+            fail decision_error("Invalid rule ID or predicate: ${r.id}")
+        }
+        ids.insert(r.id.clone())
+        let out = r.output
+        if !is_valid_meta_key(out.required_role) || !is_valid_meta_key(out.route_action) {
+            fail decision_error("Invalid role or action: ${r.id}")
+        }
+        if table.money_gated && !out.money_gated {
+            fail decision_error("Rule ${r.id} cannot disable a money gate.")
+        }
+        if out.money_gated && is_decision_system_role(out.required_role) {
+            fail decision_error("Money decisions require a human role.")
+        }
+        if out.sla_ms is .Some(ms) && (ms <= 0i64 || ms > MAX_TIMEOUT_MS) {
+            fail decision_error("Invalid SLA duration: ${r.id}")
+        }
+    }
+}
+
+// Validation is separate from route selection so malformed later rows cannot
+// silently disappear behind the first matching rule.
+pub fn evaluate_decision_table(table: DecisionTable, metadata: Map<str, str>) -> DecisionOutcome fails { WorkflowError } {
+    validate_decision_table(table)?
+    let selected: Option<u64> = .None
+    let tie = false
+    for i in 0u64..table.rules.len() {
+        let rule = table.rules[i]
+        if !(guard_match(rule.predicate, metadata) ?? false) { continue }
+        if selected is .Some(prev) {
+            if table.policy == .Unique { fail decision_error("Multiple rules match a unique decision.") }
+            let priority = table.rules[prev].priority
+            if rule.priority < priority { continue }
+            tie = rule.priority == priority
+        }
+        selected = .Some(i)
+        if table.policy == .First { break }
+    }
+    if tie { fail decision_error("Multiple matching rules share the highest priority.") }
+    let .Some(idx) = selected else { fail decision_error("No rule matched.") }
+    let hit = table.rules[idx]
+    DecisionOutcome { rule_id: hit.id.clone(), hit_policy: table.policy, output: hit.output.clone() }
+}
+
+pub fn decide_workflow_route(
+    compiled: CompiledWorkflow, instance: WorkflowInstance, table: DecisionTable,
+) -> DecisionOutcome fails { WorkflowError } {
+    if instance.workflow_id != compiled.spec.id || (compiled.spec.policy.money_gated && !table.money_gated) {
+        fail decision_error("Workflow identity or money policy mismatch.")
+    }
+    let decision = evaluate_decision_table(table, instance.metadata)?
+    let route = decision.output
+    let .Some(idx) = compiled.transitions_by_pair.lookup(make_pair_key(instance.state, route.route_action)) else {
+        fail decision_error("The chosen action is unavailable from this state.")
+    }
+    let tr = compiled.spec.transitions[idx]
+    if tr.by_clock || !tr.allowed_roles.contains(route.required_role) {
+        fail decision_error("Route cannot be performed by the chosen role.")
+    }
+    decision
+}

@@ -1,0 +1,112 @@
+namespace bloodflows.cli
+
+priv fn demo_count(text: str, needle: str) -> u64 {
+    text.split(needle).len() - 1u64
+}
+
+priv fn demo_replays(mut store: bloodflows.adapters.SqliteWorkflowStore, c: bloodflows.core.CompiledWorkflow, ids: [str]) -> bool needs { std.sys.Fs } fails { bloodflows.core.WorkflowError } {
+    for id in ids {
+        let .Some(row) = store.get_instance("demo", id)? else { return false }
+        let log = store.list_events(bloodflows.core.ListEventsQuery { project_id: "demo", instance_id: id.clone() })?
+        let replay = bloodflows.core.replay_instance_from_events(c, log.view_of(), .None)?
+        if replay.state != row.state || replay.rev != row.rev || replay.version != row.version || !row.is_test_mode { return false }
+    }
+    true
+}
+
+test "dev --demo seeds a fresh store the inspector reads across three blueprints" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("bf-demo-")?
+        let base = temp.path().clone()
+        defer std.test.TempDir.close_quiet(move temp)
+        let .Ok(first) = seed_demo_store(base, 1800000000000i64) else { assert false; return }
+        let .Ok(second) = seed_demo_store(base, 1800000000000i64) else { assert false; return }
+        assert first.dir != second.dir && first.db != second.db
+        assert first.dir.starts_with(base) && first.db.starts_with(first.dir)
+        let .Ok(rows) = try read_inspector(first.db, "/api/instances") else { assert false; return }
+        assert rows.status == 200u16
+        assert demo_count(rows.body, "\"workflow\":") == 11u64
+        assert demo_count(rows.body, "\"workflow\":\"order\"") == 4u64
+        assert demo_count(rows.body, "\"workflow\":\"approval\"") == 4u64
+        assert demo_count(rows.body, "\"workflow\":\"invitation\"") == 3u64
+        for state in ["\"created\"", "\"paid\"", "\"delivered\"", "\"canceled\"", "\"in_review\"", "\"approved\"", "\"sent\"", "\"accepted\""] {
+            assert rows.body.contains("\"state\":$state")
+        }
+        let .Ok(outbox) = try read_inspector(first.db, "/api/outbox") else { assert false; return }
+        assert outbox.body.contains("\"topic\":\"invitation.sent\"") && outbox.body.contains("\"topic\":\"approval.submitted\"")
+        let .Ok(incidents) = try read_inspector(first.db, "/api/incidents") else { assert false; return }
+        assert demo_count(incidents.body, "\"kind\":\"dead_letter\"") == 1u64 && incidents.body.contains("\"resolved_at\":null")
+        {
+            // Stored as WAL, like the databases --db serves.
+            let .Ok(db) = move try bsqlite.Database.open(first.db) else { assert false; return }
+            defer bsqlite.Database.close(move db)
+            let .Ok(jm) = try db.query("PRAGMA journal_mode") else { assert false; return }
+            assert jm.rows.len() == 1u64
+            let .Text(mode) = jm.rows[0u64].vals[0u64] else { assert false; return }
+            let name = std.text.from_utf8_lossy(mode.view_of())
+            assert name == "wal" || name == "WAL"
+        }
+        {
+            let .Ok(store) = move try bloodflows.adapters.SqliteWorkflowStore.open_wal(first.db) else { assert false; return }
+            defer bloodflows.adapters.SqliteWorkflowStore.close(move store)
+            let .Ok(order) = try bloodflows.core.compile_workflow(bloodflows.blueprints.order_workflow()) else { assert false; return }
+            let .Ok(approval) = try bloodflows.core.compile_workflow(bloodflows.blueprints.approval_workflow()) else { assert false; return }
+            let .Ok(invite) = try bloodflows.core.compile_workflow(bloodflows.blueprints.invitation_workflow()) else { assert false; return }
+            assert (try demo_replays(mut store, order, ["order-1001", "order-1002", "order-1003", "order-1004"])) is .Ok(true)
+            assert (try demo_replays(mut store, approval, ["approval-2001", "approval-2002", "approval-2003", "approval-2004"])) is .Ok(true)
+            assert (try demo_replays(mut store, invite, ["invite-3001", "invite-3002", "invite-3003"])) is .Ok(true)
+            let .Ok(open) = try bloodflows.adapters.list_open_incidents(mut store, "demo", 10u64) else { assert false; return }
+            assert open.len() == 1u64 && open[0u64].instance_id == "invite-3002"
+            let .Ok(pending) = try store.list_due_outbox("demo", 1800000000000i64, 10u64) else { assert false; return }
+            assert pending.len() == 1u64 && pending[0u64].topic == "approval.submitted"
+        }
+        assert remove_demo_store(first) && remove_demo_store(second)
+        assert !std.sys.Fs.exists(first.dir)? && !std.sys.Fs.exists(second.dir)?
+    }
+}
+
+priv fn demo_base_with(vars: [(str, str)]) -> str fails { std.Malformed } {
+    let env = std.sys.EnvMap.from(vars)?
+    provide { std.sys.Env.Fixed(move env) } {
+        demo_base()
+    }
+}
+
+test "dev --demo prefers the per-user runtime dir over TMPDIR" {
+    assert demo_base_with([("XDG_RUNTIME_DIR", "/run/user/4242"), ("TMPDIR", "/var/tmp/bf-demo")])? == "/run/user/4242"
+    assert demo_base_with([("XDG_RUNTIME_DIR", ""), ("TMPDIR", "/var/tmp/bf-demo")])? == "/var/tmp/bf-demo"
+    assert demo_base_with([("TMPDIR", "/var/tmp/bf-demo")])? == "/var/tmp/bf-demo"
+}
+
+test "dev --demo refuses --db and resolves the page before seeding" {
+    provide { std.sys.Host } {
+        for args in [["--demo", "--db", "x.sqlite"], ["--db", "x.sqlite", "--demo"]] {
+            let out = cmd_dev(args)
+            assert out.exit_code == 1u8
+            assert out.stderr.contains("Cannot combine --demo with --db") && out.stderr.contains("Fix:")
+        }
+        assert cmd_dev(["--demo", "--port", "0"]).stderr.contains("Invalid port")
+        let temp = std.r#test.TempDir.with_prefix("bf-demo-assets-")?
+        let empty = temp.path().clone()
+        defer std.test.TempDir.close_quiet(move temp)
+        assert cmd_dev(["--demo", "--assets", empty]).stderr.contains("Missing playground/index.html")
+        assert usage_text().contains("dev --demo")
+    }
+}
+
+test "dev --demo deletes its store when Ctrl+C lands during seeding" {
+    provide { std.sys.Host } {
+        provide { std.sys.Signals.Test } {
+            let temp = std.r#test.TempDir.with_prefix("bf-demo-stop-")?
+            let base = temp.path().clone()
+            defer std.test.TempDir.close_quiet(move temp)
+            let stop = dev_stop_watch()
+            assert stop is .Some(_)
+            std.sys.Signals.Test.inject(std.sys.Signal.Int)
+            let out = dev_demo(base, 0u16, DevAssets { page: "page", script: "script" }, move stop)
+            assert out.exit_code == 0u8
+            assert out.stderr.contains("Stopped before the inspector started.") && out.stderr.contains("Removed demo store")
+            assert std.sys.Fs.list(base)?.is_empty()
+        }
+    }
+}

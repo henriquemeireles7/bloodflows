@@ -1,0 +1,376 @@
+namespace bloodflows.adapters
+
+pub fn package_name() -> str {
+    "bloodflows.adapters"
+}
+
+pub fn version() -> str {
+    "0.1.0"
+}
+
+priv const WORKFLOW_SCHEMA_LATEST: i64 = 43i64
+
+pub fn workflow_migrations() -> Vec<bloodkit.sqlite.Migration> {
+    [
+        bloodkit.sqlite.Migration {
+            version: 1i64,
+            sql: "CREATE TABLE IF NOT EXISTS workflow_instances (project_id TEXT NOT NULL, id TEXT NOT NULL, workflow_id TEXT NOT NULL, state TEXT NOT NULL, rev INTEGER NOT NULL, version INTEGER NOT NULL, revisions_used INTEGER NOT NULL DEFAULT 0, retries_used INTEGER NOT NULL DEFAULT 0, due_at INTEGER, held_at INTEGER, hold_reason TEXT, is_test_mode INTEGER NOT NULL DEFAULT 0, actors_by_action TEXT NOT NULL DEFAULT '{}', metadata TEXT NOT NULL DEFAULT '{}', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY (project_id, id))",
+        },
+        bloodkit.sqlite.Migration {
+            version: 2i64,
+            sql: "CREATE INDEX IF NOT EXISTS idx_wf_instances_due ON workflow_instances(project_id, workflow_id, due_at) WHERE due_at IS NOT NULL",
+        },
+        bloodkit.sqlite.Migration {
+            version: 3i64,
+            sql: "CREATE INDEX IF NOT EXISTS idx_wf_instances_inbox ON workflow_instances(project_id, workflow_id, state, updated_at DESC, id)",
+        },
+        bloodkit.sqlite.Migration {
+            version: 4i64,
+            sql: "CREATE TABLE IF NOT EXISTS workflow_events (project_id TEXT NOT NULL, instance_id TEXT NOT NULL, seq INTEGER NOT NULL, workflow_id TEXT NOT NULL, from_state TEXT, to_state TEXT NOT NULL, action TEXT NOT NULL, actor_id TEXT NOT NULL, actor_role TEXT NOT NULL, rev INTEGER NOT NULL, version INTEGER NOT NULL, idempotency_key TEXT NOT NULL, note TEXT, by_clock INTEGER NOT NULL DEFAULT 0, at INTEGER NOT NULL, PRIMARY KEY (project_id, instance_id, seq))",
+        },
+        bloodkit.sqlite.Migration {
+            version: 5i64,
+            sql: "CREATE TABLE IF NOT EXISTS workflow_idempotency (project_id TEXT NOT NULL, instance_id TEXT NOT NULL, idempotency_key TEXT NOT NULL, rev INTEGER NOT NULL, event_seq INTEGER NOT NULL, outbox_ids TEXT NOT NULL DEFAULT '[]', request_hash TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, PRIMARY KEY (project_id, instance_id, idempotency_key))",
+        },
+        bloodkit.sqlite.Migration {
+            version: 6i64,
+            sql: "CREATE TABLE IF NOT EXISTS workflow_outbox (project_id TEXT NOT NULL, id TEXT NOT NULL, instance_id TEXT NOT NULL, workflow_id TEXT NOT NULL, topic TEXT NOT NULL, channel TEXT NOT NULL, mode TEXT NOT NULL, payload_json TEXT NOT NULL, status TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, max_attempts INTEGER NOT NULL DEFAULT 5, next_attempt_at INTEGER NOT NULL, last_error TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY (project_id, id))",
+        },
+        bloodkit.sqlite.Migration {
+            version: 7i64,
+            sql: "CREATE INDEX IF NOT EXISTS idx_wf_outbox_pending ON workflow_outbox(project_id, status, next_attempt_at)",
+        },
+        bloodkit.sqlite.Migration {
+            version: 8i64,
+            sql: "CREATE INDEX IF NOT EXISTS idx_wf_instances_proj_upd ON workflow_instances(project_id, updated_at DESC, id)",
+        },
+        bloodkit.sqlite.Migration {
+            version: 9i64,
+            sql: "CREATE INDEX IF NOT EXISTS idx_wf_instances_proj_state_upd ON workflow_instances(project_id, state, updated_at DESC, id)",
+        },
+        bloodkit.sqlite.Migration {
+            version: 10i64,
+            sql: "CREATE INDEX IF NOT EXISTS idx_wf_instances_proj_wf_upd ON workflow_instances(project_id, workflow_id, updated_at DESC, id)",
+        },
+        bloodkit.sqlite.Migration {
+            version: 11i64,
+            sql: "CREATE INDEX IF NOT EXISTS idx_wf_outbox_dlq ON workflow_outbox(project_id, status, updated_at DESC, id)",
+        },
+        bloodkit.sqlite.Migration {
+            version: 12i64,
+            sql: "CREATE INDEX IF NOT EXISTS idx_wf_outbox_due ON workflow_outbox(project_id, status, next_attempt_at, created_at, id)",
+        },
+        bloodkit.sqlite.Migration {
+            version: 13i64,
+            sql: "CREATE INDEX IF NOT EXISTS idx_wf_instances_overdue ON workflow_instances(project_id, workflow_id, due_at, id)",
+        },
+        bloodkit.sqlite.Migration {
+            version: 14i64,
+            sql: "ALTER TABLE workflow_instances ADD COLUMN spec_version INTEGER NOT NULL DEFAULT 1",
+        },
+        bloodkit.sqlite.Migration {
+            version: 15i64,
+            sql: "ALTER TABLE workflow_instances ADD COLUMN reminder_offset_ms INTEGER NOT NULL DEFAULT 0",
+        },
+        bloodkit.sqlite.Migration {
+            version: 16i64,
+            sql: "ALTER TABLE workflow_instances ADD COLUMN terminal INTEGER",
+        },
+        bloodkit.sqlite.Migration {
+            version: 17i64,
+            sql: "ALTER TABLE workflow_instances ADD COLUMN money_gated INTEGER",
+        },
+        bloodkit.sqlite.Migration {
+            version: 18i64,
+            sql: "ALTER TABLE workflow_instances ADD COLUMN forked_from_id TEXT",
+        },
+        bloodkit.sqlite.Migration {
+            version: 19i64,
+            sql: "ALTER TABLE workflow_instances ADD COLUMN forked_from_seq INTEGER",
+        },
+        bloodkit.sqlite.Migration {
+            version: 20i64,
+            sql: "ALTER TABLE workflow_events ADD COLUMN spec_version INTEGER NOT NULL DEFAULT 1",
+        },
+        bloodkit.sqlite.Migration {
+            version: 21i64,
+            sql: "ALTER TABLE workflow_events ADD COLUMN replay_json TEXT",
+        },
+        bloodkit.sqlite.Migration {
+            version: 22i64,
+            sql: "ALTER TABLE workflow_events ADD COLUMN patch_diff_json TEXT",
+        },
+        bloodkit.sqlite.Migration {
+            version: 23i64,
+            sql: "CREATE VIEW IF NOT EXISTS v_workflow_active AS SELECT * FROM workflow_instances WHERE terminal = 0",
+        },
+        bloodkit.sqlite.Migration {
+            version: 24i64,
+            sql: "CREATE VIEW IF NOT EXISTS v_workflow_sla_overdue AS SELECT * FROM workflow_instances WHERE terminal = 0 AND held_at IS NULL AND due_at <= CAST(strftime('%s','now') AS INTEGER) * 1000 + CAST(substr(strftime('%f','now'),4,3) AS INTEGER)",
+        },
+        bloodkit.sqlite.Migration {
+            version: 25i64,
+            sql: "CREATE VIEW IF NOT EXISTS v_workflow_money_pending AS SELECT * FROM workflow_instances WHERE terminal = 0 AND money_gated = 1",
+        },
+        bloodkit.sqlite.Migration {
+            version: 26i64,
+            sql: "CREATE INDEX IF NOT EXISTS idx_wf_outbox_inst_dlq ON workflow_outbox(project_id, instance_id, status, updated_at, id)",
+        },
+        bloodkit.sqlite.Migration {
+            version: 27i64,
+            sql: "CREATE INDEX IF NOT EXISTS idx_wf_outbox_inst ON workflow_outbox(project_id, instance_id, created_at, id)",
+        },
+        bloodkit.sqlite.Migration {
+            version: 28i64,
+            sql: "CREATE INDEX IF NOT EXISTS idx_wf_instances_updated ON workflow_instances(updated_at DESC, project_id, id)",
+        },
+        // v29-v35: incident DDL moves from every call into init. Older databases
+        // may already hold the lazily created table, so v29 keeps its legacy shape.
+        bloodkit.sqlite.Migration {
+            version: 29i64,
+            sql: "CREATE TABLE IF NOT EXISTS workflow_incidents (project_id TEXT NOT NULL, id TEXT NOT NULL, instance_id TEXT NOT NULL, kind TEXT NOT NULL, opened_at INTEGER NOT NULL, item_id TEXT, resolved_at INTEGER, resolution TEXT, actor_id TEXT, PRIMARY KEY(project_id,id))",
+        },
+        bloodkit.sqlite.Migration {
+            version: 30i64,
+            sql: "ALTER TABLE workflow_incidents ADD COLUMN is_open INTEGER NOT NULL DEFAULT 1",
+        },
+        bloodkit.sqlite.Migration {
+            version: 31i64,
+            sql: "UPDATE workflow_incidents SET is_open = 0 WHERE resolved_at IS NOT NULL",
+        },
+        bloodkit.sqlite.Migration {
+            version: 32i64,
+            sql: "CREATE INDEX IF NOT EXISTS idx_wf_incidents_open ON workflow_incidents(project_id, is_open, opened_at, id)",
+        },
+        bloodkit.sqlite.Migration {
+            version: 33i64,
+            sql: "DROP INDEX IF EXISTS workflow_incidents_open",
+        },
+        bloodkit.sqlite.Migration {
+            version: 34i64,
+            sql: "CREATE INDEX IF NOT EXISTS idx_wf_incidents_recent ON workflow_incidents(opened_at DESC, project_id, id)",
+        },
+        bloodkit.sqlite.Migration {
+            version: 35i64,
+            sql: "CREATE INDEX IF NOT EXISTS idx_wf_outbox_recent ON workflow_outbox(updated_at DESC, project_id, id)",
+        },
+        // v36-v38: builds older than v30 write resolved_at without is_open. The
+        // triggers keep is_open = (resolved_at IS NULL) for any writer; v38 repairs
+        // rows those builds changed after v31. Current writers set both, so the
+        // WHEN clauses stay false and add no write.
+        bloodkit.sqlite.Migration {
+            version: 36i64,
+            sql: "CREATE TRIGGER IF NOT EXISTS trg_wf_incidents_open_upd AFTER UPDATE OF resolved_at ON workflow_incidents WHEN NEW.is_open <> (NEW.resolved_at IS NULL) BEGIN UPDATE workflow_incidents SET is_open = (NEW.resolved_at IS NULL) WHERE project_id = NEW.project_id AND id = NEW.id; END",
+        },
+        bloodkit.sqlite.Migration {
+            version: 37i64,
+            sql: "CREATE TRIGGER IF NOT EXISTS trg_wf_incidents_open_ins AFTER INSERT ON workflow_incidents WHEN NEW.is_open <> (NEW.resolved_at IS NULL) BEGIN UPDATE workflow_incidents SET is_open = (NEW.resolved_at IS NULL) WHERE project_id = NEW.project_id AND id = NEW.id; END",
+        },
+        bloodkit.sqlite.Migration {
+            version: 38i64,
+            sql: "UPDATE workflow_incidents SET is_open = (resolved_at IS NULL) WHERE is_open <> (resolved_at IS NULL)",
+        },
+        // v39-v40: idx_wf_instances_overdue and idx_wf_outbox_due serve the same queries.
+        // Every transition paid to write these two copies as well.
+        bloodkit.sqlite.Migration {
+            version: 39i64,
+            sql: "DROP INDEX IF EXISTS idx_wf_instances_due",
+        },
+        bloodkit.sqlite.Migration {
+            version: 40i64,
+            sql: "DROP INDEX IF EXISTS idx_wf_outbox_pending",
+        },
+        // v41-v42: recurring cron schedules and due-lookup index.
+        bloodkit.sqlite.Migration {
+            version: 41i64,
+            sql: "CREATE TABLE IF NOT EXISTS workflow_schedules (project_id TEXT NOT NULL, id TEXT NOT NULL, workflow_id TEXT NOT NULL, cron_expr TEXT NOT NULL, actor_id TEXT NOT NULL, actor_role TEXT NOT NULL, is_test_mode INTEGER NOT NULL DEFAULT 0, enabled INTEGER NOT NULL DEFAULT 1, next_fire_at_ms INTEGER NOT NULL, last_fired_at_ms INTEGER, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY (project_id, id))",
+        },
+        bloodkit.sqlite.Migration {
+            version: 42i64,
+            sql: "CREATE INDEX IF NOT EXISTS idx_wf_schedules_due ON workflow_schedules(project_id, enabled, next_fire_at_ms, id)",
+        },
+        // v43: ordered listing of all schedules (enabled and disabled) per project.
+        bloodkit.sqlite.Migration {
+            version: 43i64,
+            sql: "CREATE INDEX IF NOT EXISTS idx_wf_schedules_proj_next ON workflow_schedules(project_id, next_fire_at_ms, id)",
+        },
+    ]
+}
+
+priv fn storage_err(op: str, why: str) -> bloodflows.core.WorkflowError {
+    bloodflows.core.wf_error(
+        .StorageError,
+        500u16,
+        "SQLite workflow storage error during $op",
+        why,
+        "Inspect SQLite connection health, permissions, and migrations.",
+    )
+}
+
+priv fn clamp_adapter_limit(limit: u64, fallback: u64, max_val: u64) -> u64 {
+    if limit == 0u64 {
+        return fallback
+    }
+    if limit > max_val {
+        return max_val
+    }
+    limit
+}
+
+priv fn opt_text_param(v: Option<str>) -> bsqlite.OwnedVal {
+    match v {
+        .Some(s) => bloodkit.sqlite.sql_text(s),
+        .None => bloodkit.sqlite.sql_null(),
+    }
+}
+
+priv fn opt_int_param(v: Option<i64>) -> bsqlite.OwnedVal {
+    match v {
+        .Some(n) => bloodkit.sqlite.sql_int(n),
+        .None => bloodkit.sqlite.sql_null(),
+    }
+}
+
+priv fn row_opt_str(row: bsqlite.OutRow, idx: u64) -> Option<str> {
+    if idx >= row.vals.len() {
+        return .None
+    }
+    match row.vals[idx] {
+        .Null => .None,
+        _ => .Some(bloodkit.sqlite.row_str(row, idx)),
+    }
+}
+
+priv fn row_opt_i64(row: bsqlite.OutRow, idx: u64) -> Option<i64> {
+    if idx >= row.vals.len() {
+        return .None
+    }
+    match row.vals[idx] {
+        .Null => .None,
+        _ => .Some(bloodkit.sqlite.row_i64(row, idx)),
+    }
+}
+
+priv fn parse_outbox_channel(raw: str) -> bloodflows.core.OutboxChannel {
+    if raw == "email" { return .Email }
+    if raw == "webhook" { return .Webhook }
+    if raw == "notification" { return .Notification }
+    if raw == "ledger" { return .Ledger }
+    if raw == "job" { return .Job }
+    .Internal
+}
+
+priv fn parse_outbox_status(raw: str) -> bloodflows.core.OutboxStatus {
+    if raw == "delivered" { return .Delivered }
+    if raw == "dead_letter" { return .DeadLetter }
+    .Pending
+}
+
+priv fn encode_string_vec(items: [str]) -> str {
+    if items.is_empty() {
+        return "[]"
+    }
+    if items.len == 1u64 {
+        let s = items[0u64]
+        let clean = true
+        for i in 0u64..s.len() {
+            let b = s.byte(i)
+            if b < 32u8 || b == 34u8 || b == 92u8 { clean = false; break }
+        }
+        if clean { return "[\"$s\"]" }
+        return "[${std.json.encode(s)}]"
+    }
+    let out = "["
+    let first = true
+    for item in items {
+        if !first {
+            out.push(",")
+        }
+        first = false
+        out.push(std.json.encode(item))
+    }
+    out.push("]")
+    out
+}
+
+priv fn decode_string_vec(raw: str) -> Vec<str> fails { bloodflows.core.WorkflowError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || trimmed == "[]" {
+        return []
+    }
+    let cur = std.json.Cursor.new(trimmed)
+    let kind = try { cur.kind()? } catch {
+        std.json.Bad { .. } => fail storage_err("decode_string_vec", "Stored JSON array is malformed.")
+    }
+    if !(kind is .Array) {
+        fail storage_err("decode_string_vec", "Expected JSON array in stored column.")
+    }
+    let out: Vec<str> = []
+    loop {
+        let next = try { cur.next_elem()? } catch {
+            std.json.Bad { .. } => fail storage_err("decode_string_vec", "Malformed element in stored JSON array.")
+        }
+        let .Some(el) = next else { break }
+        let s = try { el.as_str()? } catch {
+            std.json.Bad { .. } => fail storage_err("decode_string_vec", "Non-string element in stored JSON array.")
+        }
+        out.push(s)
+    }
+    out
+}
+
+priv fn unescape_json_key(raw_key: str) -> str fails { bloodflows.core.WorkflowError } {
+    if !raw_key.contains("\\") {
+        return raw_key.clone()
+    }
+    let quoted = "\""
+    quoted.push(raw_key)
+    quoted.push("\"")
+    let cur = std.json.Cursor.new(quoted)
+    try { cur.as_str()? } catch {
+        std.json.Bad { .. } => fail storage_err("decode_string_map", "Malformed escaped JSON object key.")
+    }
+}
+
+priv fn is_forbidden_stored_key(key: str) -> bool {
+    key == "__proto__" || key == "constructor" || key == "prototype"
+}
+
+priv fn decode_string_map(raw: str) -> Map<str, str> fails { bloodflows.core.WorkflowError } {
+    if raw == "{}" || raw.is_empty() {
+        return Map.new()
+    }
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || trimmed == "{}" {
+        return Map.new()
+    }
+    let cur = std.json.Cursor.new(trimmed)
+    let kind = try { cur.kind()? } catch {
+        std.json.Bad { .. } => fail storage_err("decode_string_map", "Stored JSON object is malformed.")
+    }
+    if !(kind is .Object) {
+        fail storage_err("decode_string_map", "Expected JSON object in stored column.")
+    }
+    let out: Map<str, str> = Map.new()
+    loop {
+        let next = try { cur.next_field()? } catch {
+            std.json.Bad { .. } => fail storage_err("decode_string_map", "Malformed field in stored JSON object.")
+        }
+        let .Some(field) = next else { break }
+        let key = unescape_json_key(std.text.from_utf8_lossy(field.key_raw))?
+        if is_forbidden_stored_key(key) {
+            fail bloodflows.core.wf_error(
+                .InvalidInput,
+                500u16,
+                "Forbidden key \"$key\" in stored JSON map",
+                "Prototype-pollution keys are rejected on read.",
+                "Scrub the stored workflow row.",
+            )
+        }
+        let val = try { field.value.as_str()? } catch {
+            std.json.Bad { .. } => fail storage_err("decode_string_map", "Non-string value in stored JSON map.")
+        }
+        out.insert(key, val)
+    }
+    out
+}

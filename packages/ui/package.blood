@@ -1,0 +1,12 @@
+Package {
+    name: "bloodflows.ui"
+    version: "0.1.0"
+    caps: [.Fs, .Clock, .Random, .Stdio]
+    test_caps: [.Fs, .Clock, .Random, .Stdio]
+    deps: [
+        Dep { name: "bloodui.core", source: .Git { url: "https://github.com/henriquemeireles7/bloodui.git", rev: "6d64ee76e19dee6e2bf3737ad400966d3d971e58", path: "packages/core" }, caps: [] }
+        Dep { name: "bloodui.themes", source: .Git { url: "https://github.com/henriquemeireles7/bloodui.git", rev: "6d64ee76e19dee6e2bf3737ad400966d3d971e58", path: "packages/themes" }, caps: [] }
+        Dep { name: "bloodflows.core", caps: [] }
+        Dep { name: "bloodflows.adapters", caps: [.Fs, .Clock, .Random, .Stdio] }
+    ]
+}

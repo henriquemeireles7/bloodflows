@@ -1,0 +1,28 @@
+Package {
+    name: "bloodflows_quickstart"
+    version: "0.1.0"
+    entry: "bloodflows_quickstart.main"
+    toolchain: "0.0.23"
+    caps: [.Stdio]
+    test_caps: []
+    deps: [
+        Dep {
+            name: "bloodflows.core"
+            source: .Git {
+                url: "https://github.com/henriquemeireles7/bloodflows.git"
+                tag: "v0.1.0"
+                path: "packages/core"
+            }
+            caps: []
+        }
+        Dep {
+            name: "bloodflows.blueprints"
+            source: .Git {
+                url: "https://github.com/henriquemeireles7/bloodflows.git"
+                tag: "v0.1.0"
+                path: "packages/blueprints"
+            }
+            caps: []
+        }
+    ]
+}

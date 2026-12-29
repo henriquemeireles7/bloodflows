@@ -1,0 +1,100 @@
+namespace bloodflows.core
+
+priv const SIG_SECRET: str = "0123456789abcdef0123456789abcdef"
+priv const SIG_OLD_SECRET: str = "fedcba9876543210fedcba9876543210"
+priv const SIG_BODY: str = "{\"id\":\"evt_1\",\"type\":\"invoice.paid\"}"
+
+priv fn sig_check(header: str, now_s: i64) -> WebhookSigCheck {
+    check_webhook_signature(SIG_BODY, header, SIG_SECRET, now_s, WebhookVerifyOptions {})
+}
+
+test "webhook signature accepts any v1 value so senders can rotate secrets" {
+    let fresh = sign_digest(SIG_SECRET, "1000.$SIG_BODY")
+    let stale = sign_digest(SIG_OLD_SECRET, "1000.$SIG_BODY")
+    // Stripe-style rotation header: old secret first, unknown v0 scheme skipped.
+    let rotated = "t=1000,v1=$stale,v1=$fresh,v0=$stale"
+    assert sig_check(rotated, 1100i64) == .Verified
+    assert verify_webhook_signature(SIG_BODY, rotated, SIG_SECRET, 1100i64, 300i64)
+    assert verify_webhook_signature(SIG_BODY, rotated, SIG_OLD_SECRET, 1100i64, 300i64)
+    assert sig_check("t=1000, v1=$stale , v1=$fresh", 1100i64) == .Verified
+    assert sig_check("v1=$fresh,t=1000", 1100i64) == .Verified
+    assert sig_check("t=1000,t=1000,v1=$fresh", 1100i64) == .Verified
+    // The MAC covers the t= digits exactly as sent, like Stripe.
+    assert sig_check("t=01000,v1=${sign_digest(SIG_SECRET, "01000.$SIG_BODY")}", 1100i64) == .Verified
+    assert sig_check("t=01000,v1=$fresh", 1100i64) == .Mismatch
+    // v1 values past max_signatures are never compared.
+    let one = WebhookVerifyOptions { max_signatures: 1u64 }
+    assert check_webhook_signature(SIG_BODY, rotated, SIG_SECRET, 1100i64, one) == .Mismatch
+    assert sig_check("t=1000,v1=$stale,v1=$stale", 1100i64) == .Mismatch
+    assert !verify_webhook_signature("{ }", rotated, SIG_SECRET, 1100i64, 300i64)
+}
+
+test "webhook signature names each refusal" {
+    let fresh = sign_digest(SIG_SECRET, "1000.$SIG_BODY")
+    assert check_webhook_signature(SIG_BODY, "t=1000,v1=$fresh", "", 1000i64, WebhookVerifyOptions {}) == .MissingSecretOrHeader
+    assert sig_check("", 1000i64) == .MissingSecretOrHeader
+    assert sig_check("t=1000,t=1001,v1=$fresh", 1000i64) == .Malformed
+    assert sig_check("v1=$fresh", 1000i64) == .MissingTimestamp
+    assert sig_check("t=soon,v1=$fresh", 1000i64) == .InvalidTimestamp
+    assert sig_check("t=-5,v1=$fresh", 1000i64) == .InvalidTimestamp
+    assert sig_check("t=1000", 1000i64) == .MissingSignature
+    assert sig_check("t=1000,v1=", 1000i64) == .MissingSignature
+    assert sig_check("t=1000,v1=$fresh", 1301i64) == .OutsideTolerance
+    assert sig_check("t=1000,v1=$fresh", 699i64) == .OutsideTolerance
+    assert sig_check("t=1000,v1=$fresh", 700i64) == .Verified
+    assert sig_check("t=1000,v1=${fresh.upper()}", 1000i64) == .Mismatch
+}
+
+test "webhook signature limits are configurable" {
+    let long = "t=1000"
+    for i in 0u64..60u64 { long.push(",v0=$i") }
+    long.push(",v1=${sign_digest(SIG_SECRET, "1000.$SIG_BODY")}")
+    assert long.len() > 96u64
+    assert sig_check(long, 1000i64) == .Verified
+    assert check_webhook_signature(SIG_BODY, long, SIG_SECRET, 1000i64, WebhookVerifyOptions { max_header_len: 96u64 }) == .HeaderTooLarge
+    let short_secret = "whsec_short_1234"
+    let header = "t=1000,v1=${sign_digest(short_secret, "1000.$SIG_BODY")}"
+    assert check_webhook_signature(SIG_BODY, header, short_secret, 1000i64, WebhookVerifyOptions {}) == .SecretTooShort
+    assert check_webhook_signature(SIG_BODY, header, short_secret, 1000i64, WebhookVerifyOptions { min_secret_len: 16u64 }) == .Verified
+    assert check_webhook_signature(SIG_BODY, header, short_secret, 2000i64, WebhookVerifyOptions { min_secret_len: 16u64, tolerance_s: 1000i64 }) == .Verified
+}
+
+test "sha256= HMAC headers verify the raw body" {
+    let .Ok(header) = try sign_hmac_sha256_header(SIG_BODY, SIG_SECRET) else { assert false; return }
+    assert header.starts_with("sha256=") && header.len() == 71u64
+    assert verify_hmac_sha256_header(SIG_BODY, header, SIG_SECRET, 32u64)
+    assert verify_hmac_sha256_header(SIG_BODY, " $header ", SIG_SECRET, 32u64)
+    assert verify_hmac_sha256_header(SIG_BODY, header[7u64..header.len()], SIG_SECRET, 32u64)
+    assert !verify_hmac_sha256_header("{ }", header, SIG_SECRET, 32u64)
+    assert !verify_hmac_sha256_header(SIG_BODY, header, SIG_OLD_SECRET, 32u64)
+    assert !verify_hmac_sha256_header(SIG_BODY, "sha256=", SIG_SECRET, 32u64)
+    assert !verify_hmac_sha256_header(SIG_BODY, header, "", 0u64)
+    let short_secret = "lastlink-16bytes"
+    let short_header = "sha256=${sign_digest(short_secret, SIG_BODY)}"
+    assert !verify_hmac_sha256_header(SIG_BODY, short_header, short_secret, 32u64)
+    assert verify_hmac_sha256_header(SIG_BODY, short_header, short_secret, 16u64)
+    assert (try sign_hmac_sha256_header(SIG_BODY, short_secret)) is .Err(_)
+}
+
+test "signature verifiers match independent HMAC vectors" {
+    // GitHub's published X-Hub-Signature-256 example; the secret is 26 bytes.
+    let gh = "sha256=757107ea0eb2509fc211221cce984b8a37570b6d7586c22c46f4379c8b043e17"
+    assert verify_hmac_sha256_header("Hello, World!", gh, "It's a Secret to Everybody", 16u64)
+    assert !verify_hmac_sha256_header("Hello, World!", gh, "It's a Secret to Everybody", 32u64)
+    // Computed with openssl dgst -sha256 -hmac over "1000.<body>" for the old and new secret.
+    let rotated = "t=1000,v1=29273c574d38d27025764e32474fbe3d109f50f45af92931e518a6fa2263b6fb,v1=6861b3bef446d155179945090f5211510cd6c01fbc10c9ca1c196364cb1d67bd"
+    assert sig_check(rotated, 1000i64) == .Verified
+    assert check_webhook_signature(SIG_BODY, rotated, SIG_OLD_SECRET, 1000i64, WebhookVerifyOptions {}) == .Verified
+}
+
+test "hostile signature headers are refused without verifying" {
+    let fresh = sign_digest(SIG_SECRET, "1000.$SIG_BODY")
+    for h in [",,,", "=", "=,=", "t", "t=", " t = ", "t=1000,", ",t=1000,v1", "v1=,t=1000", "t=1000,v1=$fresh$fresh",
+              "t=1000,v1=${fresh[0u64..63u64]}", "t=1000,v1=${fresh[0u64..63u64]}g", "t=99999999999999999999,v1=$fresh",
+              "t=1000,V1=$fresh", "T=1000,v1=$fresh", "t=1000;v1=$fresh", "t=+1000,v1=$fresh"] {
+        assert sig_check(h, 1000i64) != .Verified
+        assert !verify_hmac_sha256_header(SIG_BODY, h, SIG_SECRET, 32u64)
+    }
+    assert sig_check("\tt=1000 ,\tv1=$fresh\t", 1000i64) == .Verified
+    assert !verify_hmac_sha256_header(SIG_BODY, "sha256=${fresh}", SIG_SECRET, 32u64)
+}

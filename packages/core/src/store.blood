@@ -1,0 +1,763 @@
+namespace bloodflows.core
+
+@derive(Eq, Show)
+pub struct ListInstancesQuery {
+    pub project_id: str,
+    pub workflow_id: Option<str> = .None,
+    pub state: Option<str> = .None,
+    pub cursor_updated_at: Option<i64> = .None,
+    pub cursor_id: Option<str> = .None,
+    pub limit: u64 = 50u64,
+}
+
+@derive(Eq, Show)
+pub struct ListEventsQuery {
+    pub project_id: str,
+    pub instance_id: str,
+    pub after_seq: Option<i64> = .None,
+    pub limit: u64 = 100u64,
+}
+
+priv enum UndoOp {
+    RestoreInstance { key: str, prev: WorkflowInstance },
+    DeleteInstance { key: str },
+    PopEvent { key: str },
+    DeleteEventList { key: str },
+    RestoreEventList { key: str, prev: Vec<WorkflowEvent> },
+    RestoreIdem { key: str, prev: StoredIdempotency },
+    DeleteIdem { key: str },
+    RestoreOutbox { key: str, prev: WorkflowOutboxItem },
+    DeleteOutbox { key: str },
+}
+
+pub struct MemoryWorkflowStore {
+    instances: Map<str, WorkflowInstance>,
+    events: Map<str, Vec<WorkflowEvent>>,
+    idempotency: Map<str, StoredIdempotency>,
+    outbox: Map<str, WorkflowOutboxItem>,
+    tx_depth: u64,
+    tx_savepoints: Vec<u64>,
+    undo_log: Vec<UndoOp>,
+}
+
+priv fn clamp_limit(limit: u64, fallback: u64, max_val: u64) -> u64 {
+    if limit == 0u64 {
+        return fallback
+    }
+    if limit > max_val {
+        return max_val
+    }
+    limit
+}
+
+priv fn mem_inst_key(project_id: str, id: str) -> str {
+    make_pair_key(project_id, id)
+}
+
+priv fn mem_idem_key(project_id: str, instance_id: str, idempotency_key: str) -> str {
+    let out = make_pair_key(project_id, instance_id)
+    out.push(key_sep())
+    out.push(idempotency_key)
+    out
+}
+
+pub fn MemoryWorkflowStore.new() -> MemoryWorkflowStore {
+    MemoryWorkflowStore {
+        instances: Map.new(),
+        events: Map.new(),
+        idempotency: Map.new(),
+        outbox: Map.new(),
+        tx_depth: 0u64,
+        tx_savepoints: [],
+        undo_log: [],
+    }
+}
+
+pub fn MemoryWorkflowStore.begin_tx(mut s: MemoryWorkflowStore) {
+    if s.tx_depth == 0u64 {
+        s.undo_log.clear()
+        s.tx_savepoints.clear()
+    }
+    s.tx_savepoints.push(s.undo_log.len())
+    s.tx_depth = s.tx_depth + 1u64
+}
+
+pub fn MemoryWorkflowStore.commit_tx(mut s: MemoryWorkflowStore) {
+    if s.tx_depth == 0u64 {
+        return
+    }
+    let _ = try s.tx_savepoints.pop()
+    s.tx_depth = s.tx_depth - 1u64
+    if s.tx_depth == 0u64 {
+        s.undo_log.clear()
+        s.tx_savepoints.clear()
+    }
+}
+
+priv fn apply_undo_op(mut s: MemoryWorkflowStore, move op: UndoOp) {
+    match op {
+        .RestoreInstance { key, prev } => {
+            s.instances.insert(move key, move prev)
+        },
+        .DeleteInstance { key } => {
+            let _ = s.instances.remove(key)
+        },
+        .PopEvent { key } => {
+            if s.events.remove(key) is .Some(list) {
+                let mut_list = move list
+                let _ = try mut_list.pop()
+                s.events.insert(move key, move mut_list)
+            }
+        },
+        .DeleteEventList { key } => {
+            let _ = s.events.remove(key)
+        },
+        .RestoreEventList { key, prev } => {
+            s.events.insert(move key, move prev)
+        },
+        .RestoreIdem { key, prev } => {
+            s.idempotency.insert(move key, move prev)
+        },
+        .DeleteIdem { key } => {
+            let _ = s.idempotency.remove(key)
+        },
+        .RestoreOutbox { key, prev } => {
+            s.outbox.insert(move key, move prev)
+        },
+        .DeleteOutbox { key } => {
+            let _ = s.outbox.remove(key)
+        },
+    }
+}
+
+pub fn MemoryWorkflowStore.rollback_tx(mut s: MemoryWorkflowStore) {
+    if s.tx_depth == 0u64 {
+        return
+    }
+    let target_len = match try s.tx_savepoints.pop() {
+        .Ok(sp) => sp,
+        .Err(_) => 0u64,
+    }
+    s.tx_depth = s.tx_depth - 1u64
+    while s.undo_log.len() > target_len {
+        match try s.undo_log.pop() {
+            .Ok(op) => apply_undo_op(mut s, move op),
+            .Err(_) => break,
+        }
+    }
+}
+
+pub fn MemoryWorkflowStore.get_instance(
+    s: MemoryWorkflowStore,
+    project_id: str,
+    instance_id: str,
+) -> Option<WorkflowInstance> {
+    s.instances.lookup(mem_inst_key(project_id, instance_id))
+}
+
+pub fn MemoryWorkflowStore.insert_instance(
+    mut s: MemoryWorkflowStore,
+    inst: WorkflowInstance,
+) -> bool {
+    let k = mem_inst_key(inst.project_id, inst.id)
+    if s.instances.contains(k) {
+        return false
+    }
+    if s.tx_depth > 0u64 {
+        s.instances.insert(k.clone(), inst.clone())
+        s.undo_log.push(.DeleteInstance { key: move k })
+    } else {
+        s.instances.insert(move k, inst.clone())
+    }
+    true
+}
+
+pub fn MemoryWorkflowStore.update_instance_cas(
+    mut s: MemoryWorkflowStore,
+    inst: WorkflowInstance,
+    expected_rev: i64,
+) -> bool {
+    let k = mem_inst_key(inst.project_id, inst.id)
+    let .Some(cur) = s.instances.remove(k) else { return false }
+    if cur.rev != expected_rev {
+        s.instances.insert(move k, move cur)
+        return false
+    }
+    if s.tx_depth > 0u64 {
+        s.instances.insert(k.clone(), inst.clone())
+        s.undo_log.push(.RestoreInstance { key: move k, prev: move cur })
+    } else {
+        s.instances.insert(move k, inst.clone())
+    }
+    true
+}
+
+priv fn matches_instance_query(inst: WorkflowInstance, query: ListInstancesQuery) -> bool {
+    if inst.project_id != query.project_id {
+        return false
+    }
+    if query.workflow_id is .Some(wf_id) && inst.workflow_id != wf_id {
+        return false
+    }
+    if query.state is .Some(st) && inst.state != st {
+        return false
+    }
+    if query.cursor_updated_at is .Some(cur_at) {
+        if inst.updated_at > cur_at {
+            return false
+        }
+        if inst.updated_at == cur_at {
+            match query.cursor_id {
+                .Some(cid) => {
+                    if std.text.cmp(inst.id, cid) != .Greater {
+                        return false
+                    }
+                },
+                .None => return false,
+            }
+        }
+    }
+    true
+}
+
+priv fn cmp_instance_desc(a: WorkflowInstance, b: WorkflowInstance) -> Ordering {
+    if b.updated_at != a.updated_at {
+        return b.updated_at.cmp(a.updated_at)
+    }
+    std.text.cmp(a.id, b.id)
+}
+
+pub fn MemoryWorkflowStore.list_instances(
+    s: MemoryWorkflowStore,
+    query: ListInstancesQuery,
+) -> Vec<WorkflowInstance> {
+    let lim = clamp_limit(query.limit, 50u64, 500u64)
+    let rows: Vec<WorkflowInstance> = []
+    for inst in s.instances.values_view() {
+        if matches_instance_query(inst, query) {
+            rows.push(inst.clone())
+        }
+    }
+    rows.sort_by { (a: WorkflowInstance, b: WorkflowInstance) -> Ordering => cmp_instance_desc(a, b) }
+    if rows.len() > lim {
+        rows.truncate(lim)
+    }
+    rows
+}
+
+priv fn cmp_overdue_asc(a: WorkflowInstance, b: WorkflowInstance) -> Ordering {
+    let da = a.due_at ?? 0i64
+    let db = b.due_at ?? 0i64
+    if da != db {
+        return da.cmp(db)
+    }
+    std.text.cmp(a.id, b.id)
+}
+
+pub fn MemoryWorkflowStore.list_overdue(
+    s: MemoryWorkflowStore,
+    project_id: str,
+    workflow_id: str,
+    now_ms: i64,
+    limit: u64,
+) -> Vec<WorkflowInstance> {
+    let lim = clamp_limit(limit, 50u64, 500u64)
+    let rows: Vec<WorkflowInstance> = []
+    for inst in s.instances.values_view() {
+        if inst.project_id == project_id && inst.workflow_id == workflow_id {
+            if inst.due_at is .Some(d) && d <= now_ms {
+                rows.push(inst.clone())
+            }
+        }
+    }
+    rows.sort_by { (a: WorkflowInstance, b: WorkflowInstance) -> Ordering => cmp_overdue_asc(a, b) }
+    if rows.len() > lim {
+        rows.truncate(lim)
+    }
+    rows
+}
+
+pub fn MemoryWorkflowStore.count_by_state(
+    s: MemoryWorkflowStore,
+    project_id: str,
+    workflow_id: Option<str>,
+) -> Map<str, u64> {
+    let counts: Map<str, u64> = Map.new()
+    for inst in s.instances.values_view() {
+        if inst.project_id != project_id {
+            continue
+        }
+        if workflow_id is .Some(wf_id) && inst.workflow_id != wf_id {
+            continue
+        }
+        let prev = counts.lookup(inst.state) ?? 0u64
+        counts.insert(inst.state.clone(), prev + 1u64)
+    }
+    counts
+}
+
+pub fn MemoryWorkflowStore.append_event(
+    mut s: MemoryWorkflowStore,
+    event: WorkflowEvent,
+) {
+    let k = mem_inst_key(event.project_id, event.instance_id)
+    if s.events.remove(k) is .Some(list) {
+        let updated = move list
+        updated.push(event.clone())
+        if s.tx_depth > 0u64 {
+            s.events.insert(k.clone(), move updated)
+            s.undo_log.push(.PopEvent { key: move k })
+        } else {
+            s.events.insert(move k, move updated)
+        }
+    } else {
+        let fresh: Vec<WorkflowEvent> = [event.clone()]
+        if s.tx_depth > 0u64 {
+            s.events.insert(k.clone(), move fresh)
+            s.undo_log.push(.DeleteEventList { key: move k })
+        } else {
+            s.events.insert(move k, move fresh)
+        }
+    }
+}
+
+pub fn MemoryWorkflowStore.get_event(
+    s: MemoryWorkflowStore,
+    project_id: str,
+    instance_id: str,
+    seq: i64,
+) -> Option<WorkflowEvent> {
+    let .Some(list) = s.events.get_view(mem_inst_key(project_id, instance_id)) else {
+        return .None
+    }
+    if seq >= 1i64 {
+        let idx = (seq - 1i64).to_u64()
+        if idx < list.len() && list[idx].seq == seq {
+            return .Some(list[idx].clone())
+        }
+    }
+    for e in list.view_of() {
+        if e.seq == seq {
+            return .Some(e.clone())
+        }
+    }
+    .None
+}
+
+pub fn MemoryWorkflowStore.list_events(
+    s: MemoryWorkflowStore,
+    query: ListEventsQuery,
+) -> Vec<WorkflowEvent> {
+    let lim = clamp_limit(query.limit, 100u64, 1000u64)
+    let .Some(list) = s.events.get_view(mem_inst_key(query.project_id, query.instance_id)) else {
+        return []
+    }
+    let out: Vec<WorkflowEvent> = []
+    for e in list.view_of() {
+        if query.after_seq is .Some(after) && e.seq <= after {
+            continue
+        }
+        out.push(e.clone())
+        if out.len() >= lim {
+            break
+        }
+    }
+    out
+}
+
+pub fn MemoryWorkflowStore.get_idempotency(
+    s: MemoryWorkflowStore,
+    project_id: str,
+    instance_id: str,
+    idempotency_key: str,
+) -> Option<StoredIdempotency> {
+    s.idempotency.lookup(mem_idem_key(project_id, instance_id, idempotency_key))
+}
+
+pub fn MemoryWorkflowStore.save_idempotency(
+    mut s: MemoryWorkflowStore,
+    project_id: str,
+    instance_id: str,
+    idempotency_key: str,
+    result: StoredIdempotency,
+) {
+    let k = mem_idem_key(project_id, instance_id, idempotency_key)
+    if s.tx_depth > 0u64 {
+        let prev = s.idempotency.remove(k)
+        s.idempotency.insert(k.clone(), result.clone())
+        match prev {
+            .Some(old) => s.undo_log.push(.RestoreIdem { key: move k, prev: move old }),
+            .None => s.undo_log.push(.DeleteIdem { key: move k }),
+        }
+    } else {
+        s.idempotency.insert(move k, result.clone())
+    }
+}
+
+pub fn MemoryWorkflowStore.save_idempotency_if_absent(
+    mut s: MemoryWorkflowStore,
+    project_id: str,
+    instance_id: str,
+    idempotency_key: str,
+    result: StoredIdempotency,
+) -> bool {
+    let k = mem_idem_key(project_id, instance_id, idempotency_key)
+    if s.idempotency.contains(k) {
+        return false
+    }
+    if s.tx_depth > 0u64 {
+        s.idempotency.insert(k.clone(), result.clone())
+        s.undo_log.push(.DeleteIdem { key: move k })
+    } else {
+        s.idempotency.insert(move k, result.clone())
+    }
+    true
+}
+
+priv fn write_outbox_one(mut s: MemoryWorkflowStore, item: WorkflowOutboxItem) {
+    let k = mem_inst_key(item.project_id, item.id)
+    if s.tx_depth > 0u64 {
+        let prev = s.outbox.remove(k)
+        s.outbox.insert(k.clone(), item.clone())
+        match prev {
+            .Some(old) => s.undo_log.push(.RestoreOutbox { key: move k, prev: move old }),
+            .None => s.undo_log.push(.DeleteOutbox { key: move k }),
+        }
+    } else {
+        s.outbox.insert(move k, item.clone())
+    }
+}
+
+pub fn MemoryWorkflowStore.enqueue_outbox(
+    mut s: MemoryWorkflowStore,
+    items: [WorkflowOutboxItem],
+) {
+    for item in items {
+        write_outbox_one(mut s, item)
+    }
+}
+
+pub fn MemoryWorkflowStore.get_outbox_by_ids(
+    s: MemoryWorkflowStore,
+    project_id: str,
+    ids: [str],
+) -> Vec<WorkflowOutboxItem> {
+    let out: Vec<WorkflowOutboxItem> = []
+    for id in ids {
+        if s.outbox.lookup(mem_inst_key(project_id, id)) is .Some(item) {
+            out.push(move item)
+        }
+    }
+    out
+}
+
+priv fn cmp_due_outbox(a: WorkflowOutboxItem, b: WorkflowOutboxItem) -> Ordering {
+    if a.next_attempt_at != b.next_attempt_at {
+        return a.next_attempt_at.cmp(b.next_attempt_at)
+    }
+    if a.created_at != b.created_at {
+        return a.created_at.cmp(b.created_at)
+    }
+    std.text.cmp(a.id, b.id)
+}
+
+pub fn MemoryWorkflowStore.list_due_outbox(
+    s: MemoryWorkflowStore,
+    project_id: str,
+    now_ms: i64,
+    limit: u64,
+) -> Vec<WorkflowOutboxItem> {
+    let lim = clamp_limit(limit, 50u64, 500u64)
+    let due: Vec<WorkflowOutboxItem> = []
+    for item in s.outbox.values_view() {
+        if item.project_id == project_id && item.status == .Pending && item.next_attempt_at <= now_ms {
+            due.push(item.clone())
+        }
+    }
+    due.sort_by { (a: WorkflowOutboxItem, b: WorkflowOutboxItem) -> Ordering => cmp_due_outbox(a, b) }
+    if due.len() > lim {
+        due.truncate(lim)
+    }
+    due
+}
+
+priv fn cmp_dlq_outbox(a: WorkflowOutboxItem, b: WorkflowOutboxItem) -> Ordering {
+    if b.updated_at != a.updated_at {
+        return b.updated_at.cmp(a.updated_at)
+    }
+    std.text.cmp(a.id, b.id)
+}
+
+pub fn MemoryWorkflowStore.list_dead_letter_outbox(
+    s: MemoryWorkflowStore,
+    project_id: str,
+    limit: u64,
+) -> Vec<WorkflowOutboxItem> {
+    let lim = clamp_limit(limit, 50u64, 500u64)
+    let dead: Vec<WorkflowOutboxItem> = []
+    for item in s.outbox.values_view() {
+        if item.project_id == project_id && item.status == .DeadLetter {
+            dead.push(item.clone())
+        }
+    }
+    dead.sort_by { (a: WorkflowOutboxItem, b: WorkflowOutboxItem) -> Ordering => cmp_dlq_outbox(a, b) }
+    if dead.len() > lim {
+        dead.truncate(lim)
+    }
+    dead
+}
+
+pub fn MemoryWorkflowStore.update_outbox(
+    mut s: MemoryWorkflowStore,
+    item: WorkflowOutboxItem,
+) {
+    write_outbox_one(mut s, item)
+}
+
+pub fn MemoryWorkflowStore.archive_closed_events(
+    mut s: MemoryWorkflowStore,
+    project_id: str,
+    terminal_states: [str],
+    older_than_ms: i64,
+) -> u64 {
+    let term_set: Set<str> = Set.new()
+    for st in terminal_states {
+        term_set.insert(st.clone())
+    }
+    let keys: Vec<str> = []
+    for k in s.instances.keys_view() {
+        keys.push(k.clone())
+    }
+    let removed = 0u64
+    for k in keys {
+        let .Some(inst) = s.instances.lookup(k) else { continue }
+        if inst.project_id != project_id || !term_set.contains(inst.state) || inst.updated_at >= older_than_ms {
+            continue
+        }
+        let ek = mem_inst_key(project_id, inst.id)
+        if s.events.lookup(ek) is .Some(list) && list.len() > 1u64 {
+            removed = removed + (list.len() - 1u64)
+            let last = list[list.len() - 1u64].clone()
+            let kept: Vec<WorkflowEvent> = [move last]
+            if s.tx_depth > 0u64 {
+                s.undo_log.push(.RestoreEventList { key: ek.clone(), prev: list })
+            }
+            s.events.insert(move ek, move kept)
+        }
+    }
+    removed
+}
+
+const RATE_NONE_SLOT: u64 = 18446744073709551615u64
+
+priv struct RateBucketSlot {
+    key: str,
+    timestamps: Vec<i64>,
+    head: u64,
+    prev: u64,
+    next: u64,
+    alive: bool,
+}
+
+pub struct WorkflowRateLimiter {
+    pub window_ms: i64,
+    pub max_requests: u64,
+    pub max_buckets: u64,
+    slots: Vec<RateBucketSlot>,
+    index: Map<str, u64>,
+    lru_head: u64,
+    lru_tail: u64,
+    free_slots: Vec<u64>,
+}
+
+pub fn WorkflowRateLimiter.new(
+    window_ms: i64,
+    max_requests: u64,
+    max_buckets: u64,
+) -> WorkflowRateLimiter fails { WorkflowError } {
+    if window_ms <= 0i64 {
+        fail wf_error(
+            .InvalidInput,
+            400u16,
+            "Invalid rate limiter window_ms",
+            "window_ms must be a positive integer.",
+            "Pass window_ms > 0.",
+        )
+    }
+    if max_requests == 0u64 {
+        fail wf_error(
+            .InvalidInput,
+            400u16,
+            "Invalid rate limiter max_requests",
+            "max_requests must be a positive integer.",
+            "Pass max_requests > 0.",
+        )
+    }
+    let cap = if max_buckets == 0u64 { 2000u64 } else { max_buckets }
+    WorkflowRateLimiter {
+        window_ms,
+        max_requests,
+        max_buckets: cap,
+        slots: [],
+        index: Map.new(),
+        lru_head: RATE_NONE_SLOT,
+        lru_tail: RATE_NONE_SLOT,
+        free_slots: [],
+    }
+}
+
+priv fn rate_lru_unlink(mut rl: WorkflowRateLimiter, idx: u64) {
+    let p = rl.slots[idx].prev
+    let n = rl.slots[idx].next
+    if p == RATE_NONE_SLOT {
+        rl.lru_head = n
+    } else {
+        rl.slots[p].next = n
+    }
+    if n == RATE_NONE_SLOT {
+        rl.lru_tail = p
+    } else {
+        rl.slots[n].prev = p
+    }
+    rl.slots[idx].prev = RATE_NONE_SLOT
+    rl.slots[idx].next = RATE_NONE_SLOT
+}
+
+priv fn rate_lru_push_front(mut rl: WorkflowRateLimiter, idx: u64) {
+    let old_head = rl.lru_head
+    rl.slots[idx].prev = RATE_NONE_SLOT
+    rl.slots[idx].next = old_head
+    if old_head == RATE_NONE_SLOT {
+        rl.lru_tail = idx
+    } else {
+        rl.slots[old_head].prev = idx
+    }
+    rl.lru_head = idx
+}
+
+priv fn rate_lru_touch(mut rl: WorkflowRateLimiter, idx: u64) {
+    if rl.lru_head == idx {
+        return
+    }
+    rate_lru_unlink(mut rl, idx)
+    rate_lru_push_front(mut rl, idx)
+}
+
+priv fn rate_slot_prune(mut rl: WorkflowRateLimiter, idx: u64, cutoff: i64) {
+    let len = rl.slots[idx].timestamps.len()
+    let h = rl.slots[idx].head
+    while h < len && rl.slots[idx].timestamps[h] <= cutoff {
+        h = h + 1u64
+    }
+    if h == len {
+        rl.slots[idx].timestamps.clear()
+        rl.slots[idx].head = 0u64
+        return
+    }
+    rl.slots[idx].head = h
+    if h >= 64u64 && h * 2u64 >= len {
+        let remaining = len - h
+        for i in 0u64..remaining {
+            let v = rl.slots[idx].timestamps[h + i]
+            rl.slots[idx].timestamps[i] = v
+        }
+        rl.slots[idx].timestamps.truncate(remaining)
+        rl.slots[idx].head = 0u64
+    }
+}
+
+priv fn rate_slot_push_ts(mut rl: WorkflowRateLimiter, idx: u64, now_ms: i64) {
+    let len = rl.slots[idx].timestamps.len()
+    let h = rl.slots[idx].head
+    rl.slots[idx].timestamps.push(now_ms)
+    if len > h && now_ms < rl.slots[idx].timestamps[len - 1u64] {
+        let pos = len
+        while pos > h && rl.slots[idx].timestamps[pos - 1u64] > now_ms {
+            let prev_v = rl.slots[idx].timestamps[pos - 1u64]
+            rl.slots[idx].timestamps[pos] = prev_v
+            pos = pos - 1u64
+        }
+        rl.slots[idx].timestamps[pos] = now_ms
+    }
+}
+
+priv fn rate_evict_lru_tail(mut rl: WorkflowRateLimiter) {
+    let victim = rl.lru_tail
+    if victim == RATE_NONE_SLOT {
+        return
+    }
+    rate_lru_unlink(mut rl, victim)
+    let old_key = rl.slots[victim].key.clone()
+    let _ = rl.index.remove(old_key)
+    rl.slots[victim].key = ""
+    if rl.slots[victim].timestamps.len() > 128u64 {
+        rl.slots[victim].timestamps = []
+    } else {
+        rl.slots[victim].timestamps.clear()
+    }
+    rl.slots[victim].head = 0u64
+    rl.slots[victim].alive = false
+    rl.free_slots.push(victim)
+}
+
+priv fn rate_alloc_slot(mut rl: WorkflowRateLimiter, move key: str, now_ms: i64) -> u64 {
+    if rl.index.len() >= rl.max_buckets {
+        rate_evict_lru_tail(mut rl)
+    }
+    let idx = match try rl.free_slots.pop() {
+        .Ok(reused) => {
+            rl.slots[reused].key = key.clone()
+            rl.slots[reused].timestamps.clear()
+            rl.slots[reused].timestamps.push(now_ms)
+            rl.slots[reused].head = 0u64
+            rl.slots[reused].prev = RATE_NONE_SLOT
+            rl.slots[reused].next = RATE_NONE_SLOT
+            rl.slots[reused].alive = true
+            reused
+        },
+        .Err(_) => {
+            let next_idx = rl.slots.len()
+            let ts: Vec<i64> = [now_ms]
+            rl.slots.push(RateBucketSlot {
+                key: key.clone(),
+                timestamps: move ts,
+                head: 0u64,
+                prev: RATE_NONE_SLOT,
+                next: RATE_NONE_SLOT,
+                alive: true,
+            })
+            next_idx
+        },
+    }
+    rl.index.insert(move key, idx)
+    rate_lru_push_front(mut rl, idx)
+    idx
+}
+
+pub fn WorkflowRateLimiter.check(
+    mut rl: WorkflowRateLimiter,
+    project_id: str,
+    bucket_key: str,
+    now_ms: i64,
+) fails { WorkflowError } {
+    assert_valid_timestamp(now_ms)?
+    let key = make_pair_key(project_id, bucket_key)
+    let cutoff = sat_sub_i64(now_ms, rl.window_ms)
+    if rl.index.lookup(key) is .Some(idx) {
+        rate_slot_prune(mut rl, idx, cutoff)
+        let active = rl.slots[idx].timestamps.len() - rl.slots[idx].head
+        if active >= rl.max_requests {
+            fail wf_error(
+                .RateLimited,
+                429u16,
+                "Rate limit exceeded for \"$bucket_key\"",
+                "Max ${rl.max_requests} transitions per ${rl.window_ms}ms.",
+                "Retry after the window clears.",
+            )
+        }
+        rate_slot_push_ts(mut rl, idx, now_ms)
+        rate_lru_touch(mut rl, idx)
+        return
+    }
+    let _ = rate_alloc_slot(mut rl, move key, now_ms)
+}

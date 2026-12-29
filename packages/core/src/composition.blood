@@ -1,0 +1,30 @@
+namespace bloodflows.core
+
+pub struct SubWorkflowSpawnSpec {
+    pub workflow_id: str,
+    pub success_state: str,
+    pub failure_state: str = "",
+    pub compensation: str = "",
+    pub metadata: Map<str,str> = Map.new(),
+}
+
+pub struct WorkflowBatch {
+    pub id: str,
+    pub on_success: str,
+    pub on_failure: str,
+    pub children: Vec<SubWorkflowSpawnSpec>,
+}
+
+pub fn batch_fingerprint(batch: WorkflowBatch) -> str {
+    let buf = std.bytes.Bytes.with_capacity(256u64)
+    push_len_bytes(mut buf, batch.on_success)
+    push_len_bytes(mut buf, batch.on_failure)
+    for child in batch.children {
+        push_len_bytes(mut buf,child.workflow_id)
+        push_len_bytes(mut buf,child.success_state)
+        push_len_bytes(mut buf,child.failure_state)
+        push_len_bytes(mut buf,child.compensation)
+        push_len_bytes(mut buf,canonical_map_json(child.metadata))
+    }
+    std.enc.hex_32(std.crypto.sha256(buf.view_of()))
+}

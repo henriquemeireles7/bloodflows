@@ -1,0 +1,112 @@
+namespace bloodflows.core
+
+priv fn graph_spec() -> WorkflowSpec {
+    WorkflowSpec {
+        num: 92u64,
+        id: "pay \"out\"",
+        name: "Graph Export",
+        category: .MoneyCommerce,
+        maturity: .Blueprint,
+        risk_family: .Standard,
+        summary: "States with punctuation, keywords and a collision for diagram export tests.",
+        states: ["draft", "end", "a.b", "a:b", "paid"],
+        initial_state: "draft",
+        terminal_states: ["paid"],
+        approval_terminal_states: [],
+        roles: ["worker", "finance", "system"],
+        transitions: [
+            WorkflowTransitionSpec { from: "draft", action: "submit", to: "end", allowed_roles: ["worker"] },
+            WorkflowTransitionSpec {
+                from: "end",
+                action: "approve",
+                to: "a.b",
+                allowed_roles: ["finance"],
+                forbid_same_actor_as: ["submit"],
+                requires_money_approval: true,
+            },
+            WorkflowTransitionSpec { from: "a.b", action: "expire", to: "a:b", allowed_roles: ["system"], by_clock: true },
+            WorkflowTransitionSpec { from: "a:b", action: "pay", to: "paid", allowed_roles: ["finance"] },
+        ],
+        deadlines: [],
+        policy: WorkflowPolicy { allow_cycles: false, freeze_on_payment_hold: true },
+    }
+}
+
+test "format names parse and unknown names are rejected" {
+    assert parse_graph_format("mermaid") is .Some(.Mermaid)
+    assert parse_graph_format("dot") is .Some(.Dot)
+    assert parse_graph_format("svg") is .None
+    assert parse_graph_format("Mermaid") is .None
+}
+
+test "mermaid export gives safe unique ids, labels and marks" {
+    let want = lines([
+        "stateDiagram-v2",
+        "    state \"end\" as end_",
+        "    state \"a.b\" as a_b",
+        "    state \"a:b\" as a_b_3",
+        "    [*] --> draft",
+        "    draft --> end_ : submit",
+        "    end_ --> a_b : approve [money, SoD]",
+        "    a_b --> a_b_3 : expire [clock]",
+        "    a_b_3 --> paid : pay",
+        "    paid --> [*]",
+    ])
+    assert export_workflow_graph(graph_spec(), .Mermaid) == want
+}
+
+test "dot export quotes names and styles money and clock edges" {
+    let want = lines([
+        "digraph \"pay \\\"out\\\"\" {",
+        "    rankdir=LR;",
+        "    node [shape=box, style=rounded];",
+        "    \"__start\" [shape=point, label=\"\"];",
+        "    \"__start\" -> \"draft\";",
+        "    \"paid\" [shape=doubleoctagon];",
+        "    \"draft\" -> \"end\" [label=\"submit\"];",
+        "    \"end\" -> \"a.b\" [label=\"approve [money, SoD]\", color=red, penwidth=2];",
+        "    \"a.b\" -> \"a:b\" [label=\"expire [clock]\", style=dashed];",
+        "    \"a:b\" -> \"paid\" [label=\"pay\"];",
+        "}",
+    ])
+    assert export_workflow_graph(graph_spec(), .Dot) == want
+}
+
+test "dot quoting escapes backslashes before quotes" {
+    let out = ""
+    push_dot_quoted(mut out, "a\\\"b")
+    assert out == "\"a\\\\\\\"b\""
+    let plain = ""
+    push_dot_quoted(mut plain, "a.b")
+    assert plain == "\"a.b\""
+}
+
+priv fn lines(parts: [str]) -> str {
+    let out = ""
+    for p in parts { out.push("$p\n") }
+    out
+}
+
+test "a numbered suffix never reuses an id an earlier state already holds" {
+    let ids = mermaid_ids(["a_b_2", "a.b", "a:b"])
+    assert (ids.get("a_b_2") ?? "") == "a_b_2"
+    assert (ids.get("a.b") ?? "") == "a_b"
+    assert (ids.get("a:b") ?? "") == "a_b_3"
+}
+
+test "plain blueprint states keep their names as mermaid ids" {
+    let out = export_workflow_graph(bloodflows_plain_spec(), .Mermaid)
+    assert !out.contains(" as ")
+    assert out.contains("    [*] --> open\n")
+    assert out.contains("    open --> done : finish\n")
+    assert out.contains("    done --> [*]\n")
+}
+
+priv fn bloodflows_plain_spec() -> WorkflowSpec {
+    let spec = graph_spec()
+    spec.states = ["open", "done"]
+    spec.initial_state = "open"
+    spec.terminal_states = ["done"]
+    spec.transitions = [WorkflowTransitionSpec { from: "open", action: "finish", to: "done", allowed_roles: ["worker"] }]
+    spec
+}

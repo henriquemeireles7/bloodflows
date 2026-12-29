@@ -1,0 +1,128 @@
+namespace bloodflows.cli
+
+priv fn seeded_billing_row(
+    compiled: bloodflows.core.CompiledWorkflow, mut store: bloodflows.adapters.SqliteWorkflowStore, id: str, role: str,
+) needs { std.sys.Fs, std.sys.Clock } fails { bloodflows.core.WorkflowError } {
+    let _ = bloodflows.adapters.sqlite_create_workflow_instance(compiled, mut store, bloodflows.core.CreateInstanceRequest {
+        id: id.clone(), project_id: "storage-test", actor_id: "owner", actor_role: role.clone(),
+        now_ms: 100i64, idempotency_key: "create",
+    })?
+}
+
+priv fn fixture_step(
+    c: bloodflows.core.CompiledWorkflow, mut store: bloodflows.adapters.SqliteWorkflowStore,
+    action: str, role: str, rev: i64,
+) needs { std.sys.Fs, std.sys.Clock } fails { bloodflows.core.WorkflowError } {
+    let _ = bloodflows.adapters.sqlite_transition_workflow(c, mut store, bloodflows.core.TransitionRequest {
+        instance_id: "source", project_id: "storage-test", actor_id: "who-$role", actor_role: role.clone(),
+        action: action.clone(), expected_rev: rev, expected_version: .Some(1i64), now_ms: rev + 100i64,
+        idempotency_key: "transition-$rev", money_approved: role == "founder",
+    })?
+}
+
+test "linked billing trial, three dunning attempts, hold, dispute, refund and recovery" {
+    provide { std.sys.Host } {
+        let .Ok(clock) = try billing_fixture() else { assert false; return }
+        let .Ok(outcome) = try clock.run_90_days() else { assert false; return }
+        assert outcome.retries == 3i64
+        assert outcome.test_effects > 0u64 && outcome.events.len() > 20u64
+        assert outcome.elapsed_ms == 7776000000i64
+        assert run_cli(["bench-billing"]).exit_code == 0u8
+    }
+}
+
+test "client delivery fork starts from review without copying side effects or changing the source" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bf-fork")?
+        let path = std.path.join(dir.path(), "domain.db")
+        defer std.test.TempDir.close_quiet(move dir)
+        let .Ok(c) = try bloodflows.core.compile_workflow(bloodflows.blueprints.client_delivery_workflow()) else { assert false; return }
+        {
+            let .Ok(store) = move try bloodflows.adapters.SqliteWorkflowStore.open_wal(path) else { assert false; return }
+            defer bloodflows.adapters.SqliteWorkflowStore.close(move store)
+            assert (try seeded_billing_row(c, mut store, "source", "team")).is_ok()
+            assert (try fixture_step(c, mut store, "mark_milestone_ready", "team", 1i64)).is_ok()
+            assert (try fixture_step(c, mut store, "send_for_review", "team", 2i64)).is_ok()
+            assert (try fixture_step(c, mut store, "request_revision", "client", 3i64)).is_ok()
+            assert (try fixture_step(c, mut store, "deliver_revision", "team", 4i64)).is_ok()
+        }
+        let args: Vec<str> = ["fork", "client_delivery", path.clone(), "storage-test", "source", "3", "5", "cd-42-fork1", "operator", "fork-1", "110", "--sandbox"]
+        let out = run_cli(args.view_of())
+        assert out.exit_code == 0u8 && out.stdout.contains("client_review")
+        assert run_cli(args.view_of()).stdout.contains("replayed=true")
+        let .Ok(store) = move try bloodflows.adapters.SqliteWorkflowStore.open_wal(path) else { assert false; return }
+        defer bloodflows.adapters.SqliteWorkflowStore.close(move store)
+        let .Ok(.Some(source)) = try store.get_instance("storage-test", "source") else { assert false; return }
+        let .Ok(.Some(branch)) = try store.get_instance("storage-test", "cd-42-fork1") else { assert false; return }
+        assert source.rev == 5i64 && source.version == 2i64
+        assert branch.rev == 1i64 && branch.version == 1i64 && branch.is_test_mode
+        assert branch.forked_from_id == .Some("source") && branch.forked_from_seq == .Some(3i64)
+        let .Ok(outbox) = try store.list_due_outbox("storage-test", 111i64, 10u64) else { assert false; return }
+        assert outbox.len() == 2u64
+        let .Ok(log) = try store.list_events(bloodflows.core.ListEventsQuery { project_id: "storage-test", instance_id: branch.id.clone() }) else { assert false; return }
+        assert (try bloodflows.core.replay_instance_from_events(c, log.view_of(), .None)).is_ok()
+        let rewind = bloodflows.core.ForkRequest {
+            project_id: "storage-test", actor_id: "human", actor_role: "operator",
+            source_id: branch.id.clone(), new_id: branch.id.clone(), from_seq: 1i64, expected_rev: 1i64,
+            idempotency_key: "rewind-1", now_ms: 115i64, sandbox: true,
+        }
+        assert (try bloodflows.adapters.rewind_test_instance(c, mut store, rewind)).is_ok()
+        let .Ok(.Some(reset)) = try store.get_instance("storage-test", branch.id) else { assert false; return }
+        assert reset.rev == 2i64 && reset.forked_from_id == .Some(branch.id.clone()) && reset.forked_from_seq == .Some(1i64)
+    }
+}
+
+test "recovery refuses live refund forks without independent approval and forbids live rewind" {
+    provide { std.sys.Host } {
+        let .Ok(c) = try bloodflows.core.compile_workflow(bloodflows.blueprints.refund_workflow()) else { assert false; return }
+        let .Ok(store) = move try bloodflows.adapters.SqliteWorkflowStore.open_memory() else { assert false; return }
+        defer bloodflows.adapters.SqliteWorkflowStore.close(move store)
+        assert (try seeded_billing_row(c, mut store, "source", "customer")).is_ok()
+        assert (try fixture_step(c, mut store, "check_eligibility", "support", 1i64)).is_ok()
+        assert (try fixture_step(c, mut store, "approve", "founder", 2i64)).is_ok()
+        let req = bloodflows.core.ForkRequest {
+            project_id: "storage-test", source_id: "source", from_seq: 2i64,
+            expected_rev: 3i64, new_id: "another", actor_id: "human", actor_role: "finance",
+            idempotency_key: "another-key", now_ms: 110i64,
+        }
+        let .Err(e) = try bloodflows.adapters.fork_workflow_instance(c, mut store, req) else { assert false; return }
+        assert e.code == .MoneyGateBlocked && e.status == 403u16
+        req.new_id = "source"
+        let .Err(err) = try bloodflows.adapters.rewind_test_instance(c, mut store, req) else { assert false; return }
+        assert err.code == .TestLiveMismatch
+    }
+}
+
+test "40 stale orders preview read-only and freeze in independent transactions" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bf-bulk")?
+        let path = std.path.join(dir.path(), "domain.db")
+        defer std.test.TempDir.close_quiet(move dir)
+        let .Ok(c) = try bloodflows.core.compile_workflow(bloodflows.blueprints.order_workflow()) else { assert false; return }
+        {
+            let .Ok(store) = move try bloodflows.adapters.SqliteWorkflowStore.open_wal(path) else { assert false; return }
+            defer bloodflows.adapters.SqliteWorkflowStore.close(move store)
+            for i in 0u64..40u64 {
+                assert (try seeded_billing_row(c, mut store, "order-$i", "customer")).is_ok()
+            }
+        }
+        let out = run_cli(["bulk", "order", path.clone(), "storage-test", "created", "200", "--dry-run"])
+        assert out.stdout.contains("matched 40")
+        let .Ok(store) = move try bloodflows.adapters.SqliteWorkflowStore.open_wal(path) else { assert false; return }
+        defer bloodflows.adapters.SqliteWorkflowStore.close(move store)
+        let req = bloodflows.adapters.BulkRequest {
+            operation: .Hold, actor_id: "human", actor_role: "operator",
+            now_ms: 500i64, idempotency_key: "batch",
+            filter: bloodflows.adapters.BulkFilter { project_id: "storage-test", state: "created", updated_before_ms: 200i64 },
+        }
+        let .Ok(preview) = try bloodflows.adapters.run_bulk_workflow_op(c, mut store, req) else { assert false; return }
+        assert preview.matched == 40u64 && preview.applied == 0u64
+        req.dry_run = false
+        let .Ok(report) = try bloodflows.adapters.run_bulk_workflow_op(c, mut store, req) else { assert false; return }
+        assert report.applied == 40u64 && report.failed.is_empty()
+        for i in 0u64..40u64 {
+            let .Ok(.Some(row)) = try store.get_instance("storage-test", "order-$i") else { assert false; return }
+            assert row.held_at == .Some(500i64)
+        }
+    }
+}

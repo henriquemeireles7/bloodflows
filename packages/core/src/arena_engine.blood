@@ -1,0 +1,697 @@
+namespace bloodflows.core
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Fixed-Arena Workflow Engine (BFA1, 64 KB): Init, Settle & Step
+// ---------------------------------------------------------------------------
+
+priv struct SimClock {
+    state_idx: u32,
+    rev: u32,
+    updated_at: u64,
+    due_at: u64,
+    has_due: bool,
+    hops: u32,
+    outbox_hops: u32,
+    hop_overflow: bool,
+    corrupt_state: bool,
+}
+
+priv fn state_deadline_at(catalog: [u8], rec: u64, state_idx: u32, base_ms: u64) -> (bool, u64) {
+    let soff = rec_state_off(catalog, rec, state_idx)
+    let dl_tr = rd(catalog, soff + 2u64)
+    if dl_tr == 255u8 {
+        return (false, 0u64)
+    }
+    let after = rd64(catalog, soff + 4u64)
+    (true, sat_add_u64(base_ms, after))
+}
+
+priv fn simulate_clock(catalog: [u8], rec: u64, arena: [u8], now_ms: u64) -> SimClock {
+    let flags = rd32(arena, HDR_FLAGS)
+    let pflags = rd16(catalog, rec + 5u64)
+    let freeze_held = (pflags & PF_FREEZE_ON_HOLD) != 0u16 && (flags & FLAG_HELD) != 0u32
+    let money_gated = (pflags & PF_MONEY_GATED) != 0u16
+    let sc = rd(catalog, rec + 10u64).to_u32()
+    let tc = rd(catalog, rec + 13u64).to_u32()
+
+    let sim = SimClock {
+        state_idx: rd32(arena, HDR_STATE_IDX),
+        rev: rd32(arena, HDR_REV),
+        updated_at: rd64(arena, HDR_UPDATED_AT_MS),
+        due_at: rd64(arena, HDR_DUE_AT_MS),
+        has_due: (flags & FLAG_HAS_DUE_AT) != 0u32,
+        hops: 0u32,
+        outbox_hops: 0u32,
+        hop_overflow: false,
+        corrupt_state: false,
+    }
+    if sc == 0u32 || sc > 16u32 || sim.state_idx >= sc || sim.rev >= 0xFFFF_FFF0u32 {
+        sim.corrupt_state = true
+        return sim
+    }
+    if freeze_held {
+        return sim
+    }
+    while sim.has_due && now_ms >= sim.due_at {
+        let soff = rec_state_off(catalog, rec, sim.state_idx)
+        let dl_tr = rd(catalog, soff + 2u64).to_u32()
+        if dl_tr == 255u32 || dl_tr >= tc {
+            break
+        }
+        let toff = rec_tr_off(catalog, rec, dl_tr)
+        let tf = rd(catalog, toff + 4u64)
+        if (tf & TF_BY_CLOCK) == 0u8 || (money_gated && (tf & TF_REQUIRES_MONEY) != 0u8) {
+            break
+        }
+        if sim.hops >= ARENA_MAX_CLOCK_HOPS {
+            sim.hop_overflow = true
+            break
+        }
+        let next_s = rd(catalog, toff + 1u64).to_u32()
+        if next_s >= sc || sim.rev >= 0xFFFF_FFF0u32 {
+            sim.corrupt_state = true
+            break
+        }
+        let due = sim.due_at
+        sim.state_idx = next_s
+        sim.rev = sim.rev + 1u32
+        sim.updated_at = if due > sim.updated_at { due } else { sim.updated_at }
+        let (nd_has, nd_ms) = state_deadline_at(catalog, rec, sim.state_idx, due)
+        sim.has_due = nd_has
+        sim.due_at = nd_ms
+        sim.hops = sim.hops + 1u32
+        if (tf & TF_HAS_OUTBOX) != 0u8 {
+            sim.outbox_hops = sim.outbox_hops + 1u32
+        }
+    }
+    sim
+}
+
+priv fn arena_idem_find(arena: [u8], idem_key: [u8]) -> u32 {
+    let cnt = rd32(arena, HDR_IDEM_COUNT)
+    let lim = if cnt > IDEM_CAP.to_u32() { IDEM_CAP.to_u32() } else { cnt }
+    for i in 0u32..lim {
+        let base = IDEM_OFF + i.to_u64() * IDEM_STRIDE
+        if rd(arena, base + 16u64) != 0u8 {
+            let klen = rd(arena, base + 17u64).to_u64()
+            if klen <= 110u64 && slice_eq(arena, base + 18u64, klen, idem_key, 0u64, idem_key.len) {
+                return i
+            }
+        }
+    }
+    255u32
+}
+
+priv fn arena_idem_save(mut arena: [u8], req_hash: u64, event_seq: u32, rev: u32, idem_key: [u8]) {
+    let cnt = rd32(arena, HDR_IDEM_COUNT)
+    if cnt >= IDEM_CAP.to_u32() {
+        return
+    }
+    let base = IDEM_OFF + cnt.to_u64() * IDEM_STRIDE
+    wr64(mut arena, base, req_hash)
+    wr32(mut arena, base + 8u64, event_seq)
+    wr32(mut arena, base + 12u64, rev)
+    wr(mut arena, base + 16u64, 1u8)
+    let n = utf8_safe_cap(idem_key, 0u64, idem_key.len, 110u64)
+    wr(mut arena, base + 17u64, n.to_u8())
+    copy_bytes(mut arena, base + 18u64, idem_key, 0u64, n)
+    wr32(mut arena, HDR_IDEM_COUNT, cnt + 1u32)
+}
+
+priv fn arena_begin_event_slot(
+    mut arena: [u8],
+    seq: u32,
+    rev: u32,
+    version: u32,
+    from_state: u8,
+    to_state: u8,
+    action_idx: u8,
+    ev_flags: u8,
+    at_ms: u64,
+) -> u64 {
+    let cnt = rd32(arena, HDR_EVENT_COUNT)
+    if cnt >= EVENTS_CAP.to_u32() {
+        return 0u64
+    }
+    let base = EVENTS_OFF + cnt.to_u64() * EVENTS_STRIDE
+    wr32(mut arena, base, seq)
+    wr32(mut arena, base + 4u64, rev)
+    wr32(mut arena, base + 8u64, version)
+    wr(mut arena, base + 12u64, from_state)
+    wr(mut arena, base + 13u64, to_state)
+    wr(mut arena, base + 14u64, action_idx)
+    wr(mut arena, base + 15u64, ev_flags)
+    wr64(mut arena, base + 16u64, at_ms)
+    wr32(mut arena, HDR_EVENT_COUNT, cnt + 1u32)
+    base
+}
+
+priv fn arena_append_event(
+    mut arena: [u8],
+    seq: u32,
+    rev: u32,
+    version: u32,
+    from_state: u8,
+    to_state: u8,
+    action_idx: u8,
+    ev_flags: u8,
+    at_ms: u64,
+    actor_id: [u8],
+    idem_key: [u8],
+    note: [u8],
+    note_off: u64,
+    note_len: u64,
+) {
+    let base = arena_begin_event_slot(mut arena, seq, rev, version, from_state, to_state, action_idx, ev_flags, at_ms)
+    if base == 0u64 {
+        return
+    }
+    write_len_prefixed_range(mut arena, base + 24u64, 31u64, actor_id, 0u64, actor_id.len)
+    write_len_prefixed_range(mut arena, base + 56u64, 31u64, idem_key, 0u64, idem_key.len)
+    write_len_prefixed_range(mut arena, base + 88u64, 39u64, note, note_off, note_len)
+}
+
+priv fn arena_append_clock_event(
+    mut arena: [u8],
+    seq: u32,
+    rev: u32,
+    version: u32,
+    from_state: u8,
+    to_state: u8,
+    action_idx: u8,
+    ev_flags: u8,
+    at_ms: u64,
+) {
+    let base = arena_begin_event_slot(mut arena, seq, rev, version, from_state, to_state, action_idx, ev_flags, at_ms)
+    if base == 0u64 {
+        return
+    }
+    write_len_prefixed_str(mut arena, base + 24u64, 31u64, "system:clock")
+    write_len_prefixed_str(mut arena, base + 56u64, 31u64, "clock")
+    wr(mut arena, base + 88u64, 0u8)
+}
+
+priv fn arena_append_outbox(
+    catalog: [u8],
+    rec: u64,
+    mut arena: [u8],
+    tr_off: u64,
+    event_seq: u32,
+    at_ms: u64,
+) {
+    let tf = rd(catalog, tr_off + 4u64)
+    if (tf & TF_HAS_OUTBOX) == 0u8 {
+        return
+    }
+    let cnt = rd32(arena, HDR_OUTBOX_COUNT)
+    if cnt >= OUTBOX_CAP.to_u32() {
+        return
+    }
+    let base = OUTBOX_OFF + cnt.to_u64() * OUTBOX_STRIDE
+    let is_test = (rd32(arena, HDR_FLAGS) & FLAG_TEST_MODE) != 0u32
+    let is_live = (tf & TF_OUTBOX_LIVE) != 0u8
+    let ob_flags: u8 = (if is_test { 1u8 } else { 0u8 }) | (if is_live { 2u8 } else { 0u8 })
+    wr32(mut arena, base, event_seq)
+    wr(mut arena, base + 4u64, rd(catalog, tr_off + 5u64))
+    wr(mut arena, base + 5u64, 0u8)
+    wr(mut arena, base + 6u64, ob_flags)
+    wr(mut arena, base + 7u64, 0u8)
+    wr64(mut arena, base + 8u64, at_ms)
+    wr64(mut arena, base + 16u64, at_ms)
+    let topic_rel = rd16(catalog, tr_off + 8u64).to_u64()
+    if topic_rel > 0u64 {
+        let toff = rec + topic_rel
+        let tlen = rd(catalog, toff).to_u64()
+        write_len_prefixed_range(mut arena, base + 24u64, 63u64, catalog, toff + 1u64, tlen)
+    } else {
+        wr(mut arena, base + 24u64, 0u8)
+    }
+    wr(mut arena, base + 88u64, 0u8)
+    wr32(mut arena, HDR_OUTBOX_COUNT, cnt + 1u32)
+}
+
+priv fn arena_update_state_flags(catalog: [u8], rec: u64, mut arena: [u8], state_idx: u32, has_due: bool, due_at: u64) {
+    let tmask = rd16(catalog, rec + 14u64)
+    let amask = rd16(catalog, rec + 16u64)
+    let bit = 1u16 << state_idx.to_u16()
+    let f = rd32(arena, HDR_FLAGS)
+    let clear_mask = 0xFFFF_FFFFu32 ^ (FLAG_TERMINAL | FLAG_APPROVAL_TERMINAL | FLAG_HAS_DUE_AT)
+    f = f & clear_mask
+    if (tmask & bit) != 0u16 { f = f | FLAG_TERMINAL }
+    if (amask & bit) != 0u16 { f = f | FLAG_APPROVAL_TERMINAL }
+    if has_due { f = f | FLAG_HAS_DUE_AT }
+    wr32(mut arena, HDR_FLAGS, f)
+    wr32(mut arena, HDR_STATE_IDX, state_idx)
+    wr64(mut arena, HDR_DUE_AT_MS, due_at)
+}
+
+priv fn arena_commit_clock_hops(catalog: [u8], rec: u64, mut arena: [u8], hops: u32) {
+    let sys_role = find_system_role_idx(catalog, rec)
+    for _ in 0u32..hops {
+        let cur_s = rd32(arena, HDR_STATE_IDX)
+        let cur_rev = rd32(arena, HDR_REV)
+        let cur_ver = rd32(arena, HDR_VERSION)
+        let due = rd64(arena, HDR_DUE_AT_MS)
+        let prev_upd = rd64(arena, HDR_UPDATED_AT_MS)
+        let soff = rec_state_off(catalog, rec, cur_s)
+        let dl_tr = rd(catalog, soff + 2u64).to_u32()
+        let toff = rec_tr_off(catalog, rec, dl_tr)
+        let next_s = rd(catalog, toff + 1u64).to_u32()
+        let act_idx = rd(catalog, toff + 2u64)
+        let next_rev = cur_rev + 1u32
+        let settled_at = if due > prev_upd { due } else { prev_upd }
+        let (nd_has, nd_ms) = state_deadline_at(catalog, rec, next_s, due)
+
+        arena_update_state_flags(catalog, rec, mut arena, next_s, nd_has, nd_ms)
+        wr32(mut arena, HDR_REV, next_rev)
+        wr64(mut arena, HDR_UPDATED_AT_MS, settled_at)
+        wr32(mut arena, HDR_STEP_COUNT, rd32(arena, HDR_STEP_COUNT) + 1u32)
+
+        let ev_flags: u8 = 1u8 | ((sys_role & 63u32).to_u8() << 2u8)
+        arena_append_clock_event(mut arena, next_rev, next_rev, cur_ver, cur_s.to_u8(), next_s.to_u8(), act_idx, ev_flags, due)
+        arena_append_outbox(catalog, rec, mut arena, toff, next_rev, due)
+    }
+    wr32(mut arena, HDR_LAST_SETTLED_COUNT, hops)
+}
+
+priv fn arena_matches_identity(arena: [u8], project_id: [u8], instance_id: [u8]) -> bool {
+    let plen = rd(arena, ID_PROJECT_OFF).to_u64()
+    let ilen = rd(arena, ID_INSTANCE_OFF).to_u64()
+    if plen > 63u64 || ilen > 63u64 {
+        return false
+    }
+    slice_eq(arena, ID_PROJECT_OFF + 1u64, plen, project_id, 0u64, project_id.len)
+        && slice_eq(arena, ID_INSTANCE_OFF + 1u64, ilen, instance_id, 0u64, instance_id.len)
+}
+
+priv fn arena_check_replay(mut arena: [u8], idem_key: [u8], req_hash: u64) -> u32 {
+    let idx = arena_idem_find(arena, idem_key)
+    if idx == 255u32 {
+        return 255u32
+    }
+    let stored_hash = rd64(arena, IDEM_OFF + idx.to_u64() * IDEM_STRIDE)
+    if stored_hash != req_hash {
+        return arena_set_error(mut arena, ERR_IDEMPOTENCY_CONFLICT, 409u32, "Idempotency key already used for a different request")
+    }
+    let f = rd32(arena, HDR_FLAGS)
+    wr32(mut arena, HDR_FLAGS, f | FLAG_LAST_REPLAYED)
+    wr32(mut arena, HDR_LAST_SETTLED_COUNT, 0u32)
+    arena_clear_error(mut arena)
+    ERR_OK
+}
+
+priv fn arena_validate_common_ids(
+    mut arena: [u8],
+    project_id: [u8],
+    instance_id: [u8],
+    actor_id: [u8],
+    idem_key: [u8],
+) -> u32 {
+    if !arena_valid_project_id(project_id) {
+        return arena_set_error(mut arena, ERR_INVALID_INPUT, 400u32, "Invalid project_id")
+    }
+    if !arena_valid_identifier(instance_id, 63u64) {
+        return arena_set_error(mut arena, ERR_INVALID_INPUT, 400u32, "Invalid instance_id")
+    }
+    if !arena_valid_identifier(actor_id, 63u64) {
+        return arena_set_error(mut arena, ERR_INVALID_INPUT, 400u32, "Invalid actor_id")
+    }
+    if !arena_valid_identifier(idem_key, 110u64) {
+        return arena_set_error(mut arena, ERR_INVALID_INPUT, 400u32, "Invalid idempotency_key")
+    }
+    ERR_OK
+}
+
+priv fn arena_validate_note_slice(mut arena: [u8], note: [u8]) -> (u32, u64, u64) {
+    let (off, len) = trim_slice_bounds(note)
+    if len == 0u64 {
+        return (ERR_OK, 0u64, 0u64)
+    }
+    if len > MAX_NOTE_LENGTH {
+        let code = arena_set_error(mut arena, ERR_INVALID_INPUT, 422u32, "Note exceeds maximum length")
+        return (code, 0u64, 0u64)
+    }
+    let trimmed = note[off..(off + len)]
+    if !arena_is_valid_utf8(trimmed) {
+        let code = arena_set_error(mut arena, ERR_INVALID_INPUT, 422u32, "Note contains invalid UTF-8")
+        return (code, 0u64, 0u64)
+    }
+    if arena_contains_pii_or_secret(trimmed) {
+        let code = arena_set_error(mut arena, ERR_PII_OR_SECRET, 422u32, "Note contains secret or raw PII pattern")
+        return (code, 0u64, 0u64)
+    }
+    (ERR_OK, off, len)
+}
+
+pub fn arena_init(
+    catalog: [u8],
+    mut arena: [u8],
+    wf_idx: u32,
+    project_id: [u8],
+    instance_id: [u8],
+    actor_id: [u8],
+    role_idx: u32,
+    idem_key: [u8],
+    now_ms: u64,
+    test_mode: u32,
+    note: [u8],
+) -> u32 {
+    if arena.len < ARENA_SIZE {
+        return ERR_STORAGE_ERROR
+    }
+    let rec = catalog_wf_off(catalog, wf_idx)
+    if rec == 0u64 {
+        return arena_set_error(mut arena, ERR_INVALID_SPEC, 400u32, "Invalid catalog or workflow index")
+    }
+    let id_err = arena_validate_common_ids(mut arena, project_id, instance_id, actor_id, idem_key)
+    if id_err != ERR_OK {
+        return id_err
+    }
+    if role_idx >= rd(catalog, rec + 11u64).to_u32() {
+        return arena_set_error(mut arena, ERR_ROLE_FORBIDDEN, 403u32, "Actor role is not declared on workflow")
+    }
+    let (note_err, note_off, note_len) = arena_validate_note_slice(mut arena, note)
+    if note_err != ERR_OK {
+        return note_err
+    }
+    let req_hash = arena_create_req_hash(wf_idx, project_id, instance_id, actor_id, role_idx, test_mode, note, note_off, note_len)
+
+    if arena_has_magic(arena) && rd32(arena, HDR_REV) >= 1u32 && arena_matches_identity(arena, project_id, instance_id) {
+        if rd32(arena, HDR_WF_IDX) != wf_idx {
+            return arena_set_error(mut arena, ERR_ALREADY_EXISTS, 409u32, "Instance id already exists for another workflow")
+        }
+        let rep = arena_check_replay(mut arena, idem_key, req_hash)
+        if rep != 255u32 {
+            return rep
+        }
+        return arena_set_error(mut arena, ERR_ALREADY_EXISTS, 409u32, "Workflow instance already exists")
+    }
+
+    arena_reset(mut arena)
+    wr(mut arena, 0u64, 66u8)
+    wr(mut arena, 1u64, 70u8)
+    wr(mut arena, 2u64, 65u8)
+    wr(mut arena, 3u64, 49u8)
+
+    let init_s = rd(catalog, rec + 9u64).to_u32()
+    let (has_due, due_ms) = state_deadline_at(catalog, rec, init_s, now_ms)
+    wr32(mut arena, HDR_WF_IDX, wf_idx)
+    wr32(mut arena, HDR_REV, 1u32)
+    wr32(mut arena, HDR_VERSION, 1u32)
+    wr32(mut arena, HDR_FLAGS, if test_mode != 0u32 { FLAG_TEST_MODE } else { 0u32 })
+    arena_update_state_flags(catalog, rec, mut arena, init_s, has_due, due_ms)
+    wr64(mut arena, HDR_NOW_MS, now_ms)
+    wr64(mut arena, HDR_CREATED_AT_MS, now_ms)
+    wr64(mut arena, HDR_UPDATED_AT_MS, now_ms)
+    wr32(mut arena, HDR_STEP_COUNT, 1u32)
+    wr32(mut arena, HDR_ALLOC_COUNT, 0u32)
+
+    write_len_prefixed_range(mut arena, ID_PROJECT_OFF, 63u64, project_id, 0u64, project_id.len)
+    write_len_prefixed_range(mut arena, ID_INSTANCE_OFF, 63u64, instance_id, 0u64, instance_id.len)
+    write_len_prefixed_lower(mut arena, ACTORS_OFF + ACTOR_SLOT_CREATE * ACTORS_STRIDE, 63u64, actor_id)
+    wr32(mut arena, HDR_ACTORS_MASK, 1u32 << 31u32)
+
+    let ev_flags: u8 = (role_idx & 63u32).to_u8() << 2u8
+    arena_append_event(mut arena, 1u32, 1u32, 1u32, 255u8, init_s.to_u8(), ACTION_CREATE, ev_flags, now_ms, actor_id, idem_key, note, note_off, note_len)
+    arena_idem_save(mut arena, req_hash, 1u32, 1u32, idem_key)
+    arena_clear_error(mut arena)
+    ERR_OK
+}
+
+priv fn arena_load_initialized_rec(
+    catalog: [u8],
+    mut arena: [u8],
+    project_id: [u8],
+    instance_id: [u8],
+    actor_id: [u8],
+    idem_key: [u8],
+    expected_rev: u32,
+) -> (u32, u32, u64) {
+    if !arena_has_magic(arena) {
+        return (arena_set_error(mut arena, ERR_NOT_FOUND, 404u32, "Arena is not initialized"), 0u32, 0u64)
+    }
+    let wf_idx = rd32(arena, HDR_WF_IDX)
+    let rec = catalog_wf_off(catalog, wf_idx)
+    if rec == 0u64 {
+        return (arena_set_error(mut arena, ERR_INVALID_SPEC, 400u32, "Invalid catalog or workflow index"), 0u32, 0u64)
+    }
+    let int_err = arena_check_integrity(catalog, rec, mut arena)
+    if int_err != ERR_OK {
+        return (int_err, 0u32, 0u64)
+    }
+    let id_err = arena_validate_common_ids(mut arena, project_id, instance_id, actor_id, idem_key)
+    if id_err != ERR_OK {
+        return (id_err, 0u32, 0u64)
+    }
+    if expected_rev < 1u32 {
+        return (arena_set_error(mut arena, ERR_INVALID_INPUT, 400u32, "expected_rev must be >= 1"), 0u32, 0u64)
+    }
+    (ERR_OK, wf_idx, rec)
+}
+
+priv fn arena_simulate_checked_clock(catalog: [u8], rec: u64, mut arena: [u8], now_ms: u64) -> (u32, SimClock) {
+    let empty_sim = SimClock {
+        state_idx: 0u32,
+        rev: 0u32,
+        updated_at: 0u64,
+        due_at: 0u64,
+        has_due: false,
+        hops: 0u32,
+        outbox_hops: 0u32,
+        hop_overflow: false,
+        corrupt_state: false,
+    }
+    if now_ms < rd64(arena, HDR_UPDATED_AT_MS) {
+        return (arena_set_error(mut arena, ERR_CLOCK_REGRESSION, 409u32, "Timestamp predates updated_at"), empty_sim)
+    }
+    let sim = simulate_clock(catalog, rec, arena, now_ms)
+    if sim.corrupt_state {
+        return (arena_set_error(mut arena, ERR_STORAGE_ERROR, 500u32, "Corrupted arena state or revision"), sim)
+    }
+    if sim.hop_overflow {
+        return (arena_set_error(mut arena, ERR_CLOCK_HOP_LIMIT, 500u32, "Clock settlement exceeded hop limit"), sim)
+    }
+    (ERR_OK, sim)
+}
+
+pub fn arena_settle(catalog: [u8], mut arena: [u8], now_ms: u64) -> u32 {
+    if !arena_has_magic(arena) {
+        return arena_set_error(mut arena, ERR_NOT_FOUND, 404u32, "Arena is not initialized")
+    }
+    let rec = catalog_wf_off(catalog, rd32(arena, HDR_WF_IDX))
+    if rec == 0u64 {
+        return arena_set_error(mut arena, ERR_INVALID_SPEC, 400u32, "Invalid catalog or workflow index")
+    }
+    let int_err = arena_check_integrity(catalog, rec, mut arena)
+    if int_err != ERR_OK {
+        return int_err
+    }
+    let (clk_err, sim) = arena_simulate_checked_clock(catalog, rec, mut arena, now_ms)
+    if clk_err != ERR_OK {
+        return clk_err
+    }
+    let cap_err = arena_check_capacity(mut arena, false, sim.hops, sim.outbox_hops)
+    if cap_err != ERR_OK {
+        return cap_err
+    }
+    arena_begin_commit(mut arena)
+    if sim.hops > 0u32 {
+        arena_commit_clock_hops(catalog, rec, mut arena, sim.hops)
+    }
+    wr64(mut arena, HDR_NOW_MS, now_ms)
+    arena_clear_error(mut arena)
+    ERR_OK
+}
+
+priv fn arena_check_sod(arena: [u8], forbid_mask: u32, actor_id: [u8]) -> bool {
+    if forbid_mask == 0u32 {
+        return true
+    }
+    for slot in 0u32..32u32 {
+        if (forbid_mask & (1u32 << slot)) != 0u32 {
+            let off = ACTORS_OFF + slot.to_u64() * ACTORS_STRIDE
+            let raw = rd(arena, off).to_u64()
+            let slen = if raw > 63u64 { 63u64 } else { raw }
+            if slen > 0u64 && slice_eq_ci(arena, off + 1u64, slen, actor_id, 0u64, actor_id.len) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn arena_check_step_guards(
+    catalog: [u8],
+    rec: u64,
+    mut arena: [u8],
+    tr_off: u64,
+    actor_id: [u8],
+    role_idx: u32,
+    money_approved: u32,
+) -> u32 {
+    let pflags = rd16(catalog, rec + 5u64)
+    let tf = rd(catalog, tr_off + 4u64)
+    let rcount = rd(catalog, rec + 11u64).to_u32()
+    let rmask = rd(catalog, tr_off + 3u64)
+    if is_tr_clock_only(catalog, rec, tr_off) {
+        return arena_set_error(mut arena, ERR_TRANSITION_NOT_ALLOWED, 409u32, "Clock-only transition cannot be triggered manually")
+    }
+    if (pflags & PF_FREEZE_ON_HOLD) != 0u16 && (rd32(arena, HDR_FLAGS) & FLAG_HELD) != 0u32 && (tf & TF_ALLOWED_WHILE_HELD) == 0u8 {
+        return arena_set_error(mut arena, ERR_PAYMENT_HELD, 409u32, "Workflow is frozen by an active payment hold")
+    }
+    if role_idx >= rcount || (rmask & (1u8 << role_idx.to_u8())) == 0u8 {
+        return arena_set_error(mut arena, ERR_ROLE_FORBIDDEN, 403u32, "Role is not authorized for this transition")
+    }
+    if (pflags & PF_MONEY_GATED) != 0u16 && (tf & TF_REQUIRES_MONEY) != 0u8 {
+        if money_approved == 0u32 || role_is_system(catalog, rec, role_idx) {
+            return arena_set_error(mut arena, ERR_MONEY_GATE_BLOCKED, 403u32, "Explicit human money approval required")
+        }
+    }
+    if !arena_guard_matches(catalog, rec, arena, rd16(catalog, tr_off + 10u64)) {
+        return arena_set_error(mut arena, ERR_GUARD_FAILED, 409u32, "Metadata guard failed")
+    }
+    if !arena_check_sod(arena, rd32(catalog, tr_off + 12u64), actor_id) {
+        return arena_set_error(mut arena, ERR_SEPARATION_OF_DUTIES, 403u32, "Separation of duties violated")
+    }
+    let max_rev = rd(catalog, rec + 7u64)
+    if (tf & TF_COUNTS_REVISION) != 0u8 && max_rev != 255u8 && rd32(arena, HDR_REVISIONS_USED) >= max_rev.to_u32() {
+        return arena_set_error(mut arena, ERR_GUARD_FAILED, 409u32, "Revision limit reached")
+    }
+    let max_ret = rd(catalog, rec + 8u64)
+    if (tf & TF_COUNTS_RETRY) != 0u8 && max_ret != 255u8 && rd32(arena, HDR_RETRIES_USED) >= max_ret.to_u32() {
+        return arena_set_error(mut arena, ERR_GUARD_FAILED, 409u32, "Retry limit reached")
+    }
+    ERR_OK
+}
+
+priv fn arena_check_step_locks(
+    catalog: [u8],
+    rec: u64,
+    mut arena: [u8],
+    sim_rev: u32,
+    expected_rev: u32,
+    expected_version: u32,
+) -> u32 {
+    if sim_rev != expected_rev {
+        return arena_set_error(mut arena, ERR_STALE_REVISION, 409u32, "Stale revision")
+    }
+    let cur_ver = rd32(arena, HDR_VERSION)
+    if expected_version >= 1u32 && cur_ver != expected_version {
+        return arena_set_error(mut arena, ERR_STALE_VERSION, 409u32, "Stale version")
+    }
+    let pflags = rd16(catalog, rec + 5u64)
+    if (pflags & PF_REQUIRE_VERSION) != 0u16 && expected_version == 0u32 {
+        return arena_set_error(mut arena, ERR_STALE_VERSION, 409u32, "Missing expected_version")
+    }
+    ERR_OK
+}
+
+priv fn arena_commit_user_step(
+    catalog: [u8],
+    rec: u64,
+    mut arena: [u8],
+    tr_off: u64,
+    action_idx: u32,
+    actor_id: [u8],
+    role_idx: u32,
+    idem_key: [u8],
+    now_ms: u64,
+    money_approved: u32,
+    note: [u8],
+    note_off: u64,
+    note_len: u64,
+    req_hash: u64,
+) {
+    let from_s = rd32(arena, HDR_STATE_IDX)
+    let to_s = rd(catalog, tr_off + 1u64).to_u32()
+    let tf = rd(catalog, tr_off + 4u64)
+    let next_rev = rd32(arena, HDR_REV) + 1u32
+    let next_ver = rd32(arena, HDR_VERSION) + (if (tf & TF_BUMPS_VERSION) != 0u8 { 1u32 } else { 0u32 })
+    let (nd_has, nd_ms) = state_deadline_at(catalog, rec, to_s, now_ms)
+
+    arena_update_state_flags(catalog, rec, mut arena, to_s, nd_has, nd_ms)
+    wr32(mut arena, HDR_REV, next_rev)
+    wr32(mut arena, HDR_VERSION, next_ver)
+    if (tf & TF_COUNTS_REVISION) != 0u8 {
+        wr32(mut arena, HDR_REVISIONS_USED, rd32(arena, HDR_REVISIONS_USED) + 1u32)
+    }
+    if (tf & TF_COUNTS_RETRY) != 0u8 {
+        wr32(mut arena, HDR_RETRIES_USED, rd32(arena, HDR_RETRIES_USED) + 1u32)
+    }
+    wr64(mut arena, HDR_NOW_MS, now_ms)
+    wr64(mut arena, HDR_UPDATED_AT_MS, now_ms)
+    wr32(mut arena, HDR_STEP_COUNT, rd32(arena, HDR_STEP_COUNT) + 1u32)
+    if action_idx < 31u32 {
+        write_len_prefixed_lower(mut arena, ACTORS_OFF + action_idx.to_u64() * ACTORS_STRIDE, 63u64, actor_id)
+        wr32(mut arena, HDR_ACTORS_MASK, rd32(arena, HDR_ACTORS_MASK) | (1u32 << action_idx))
+    }
+    let ev_flags: u8 = (if money_approved != 0u32 { 2u8 } else { 0u8 }) | ((role_idx & 63u32).to_u8() << 2u8)
+    arena_append_event(mut arena, next_rev, next_rev, next_ver, from_s.to_u8(), to_s.to_u8(), action_idx.to_u8(), ev_flags, now_ms, actor_id, idem_key, note, note_off, note_len)
+    arena_append_outbox(catalog, rec, mut arena, tr_off, next_rev, now_ms)
+    arena_idem_save(mut arena, req_hash, next_rev, next_rev, idem_key)
+    arena_clear_error(mut arena)
+}
+
+pub fn arena_step(
+    catalog: [u8],
+    mut arena: [u8],
+    project_id: [u8],
+    instance_id: [u8],
+    action_idx: u32,
+    actor_id: [u8],
+    role_idx: u32,
+    idem_key: [u8],
+    expected_rev: u32,
+    expected_version: u32,
+    now_ms: u64,
+    money_approved: u32,
+    note: [u8],
+) -> u32 {
+    let (load_err, wf_idx, rec) = arena_load_initialized_rec(catalog, mut arena, project_id, instance_id, actor_id, idem_key, expected_rev)
+    if load_err != ERR_OK {
+        return load_err
+    }
+    let (note_err, note_off, note_len) = arena_validate_note_slice(mut arena, note)
+    if note_err != ERR_OK {
+        return note_err
+    }
+    if !arena_matches_identity(arena, project_id, instance_id) {
+        return arena_set_error(mut arena, ERR_NOT_FOUND, 404u32, "Workflow instance not found for project")
+    }
+    let req_hash = arena_step_req_hash(wf_idx, action_idx, actor_id, role_idx, money_approved, expected_version, note, note_off, note_len)
+    let rep = arena_check_replay(mut arena, idem_key, req_hash)
+    if rep != 255u32 {
+        return rep
+    }
+    let (clk_err, sim) = arena_simulate_checked_clock(catalog, rec, mut arena, now_ms)
+    if clk_err != ERR_OK {
+        return clk_err
+    }
+    let lock_err = arena_check_step_locks(catalog, rec, mut arena, sim.rev, expected_rev, expected_version)
+    if lock_err != ERR_OK {
+        return lock_err
+    }
+    let tr_idx = find_transition_idx(catalog, rec, sim.state_idx, action_idx)
+    if tr_idx == 255u32 {
+        return arena_set_error(mut arena, ERR_TRANSITION_NOT_ALLOWED, 409u32, "Action not allowed from current state")
+    }
+    let tr_off = rec_tr_off(catalog, rec, tr_idx)
+    if rd(catalog, tr_off + 1u64).to_u32() >= rd(catalog, rec + 10u64).to_u32() {
+        return arena_set_error(mut arena, ERR_STORAGE_ERROR, 500u32, "Corrupted transition target state")
+    }
+    let g_err = arena_check_step_guards(catalog, rec, mut arena, tr_off, actor_id, role_idx, money_approved)
+    if g_err != ERR_OK {
+        return g_err
+    }
+    let step_ob = if (rd(catalog, tr_off + 4u64) & TF_HAS_OUTBOX) != 0u8 { 1u32 } else { 0u32 }
+    let cap_err = arena_check_capacity(mut arena, true, sim.hops + 1u32, sim.outbox_hops + step_ob)
+    if cap_err != ERR_OK {
+        return cap_err
+    }
+    arena_begin_commit(mut arena)
+    if sim.hops > 0u32 {
+        arena_commit_clock_hops(catalog, rec, mut arena, sim.hops)
+    }
+    arena_commit_user_step(catalog, rec, mut arena, tr_off, action_idx, actor_id, role_idx, idem_key, now_ms, money_approved, note, note_off, note_len, req_hash)
+    ERR_OK
+}

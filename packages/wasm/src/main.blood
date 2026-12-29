@@ -1,0 +1,237 @@
+namespace bloodflows.wasm
+
+priv fn read_arena_len_prefixed(arena: [u8], off: u64, mut dst: [u8]) -> u64 {
+    if arena.len <= off {
+        return 0u64
+    }
+    let raw_len = arena[off].to_u64()
+    let avail = arena.len - off - 1u64
+    let max_len = if dst.len < avail { dst.len } else { avail }
+    let n = if raw_len < max_len { raw_len } else { max_len }
+    for i in 0u64..n {
+        dst[i] = arena[off + 1u64 + i]
+    }
+    n
+}
+
+priv fn read_catalog_role(catalog: [u8], wf_idx: u32, role_idx: u32, mut dst: [u8]) -> u64 {
+    let rec = bloodflows.core.catalog_wf_off(catalog, wf_idx)
+    if rec == 0u64 {
+        return 0u64
+    }
+    let rcount = bloodflows.core.rd(catalog, rec + 11u64).to_u32()
+    if role_idx >= rcount {
+        return 0u64
+    }
+    let roles_off = rec + bloodflows.core.rd16(catalog, rec + 26u64).to_u64()
+    let name_off = rec + bloodflows.core.rd16(catalog, roles_off + role_idx.to_u64() * 2u64).to_u64()
+    if catalog.len <= name_off {
+        return 0u64
+    }
+    let raw_len = catalog[name_off].to_u64()
+    let avail = catalog.len - name_off - 1u64
+    let max_len = if dst.len < avail { dst.len } else { avail }
+    let n = if raw_len < max_len { raw_len } else { max_len }
+    for i in 0u64..n {
+        dst[i] = catalog[name_off + 1u64 + i]
+    }
+    n
+}
+
+pub fn main() {
+    let arena: [u8; 65536] = [0u8; 65536]
+    let out: [u8; 64] = [0u8; 64]
+    let empty: [u8; 1] = [0u8; 1]
+    let _ = bf_arena_size()
+    let _ = bf_catalog_count()
+    let _ = bf_catalog_bytes_len()
+    let _ = bf_catalog_summary_json(mut out)
+    let _ = bf_workflow_spec_json(0u32, mut out)
+    let _ = bf_init(mut arena, 0u32, empty[0u64..0u64], empty[0u64..0u64], empty[0u64..0u64], 0u32, empty[0u64..0u64], 0u64, 1u32)
+    let _ = bf_step(mut arena, 0u32, empty[0u64..0u64], 0u32, empty[0u64..0u64], 1u32, 0u32, 0u64, 0u32, empty[0u64..0u64])
+    let _ = bf_settle(mut arena, 0u64)
+    let _ = bf_hold(mut arena, 1u32, empty[0u64..0u64], 0u32, empty[0u64..0u64], 1u32, 0u64, empty[0u64..0u64])
+    let _ = bf_outbox_deliver(mut arena, 0u32, 1u32, 0u64, empty[0u64..0u64])
+    let _ = bf_formal_verify(mut arena, 0u32)
+    let _ = bf_available_actions_mask(arena, empty[0u64..0u64], 0u32, 0u64)
+    let _ = bf_snapshot_json(arena, mut out)
+    let _ = bf_last_error(arena, mut out)
+    let _ = bf_checksum(arena)
+}
+
+@export("bf_arena_size")
+pub fn bf_arena_size() -> u32 {
+    bloodflows.core.ARENA_SIZE.to_u32()
+}
+
+@export("bf_catalog_count")
+pub fn bf_catalog_count() -> u32 {
+    bloodflows.core.catalog_wf_count(bloodflows.blueprints.PACKED_CATALOG)
+}
+
+@export("bf_catalog_bytes_len")
+pub fn bf_catalog_bytes_len() -> u32 {
+    bloodflows.blueprints.PACKED_CATALOG_LEN.to_u32()
+}
+
+@export("bf_catalog_summary_json")
+pub fn bf_catalog_summary_json(mut out: [u8]) -> u32 {
+    bloodflows.core.arena_catalog_summary_json(bloodflows.blueprints.PACKED_CATALOG, mut out)
+}
+
+@export("bf_workflow_spec_json")
+pub fn bf_workflow_spec_json(wf_idx: u32, mut out: [u8]) -> u32 {
+    bloodflows.core.arena_workflow_spec_json(bloodflows.blueprints.PACKED_CATALOG, wf_idx, mut out)
+}
+
+@export("bf_init")
+pub fn bf_init(
+    mut arena: [u8],
+    wf_idx: u32,
+    project_id: [u8],
+    instance_id: [u8],
+    actor_id: [u8],
+    role_idx: u32,
+    idem_key: [u8],
+    now_ms: u64,
+    is_test_mode: u32,
+) -> u32 {
+    let empty: [u8; 1] = [0u8; 1]
+    bloodflows.core.arena_init(
+        bloodflows.blueprints.PACKED_CATALOG,
+        mut arena,
+        wf_idx,
+        project_id,
+        instance_id,
+        actor_id,
+        role_idx,
+        idem_key,
+        now_ms,
+        is_test_mode,
+        empty[0u64..0u64],
+    )
+}
+
+@export("bf_bind_metadata")
+pub fn bf_bind_metadata(mut arena: [u8], key: [u8], value: [u8]) -> u32 {
+    bloodflows.core.arena_bind_metadata(mut arena, key, value)
+}
+
+@export("bf_step")
+pub fn bf_step(
+    mut arena: [u8],
+    action_idx: u32,
+    actor_id: [u8],
+    role_idx: u32,
+    idem_key: [u8],
+    expected_rev: u32,
+    expected_version: u32,
+    now_ms: u64,
+    money_approved: u32,
+    note: [u8],
+) -> u32 {
+    let proj_buf: [u8; 64] = [0u8; 64]
+    let inst_buf: [u8; 64] = [0u8; 64]
+    let proj_len = read_arena_len_prefixed(arena, bloodflows.core.ID_PROJECT_OFF, mut proj_buf)
+    let inst_len = read_arena_len_prefixed(arena, bloodflows.core.ID_INSTANCE_OFF, mut inst_buf)
+    bloodflows.core.arena_step(
+        bloodflows.blueprints.PACKED_CATALOG,
+        mut arena,
+        proj_buf[0u64..proj_len],
+        inst_buf[0u64..inst_len],
+        action_idx,
+        actor_id,
+        role_idx,
+        idem_key,
+        expected_rev,
+        expected_version,
+        now_ms,
+        money_approved,
+        note,
+    )
+}
+
+@export("bf_settle")
+pub fn bf_settle(mut arena: [u8], now_ms: u64) -> u32 {
+    bloodflows.core.arena_settle(bloodflows.blueprints.PACKED_CATALOG, mut arena, now_ms)
+}
+
+@export("bf_hold")
+pub fn bf_hold(
+    mut arena: [u8],
+    hold: u32,
+    actor_id: [u8],
+    role_idx: u32,
+    idem_key: [u8],
+    expected_rev: u32,
+    now_ms: u64,
+    reason: [u8],
+) -> u32 {
+    let proj_buf: [u8; 64] = [0u8; 64]
+    let inst_buf: [u8; 64] = [0u8; 64]
+    let role_buf: [u8; 64] = [0u8; 64]
+    let proj_len = read_arena_len_prefixed(arena, bloodflows.core.ID_PROJECT_OFF, mut proj_buf)
+    let inst_len = read_arena_len_prefixed(arena, bloodflows.core.ID_INSTANCE_OFF, mut inst_buf)
+    let wf_idx = bloodflows.core.rd32(arena, bloodflows.core.HDR_WF_IDX)
+    let role_len = read_catalog_role(bloodflows.blueprints.PACKED_CATALOG, wf_idx, role_idx, mut role_buf)
+    bloodflows.core.arena_hold(
+        bloodflows.blueprints.PACKED_CATALOG,
+        mut arena,
+        proj_buf[0u64..proj_len],
+        inst_buf[0u64..inst_len],
+        actor_id,
+        role_buf[0u64..role_len],
+        idem_key,
+        expected_rev,
+        hold,
+        reason,
+        now_ms,
+    )
+}
+
+@export("bf_outbox_deliver")
+pub fn bf_outbox_deliver(
+    mut arena: [u8],
+    slot_idx: u32,
+    ok: u32,
+    now_ms: u64,
+    err_msg: [u8],
+) -> u32 {
+    bloodflows.core.arena_outbox_deliver(mut arena, slot_idx, now_ms, ok, err_msg)
+}
+
+@export("bf_formal_verify")
+pub fn bf_formal_verify(mut arena: [u8], wf_idx: u32) -> u32 {
+    bloodflows.core.arena_formal_verify(bloodflows.blueprints.PACKED_CATALOG, mut arena, wf_idx)
+}
+
+@export("bf_available_actions_mask")
+pub fn bf_available_actions_mask(
+    arena: [u8],
+    actor_id: [u8],
+    role_idx: u32,
+    now_ms: u64,
+) -> u32 {
+    bloodflows.core.arena_available_actions_mask(
+        bloodflows.blueprints.PACKED_CATALOG,
+        arena,
+        actor_id,
+        role_idx,
+        now_ms,
+    )
+}
+
+@export("bf_snapshot_json")
+pub fn bf_snapshot_json(arena: [u8], mut out: [u8]) -> u32 {
+    bloodflows.core.arena_snapshot_json(bloodflows.blueprints.PACKED_CATALOG, arena, mut out)
+}
+
+@export("bf_last_error")
+pub fn bf_last_error(arena: [u8], mut out: [u8]) -> u32 {
+    bloodflows.core.arena_last_error(arena, mut out)
+}
+
+@export("bf_checksum")
+pub fn bf_checksum(arena: [u8]) -> u32 {
+    bloodflows.core.arena_checksum(arena)
+}

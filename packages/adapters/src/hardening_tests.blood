@@ -1,0 +1,524 @@
+namespace bloodflows.adapters
+
+test "adapters hardening: P0-1 ui sat_sub, P0-5 cross-workflow sqlite replay, P1-5 atomic DLQ requeue, P1-6 fail-closed mode & cursor" {
+    provide { std.sys.Host } {
+        let spec_a = test_money_approval_spec()
+        let spec_b = bloodflows.core.WorkflowSpec { id: "other_wf", ..spec_a.clone() }
+        let .Ok(ca) = try bloodflows.core.compile_workflow(spec_a) else { assert false; return }
+        let .Ok(cb) = try bloodflows.core.compile_workflow(spec_b) else { assert false; return }
+
+        // P0-1: UI adapter remaining_ms does not overflow on extreme due_at / now_ms
+        let extreme_inst = bloodflows.core.WorkflowInstance {
+            id: "ex-1",
+            project_id: "proj-ui",
+            workflow_id: "payout_approval",
+            state: "in_review",
+            rev: 2i64,
+            version: 2i64,
+            revisions_used: 0i64,
+            retries_used: 0i64,
+            due_at: .Some(std.i64.MAX),
+            held_at: .None,
+            hold_reason: .None,
+            is_test_mode: false,
+            actors_by_action: Map.new(),
+            metadata: Map.new(),
+            created_at: 0i64,
+            updated_at: 0i64,
+        }
+        let panel = to_approval_panel_model(ca, extreme_inst, "Bob", "approver", -100i64)
+        assert panel.remaining_ms == .Some(std.i64.MAX)
+
+        let .Ok(store) = move try SqliteWorkflowStore.open_memory() else { assert false; return }
+        defer SqliteWorkflowStore.close(move store)
+
+        let c_req = bloodflows.core.CreateInstanceRequest {
+            id: "sql-h1",
+            project_id: "proj-h",
+            actor_id: "Alice",
+            actor_role: "creator",
+            idempotency_key: "hc-1",
+            now_ms: 1000i64,
+        }
+        assert (try sqlite_create_workflow_instance(ca, mut store, c_req.clone())).is_ok()
+
+        // P0-5: cross-workflow replay blocked with 404 NotFound on SQLite
+        assert is_wf_err_code(try sqlite_create_workflow_instance(cb, mut store, c_req), .NotFound)
+
+        // P1-2: double hold and unheld release rejected on SQLite
+        let h_rel = bloodflows.core.HoldRequest {
+            instance_id: "sql-h1",
+            project_id: "proj-h",
+            actor_id: "fin-1",
+            actor_role: "finance",
+            idempotency_key: "hr-0",
+            expected_rev: 1i64,
+            hold: false,
+            now_ms: 1010i64,
+        }
+        assert is_wf_err_code(try sqlite_set_workflow_hold(ca, mut store, h_rel.clone()), .TransitionNotAllowed)
+        assert (try sqlite_set_workflow_hold(ca, mut store, bloodflows.core.HoldRequest { idempotency_key: "hr-1", hold: true, ..h_rel.clone() })).is_ok()
+        assert is_wf_err_code(
+            try sqlite_set_workflow_hold(ca, mut store, bloodflows.core.HoldRequest { idempotency_key: "hr-2", expected_rev: 2i64, hold: true, now_ms: 1020i64, ..h_rel.clone() }),
+            .PaymentHeld,
+        )
+        assert (try sqlite_set_workflow_hold(ca, mut store, bloodflows.core.HoldRequest { idempotency_key: "hr-3", expected_rev: 2i64, hold: false, now_ms: 1030i64, ..h_rel })).is_ok()
+
+        // P1-6: corrupted outbox mode column fails closed as test mode and triggers tamper detection
+        let sub = try sqlite_transition_workflow(ca, mut store, bloodflows.core.TransitionRequest {
+            instance_id: "sql-h1",
+            project_id: "proj-h",
+            action: "submit",
+            actor_id: "Alice",
+            actor_role: "creator",
+            idempotency_key: "hs-1",
+            expected_rev: 3i64,
+            expected_version: .Some(1i64),
+            now_ms: 1040i64,
+        })
+        let .Ok(sub_ok) = sub else { assert false; return }
+        let ob_id = sub_ok.outbox_enqueued[0u64].id.clone()
+        let corrupt_params: Vec<bsqlite.OwnedVal> = [
+            bloodkit.sqlite.sql_text("proj-h"),
+            bloodkit.sqlite.sql_text(ob_id.clone()),
+        ]
+        let _ = store.db.exec_params(
+            "UPDATE workflow_outbox SET mode = 'corrupt' WHERE project_id = ?1 AND id = ?2",
+            corrupt_params.view_of(),
+        )?
+        let ob_ids: Vec<str> = [ob_id.clone()]
+        let .Ok(obs) = try store.get_outbox_by_ids("proj-h", ob_ids.view_of()) else { assert false; return }
+        assert obs.len() == 1u64 && obs[0u64].is_test_mode
+        assert bloodflows.core.is_outbox_tampered(obs[0u64], "proj-h")
+
+        // P1-5: atomic conditional requeue returns None when status is not dead_letter
+        let .Ok(rq_none) = try requeue_dead_letter_sqlite(mut store, "proj-h", ob_id, 2000i64) else { assert false; return }
+        assert rq_none.is_none()
+
+        // P2-2: archive closed events on SQLite keeps idempotency replay safe
+        let _ = try sqlite_transition_workflow(ca, mut store, bloodflows.core.TransitionRequest {
+            instance_id: "sql-h1",
+            project_id: "proj-h",
+            action: "reject",
+            actor_id: "Bob",
+            actor_role: "approver",
+            idempotency_key: "hrej-1",
+            expected_rev: 4i64,
+            expected_version: .Some(2i64),
+            now_ms: 1050i64,
+        })
+        let .Ok(arch_n) = try store.archive_closed_events("proj-h", ["rejected"], 2000i64) else { assert false; return }
+        assert arch_n == 4u64
+        let .Ok(rep_arch) = try sqlite_transition_workflow(ca, mut store, bloodflows.core.TransitionRequest {
+            instance_id: "sql-h1",
+            project_id: "proj-h",
+            action: "submit",
+            actor_id: "Alice",
+            actor_role: "creator",
+            idempotency_key: "hs-1",
+            expected_rev: 3i64,
+            expected_version: .Some(1i64),
+            now_ms: 1060i64,
+        }) else { assert false; return }
+        assert rep_arch.replayed
+    }
+}
+
+priv fn seed_parity_instance(
+    mut mem: bloodflows.core.MemoryWorkflowStore,
+    mut sql: SqliteWorkflowStore,
+    id: str,
+    wf: str,
+    st: str,
+    ts: i64,
+) needs { std.sys.Fs } fails { bloodflows.core.WorkflowError } {
+    let inst = bloodflows.core.WorkflowInstance {
+        id: id.clone(),
+        project_id: "proj-par",
+        workflow_id: wf.clone(),
+        state: st.clone(),
+        rev: 1i64,
+        version: 1i64,
+        revisions_used: 0i64,
+        retries_used: 0i64,
+        due_at: .None,
+        held_at: .None,
+        hold_reason: .None,
+        is_test_mode: false,
+        actors_by_action: Map.new(),
+        metadata: Map.new(),
+        created_at: ts,
+        updated_at: ts,
+    }
+    let _ = mem.insert_instance(inst.clone())
+    let _ = sql.insert_instance(inst)?
+}
+
+priv fn assert_list_parity(
+    mem: bloodflows.core.MemoryWorkflowStore,
+    mut sql: SqliteWorkflowStore,
+    q: bloodflows.core.ListInstancesQuery,
+) needs { std.sys.Fs } fails { bloodflows.core.WorkflowError } {
+    let m_rows = mem.list_instances(q.clone())
+    let s_rows = sql.list_instances(q)?
+    assert m_rows.len() == s_rows.len()
+    for i in 0u64..m_rows.len() {
+        assert m_rows[i].id == s_rows[i].id
+        assert m_rows[i].updated_at == s_rows[i].updated_at
+    }
+}
+
+priv fn assert_index_plan(
+    mut db: bsqlite.Database,
+    sql: str,
+    params: [bsqlite.OwnedVal],
+) needs { std.sys.Fs } {
+    let .Ok(rs) = try db.query_params(sql, params) else { assert false; return }
+    assert !(rs.outcome.plan is .TableScan)
+}
+
+test "list_instances exact tie pagination, 4-combo parity with MemoryStore, index plans, and chunked archive_closed_events" {
+    provide { std.sys.Host } {
+        let mem = bloodflows.core.MemoryWorkflowStore.new()
+        let .Ok(store) = move try SqliteWorkflowStore.open_memory() else { assert false; return }
+        defer SqliteWorkflowStore.close(move store)
+
+        // Seed 6 tie rows at ts=2000 across 2 workflows x 2 states, plus ts=3000 and ts=1000
+        let _ = try seed_parity_instance(mut mem, mut store, "id-01", "wf_a", "open", 3000i64)
+        let _ = try seed_parity_instance(mut mem, mut store, "id-02", "wf_a", "open", 2000i64)
+        let _ = try seed_parity_instance(mut mem, mut store, "id-03", "wf_a", "done", 2000i64)
+        let _ = try seed_parity_instance(mut mem, mut store, "id-04", "wf_b", "open", 2000i64)
+        let _ = try seed_parity_instance(mut mem, mut store, "id-05", "wf_b", "done", 2000i64)
+        let _ = try seed_parity_instance(mut mem, mut store, "id-06", "wf_a", "open", 2000i64)
+        let _ = try seed_parity_instance(mut mem, mut store, "id-07", "wf_a", "open", 2000i64)
+        let _ = try seed_parity_instance(mut mem, mut store, "id-08", "wf_b", "done", 1000i64)
+        let _ = try seed_parity_instance(mut mem, mut store, "id-09", "wf_a", "open", 1000i64)
+
+        // Walk full keyset pagination across tie timestamps with limit=2 (unfiltered)
+        let seen: Vec<str> = []
+        let cur_ts: Option<i64> = .None
+        let cur_id: Option<str> = .None
+        loop {
+            let q = bloodflows.core.ListInstancesQuery {
+                project_id: "proj-par",
+                cursor_updated_at: cur_ts,
+                cursor_id: cur_id.clone(),
+                limit: 2u64,
+            }
+            let _ = try assert_list_parity(mem, mut store, q.clone())
+            let .Ok(page) = try store.list_instances(q) else { assert false; return }
+            if page.is_empty() { break }
+            for row in page {
+                seen.push(row.id.clone())
+                cur_ts = .Some(row.updated_at)
+                cur_id = .Some(row.id.clone())
+            }
+        }
+        assert seen.len() == 9u64
+        assert seen[0u64] == "id-01" && seen[1u64] == "id-02" && seen[2u64] == "id-03"
+        assert seen[6u64] == "id-07" && seen[7u64] == "id-08" && seen[8u64] == "id-09"
+
+        // All 4 filter combos (wf x state) x (no cursor, tie cursor, cursor_updated_at-only)
+        let wfs: Vec<Option<str>> = [.None, .Some("wf_a")]
+        let sts: Vec<Option<str>> = [.None, .Some("open")]
+        for wf in wfs {
+            for st in sts {
+                let _ = try assert_list_parity(mem, mut store, bloodflows.core.ListInstancesQuery { project_id: "proj-par", workflow_id: wf.clone(), state: st.clone(), limit: 3u64 })
+                let _ = try assert_list_parity(mem, mut store, bloodflows.core.ListInstancesQuery { project_id: "proj-par", workflow_id: wf.clone(), state: st.clone(), cursor_updated_at: .Some(2000i64), cursor_id: .Some("id-02"), limit: 3u64 })
+                let _ = try assert_list_parity(mem, mut store, bloodflows.core.ListInstancesQuery { project_id: "proj-par", workflow_id: wf.clone(), state: st.clone(), cursor_updated_at: .Some(2000i64), cursor_id: .None, limit: 3u64 })
+            }
+        }
+
+        // Verify bsqlite picks indexed plans (never TableScan) for all 4 combos (tie + older)
+        let p_u: Vec<bsqlite.OwnedVal> = [bloodkit.sqlite.sql_text("proj-par"), bloodkit.sqlite.sql_int(2000i64), bloodkit.sqlite.sql_int(50i64)]
+        assert_index_plan(mut store.db, "$SQL_SELECT_INSTANCE_COLS WHERE project_id = ?1 AND updated_at < ?2 ORDER BY updated_at DESC, id ASC LIMIT ?3", p_u.view_of())
+        let p_s: Vec<bsqlite.OwnedVal> = [bloodkit.sqlite.sql_text("proj-par"), bloodkit.sqlite.sql_text("open"), bloodkit.sqlite.sql_int(2000i64), bloodkit.sqlite.sql_int(50i64)]
+        assert_index_plan(mut store.db, "$SQL_SELECT_INSTANCE_COLS WHERE project_id = ?1 AND state = ?2 AND updated_at < ?3 ORDER BY updated_at DESC, id ASC LIMIT ?4", p_s.view_of())
+        let p_w: Vec<bsqlite.OwnedVal> = [bloodkit.sqlite.sql_text("proj-par"), bloodkit.sqlite.sql_text("wf_a"), bloodkit.sqlite.sql_int(2000i64), bloodkit.sqlite.sql_int(50i64)]
+        assert_index_plan(mut store.db, "$SQL_SELECT_INSTANCE_COLS WHERE project_id = ?1 AND workflow_id = ?2 AND updated_at < ?3 ORDER BY updated_at DESC, id ASC LIMIT ?4", p_w.view_of())
+        let p_ws: Vec<bsqlite.OwnedVal> = [bloodkit.sqlite.sql_text("proj-par"), bloodkit.sqlite.sql_text("wf_a"), bloodkit.sqlite.sql_text("open"), bloodkit.sqlite.sql_int(2000i64), bloodkit.sqlite.sql_int(50i64)]
+        assert_index_plan(mut store.db, "$SQL_SELECT_INSTANCE_COLS WHERE project_id = ?1 AND workflow_id = ?2 AND state = ?3 AND updated_at < ?4 ORDER BY updated_at DESC, id ASC LIMIT ?5", p_ws.view_of())
+
+        // Chunked archive_closed_events across >500 tie-timestamp instances + caller-tx rollback safety
+        let _ = try store.begin_immediate()
+        for i in 0u64..560u64 {
+            let iid = "arch-$i"
+            let inst = bloodflows.core.WorkflowInstance {
+                id: iid.clone(),
+                project_id: "proj-arch",
+                workflow_id: "wf_a",
+                state: "done",
+                rev: 3i64,
+                version: 1i64,
+                revisions_used: 0i64,
+                retries_used: 0i64,
+                due_at: .None,
+                held_at: .None,
+                hold_reason: .None,
+                is_test_mode: false,
+                actors_by_action: Map.new(),
+                metadata: Map.new(),
+                created_at: 500i64,
+                updated_at: 500i64,
+            }
+            let _ = try store.insert_instance(inst)
+            for seq in 1i64..4i64 {
+                let _ = try store.append_event(bloodflows.core.WorkflowEvent {
+                    project_id: "proj-arch",
+                    instance_id: iid.clone(),
+                    seq,
+                    workflow_id: "wf_a",
+                    from_state: if seq == 1i64 { .None } else { .Some("open") },
+                    to_state: "done",
+                    action: "step",
+                    actor_id: "u1",
+                    actor_role: "admin",
+                    rev: seq,
+                    version: 1i64,
+                    idempotency_key: "ik-$i-$seq",
+                    note: .None,
+                    by_clock: false,
+                    at: 490i64 + seq,
+                })
+            }
+        }
+        let _ = try store.commit()
+
+        // Inside caller tx -> rollback undoes archive
+        let _ = try store.begin_immediate()
+        let .Ok(rb_del) = try store.archive_closed_events("proj-arch", ["done"], 1000i64) else { assert false; return }
+        assert rb_del == 1120u64
+        store.rollback()
+
+        // Outside caller tx -> archives all 560 instances (2 old events each = 1120), second pass deletes 0
+        let .Ok(del1) = try store.archive_closed_events("proj-arch", ["done"], 1000i64) else { assert false; return }
+        assert del1 == 1120u64
+        let .Ok(del2) = try store.archive_closed_events("proj-arch", ["done"], 1000i64) else { assert false; return }
+        assert del2 == 0u64
+    }
+}
+
+
+priv fn seed_outbox_row(
+    mut store: SqliteWorkflowStore,
+    proj: str,
+    id: str,
+    inst_id: str,
+    wf_id: str,
+    is_test: bool,
+    status: bloodflows.core.OutboxStatus,
+    created_at: i64,
+    updated_at: i64,
+    tamper: bool,
+) needs { std.sys.Fs } fails { bloodflows.core.WorkflowError } {
+    let mode_s = if is_test { "test" } else { "live" }
+    let payload_proj = if tamper { "evil-proj" } else { proj.clone() }
+    let item = bloodflows.core.WorkflowOutboxItem {
+        id: id.clone(),
+        project_id: proj.clone(),
+        instance_id: inst_id.clone(),
+        workflow_id: wf_id.clone(),
+        topic: "payout.submitted",
+        channel: .Webhook,
+        is_test_mode: is_test,
+        payload_json: "{\"projectId\":\"$payload_proj\",\"mode\":\"$mode_s\",\"instanceId\":\"$inst_id\",\"workflowId\":\"$wf_id\"}",
+        status,
+        attempts: if status == .DeadLetter { 5i64 } else { 1i64 },
+        max_attempts: 5i64,
+        next_attempt_at: updated_at + 1000i64,
+        last_error: if status == .DeadLetter { .Some("err") } else { .None },
+        created_at,
+        updated_at,
+    }
+    store.enqueue_outbox([item])?
+}
+
+test "v25->v28 WAL upgrade preserves user_version and bsqlite uses v26-v28 indexes with tenant & tamper isolation" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bf-v28-upg")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db_path = std.path.join(dir.path(), "upgrade.db")
+
+        // 1. Seed a real WAL database at schema v25 with custom PRAGMA user_version=77
+        {
+            let db = bloodkit.sqlite.open_wal_db(db_path.clone())?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("PRAGMA user_version=77")?
+            let _ = db.exec("CREATE TABLE IF NOT EXISTS workflow_schema (version INTEGER PRIMARY KEY)")?
+            let migs = workflow_migrations()
+            for m in migs {
+                if m.version <= 25i64 {
+                    let _ = db.exec(m.sql)?
+                }
+            }
+            let _ = db.exec("INSERT INTO workflow_schema(version) VALUES (25)")?
+        }
+
+        // 2. Attach via from_connection: upgrades v25 -> v38 without touching PRAGMA user_version
+        {
+            let db = bloodkit.sqlite.open_wal_db(db_path.clone())?
+            let .Ok(store) = move try SqliteWorkflowStore.from_connection(move db) else { assert false; return }
+            defer SqliteWorkflowStore.close(move store)
+
+            let uv = store.db.query("PRAGMA user_version")?
+            assert bloodkit.sqlite.row_i64(uv.rows[0u64], 0u64) == 77i64
+            let sv = store.db.query("SELECT MAX(version) FROM workflow_schema")?
+            assert bloodkit.sqlite.row_i64(sv.rows[0u64], 0u64) == 43i64
+
+            // Seed multi-project instances with timestamp ties for live_instances ordering
+            let .Ok(c) = try bloodflows.core.compile_workflow(test_money_approval_spec()) else { assert false; return }
+            let _ = try sqlite_create_workflow_instance(c, mut store, bloodflows.core.CreateInstanceRequest {
+                id: "shared-1", project_id: "proj-b", actor_id: "Alice", actor_role: "creator",
+                idempotency_key: "cb-1", now_ms: 2000i64, is_test_mode: true,
+            })
+            let _ = try sqlite_create_workflow_instance(c, mut store, bloodflows.core.CreateInstanceRequest {
+                id: "shared-1", project_id: "proj-a", actor_id: "Alice", actor_role: "creator",
+                idempotency_key: "ca-1", now_ms: 2000i64, is_test_mode: true,
+            })
+            let _ = try sqlite_create_workflow_instance(c, mut store, bloodflows.core.CreateInstanceRequest {
+                id: "older-1", project_id: "proj-a", actor_id: "Alice", actor_role: "creator",
+                idempotency_key: "ca-2", now_ms: 1500i64, is_test_mode: true,
+            })
+
+            // Seed outbox across proj-a and proj-b with colliding instance_id "shared-1"
+            let _ = try seed_outbox_row(mut store, "proj-a", "ob-a-dlq-late", "shared-1", "payout_approval", true, .DeadLetter, 2100i64, 2200i64, false)
+            let _ = try seed_outbox_row(mut store, "proj-a", "ob-a-dlq-early", "shared-1", "payout_approval", true, .DeadLetter, 2050i64, 2150i64, false)
+            let _ = try seed_outbox_row(mut store, "proj-a", "ob-a-delivered", "shared-1", "payout_approval", true, .Delivered, 2010i64, 2010i64, false)
+            let _ = try seed_outbox_row(mut store, "proj-a", "ob-a-live-pend", "shared-1", "payout_approval", false, .Pending, 2020i64, 2020i64, false)
+            let _ = try seed_outbox_row(mut store, "proj-b", "ob-b-dlq", "shared-1", "payout_approval", true, .DeadLetter, 2005i64, 2005i64, false)
+            let _ = try seed_outbox_row(mut store, "proj-a", "ob-a-tampered", "older-1", "payout_approval", true, .DeadLetter, 1600i64, 1600i64, true)
+
+            // 3. Verify bsqlite uses non-TableScan plans for all v26-v28 & rowid-guarded target queries
+            let p_inst: Vec<bsqlite.OwnedVal> = [bloodkit.sqlite.sql_text("proj-a"), bloodkit.sqlite.sql_text("shared-1")]
+            assert_index_plan(mut store.db, "SELECT rowid, id FROM workflow_outbox WHERE project_id=?1 AND instance_id=?2 AND mode='test' AND status!='delivered'", p_inst.view_of())
+            let rs_insp = store.db.query_params("SELECT topic,status,attempts FROM workflow_outbox WHERE project_id=?1 AND instance_id=?2 ORDER BY created_at,id LIMIT 100", p_inst.view_of())?
+            assert !(rs_insp.outcome.plan is .TableScan) && rs_insp.rows.len() == 4u64
+
+            let rs_live = store.db.query("SELECT project_id,id,workflow_id,state,rev,version,held_at,due_at,updated_at FROM workflow_instances ORDER BY updated_at DESC,project_id,id LIMIT 100")?
+            assert !(rs_live.outcome.plan is .TableScan) && rs_live.rows.len() == 3u64
+            // Tie order at updated_at=2000: proj-a before proj-b, then older-1 at 1500
+            assert bloodkit.sqlite.row_str(rs_live.rows[0u64], 0u64) == "proj-a" && bloodkit.sqlite.row_str(rs_live.rows[0u64], 1u64) == "shared-1"
+            assert bloodkit.sqlite.row_str(rs_live.rows[1u64], 0u64) == "proj-b" && bloodkit.sqlite.row_str(rs_live.rows[1u64], 1u64) == "shared-1"
+            assert bloodkit.sqlite.row_str(rs_live.rows[2u64], 1u64) == "older-1"
+
+            let p_dlq: Vec<bsqlite.OwnedVal> = [
+                bloodkit.sqlite.sql_text("proj-a"),
+                bloodkit.sqlite.sql_text("payout_approval"),
+                bloodkit.sqlite.sql_text("shared-1"),
+            ]
+            let rs_dlq = store.db.query_params("$SQL_SELECT_OUTBOX_COLS WHERE project_id=?1 AND workflow_id=?2 AND instance_id=?3 AND mode='test' AND status='dead_letter' ORDER BY updated_at,id LIMIT 1", p_dlq.view_of())?
+            assert !(rs_dlq.outcome.plan is .TableScan) && rs_dlq.rows.len() == 1u64
+            assert bloodkit.sqlite.row_str(rs_dlq.rows[0u64], 1u64) == "ob-a-dlq-early"
+
+            // 4. Bulk DLQ requeue: picks earliest (updated_at, id), blocks tampered older-1, leaves proj-b untouched, and replays idempotently
+            let bulk_req = BulkRequest {
+                filter: BulkFilter { project_id: "proj-a", state: "draft", updated_before_ms: 9000i64, limit: 10u64 },
+                operation: .RequeueDeadLetter,
+                actor_id: "ops-1",
+                actor_role: "operator",
+                idempotency_key: "bulk-v28-1",
+                now_ms: 3000i64,
+                dry_run: false,
+            }
+            let .Ok(rep1) = try run_bulk_workflow_op(c, mut store, bulk_req.clone()) else { assert false; return }
+            assert rep1.matched == 2u64 && rep1.applied == 1u64 && rep1.failed.len() == 1u64 && rep1.failed[0u64] == "older-1"
+
+            let .Ok(early_after) = try store.get_outbox_by_ids("proj-a", ["ob-a-dlq-early"]) else { assert false; return }
+            assert early_after.len() == 1u64 && early_after[0u64].status == .Pending
+            let .Ok(tampered_after) = try store.get_outbox_by_ids("proj-a", ["ob-a-tampered"]) else { assert false; return }
+            assert tampered_after.len() == 1u64 && tampered_after[0u64].status == .DeadLetter
+            let .Ok(other_proj) = try store.get_outbox_by_ids("proj-b", ["ob-b-dlq"]) else { assert false; return }
+            assert other_proj.len() == 1u64 && other_proj[0u64].status == .DeadLetter
+
+            // Replay same bulk key is idempotent (does not requeue ob-a-dlq-late)
+            let .Ok(rep2) = try run_bulk_workflow_op(c, mut store, bulk_req) else { assert false; return }
+            assert rep2.applied == 1u64
+            let .Ok(late_after) = try store.get_outbox_by_ids("proj-a", ["ob-a-dlq-late"]) else { assert false; return }
+            assert late_after.len() == 1u64 && late_after[0u64].status == .DeadLetter
+
+            // 5. Rewind on proj-a/shared-1 clears ONLY proj-a test non-delivered rows; preserves delivered, live, and proj-b rows
+            let .Ok(_) = try rewind_test_instance(c, mut store, bloodflows.core.ForkRequest {
+                project_id: "proj-a", source_id: "shared-1", new_id: "shared-1", from_seq: 1i64,
+                expected_rev: 1i64, actor_id: "ops-1", actor_role: "operator",
+                idempotency_key: "rw-v28-1", now_ms: 3100i64, sandbox: true,
+            }) else { assert false; return }
+            let .Ok(a_rem) = try store.get_outbox_by_ids("proj-a", ["ob-a-dlq-early", "ob-a-dlq-late", "ob-a-delivered", "ob-a-live-pend"]) else { assert false; return }
+            assert a_rem.len() == 2u64
+            assert a_rem[0u64].id == "ob-a-delivered" && a_rem[1u64].id == "ob-a-live-pend"
+            let .Ok(b_rem) = try store.get_outbox_by_ids("proj-b", ["ob-b-dlq"]) else { assert false; return }
+            assert b_rem.len() == 1u64
+        }
+
+        // 3. Reopening the upgraded WAL DB is a clean no-op and keeps index plans intact
+        {
+            let .Ok(store) = move try SqliteWorkflowStore.open_wal(db_path) else { assert false; return }
+            defer SqliteWorkflowStore.close(move store)
+            let sv = store.db.query("SELECT MAX(version) FROM workflow_schema")?
+            assert bloodkit.sqlite.row_i64(sv.rows[0u64], 0u64) == 43i64
+            let p_inst: Vec<bsqlite.OwnedVal> = [bloodkit.sqlite.sql_text("proj-a"), bloodkit.sqlite.sql_text("shared-1")]
+            assert_index_plan(mut store.db, "SELECT rowid, id FROM workflow_outbox WHERE project_id=?1 AND instance_id=?2 AND mode='test' AND status!='delivered'", p_inst.view_of())
+            let p_ev: Vec<bsqlite.OwnedVal> = [bloodkit.sqlite.sql_text("proj-a"), bloodkit.sqlite.sql_text("shared-1"), bloodkit.sqlite.sql_int(99i64)]
+            assert_index_plan(mut store.db, SQL_ARCHIVE_SELECT_OLD_ROWIDS, p_ev.view_of())
+        }
+    }
+}
+
+test "cl-6bf3: busy_retry_delay_ms matches bloodkit jittered entropy, desyncs writers, stays bounded, and sleep_busy_retry preserves BusyStats" {
+    provide { std.sys.Host } {
+        // 1. Exact entropy formula parity with bloodkit.sqlite.sleep_busy_backoff + bounds/cap check
+        let attempts: Vec<i64> = [-5i64, 0i64, 1i64, 2i64, 3i64, 4i64, 5i64, 6i64, 12i64, 99i64]
+        for attempt in attempts {
+            let base = bloodkit.sqlite.busy_backoff_ms(attempt)
+            let max_ms = base + (base / 2i64)
+            let a = if attempt < 0i64 { 0u64 } else { attempt.to_u64() & 0xFFFFu64 }
+            for r in 0u64..8u64 {
+                let now_ns = 1_000_000_000u64 + r * 9973u64
+                let expected_entropy = now_ns ^ (now_ns >> 13u64) ^ (a << 7u64) ^ r
+                let expected = bloodkit.sqlite.busy_backoff_ms_jittered(attempt, expected_entropy)
+                let got = busy_retry_delay_ms(attempt, now_ns, r)
+                assert got == expected
+                assert got >= base && got <= max_ms
+                if attempt <= 0i64 {
+                    assert got == 1i64
+                }
+                if attempt >= 6i64 {
+                    assert got >= 50i64 && got <= 75i64
+                }
+            }
+        }
+
+        // 2. Concurrent writers at different clock ticks desync instead of waking in lockstep
+        let seen_ts: Map<i64, bool> = Map.new()
+        for w in 0u64..16u64 {
+            let d = busy_retry_delay_ms(4i64, 5_000_000u64 + w * 1337u64, 0u64)
+            assert d >= 16i64 && d <= 24i64
+            seen_ts.insert(d, true)
+        }
+        assert seen_ts.len() >= 4u64
+
+        // 3. Writers sharing the exact same timestamp desync via retries counter
+        let seen_ret: Map<i64, bool> = Map.new()
+        for r in 0u64..16u64 {
+            let d = busy_retry_delay_ms(6i64, 42_000_000u64, r)
+            assert d >= 50i64 && d <= 75i64
+            seen_ret.insert(d, true)
+        }
+        assert seen_ret.len() >= 8u64
+
+        // 4. Live sleep_busy_retry preserves BusyStats retries + total_backoff_ms accounting within jitter bounds
+        let stats = bloodkit.sqlite.BusyStats {}
+        sleep_busy_retry(mut stats, 0i64)
+        assert stats.retries == 1u64 && stats.total_backoff_ms == 1u64
+
+        let before2 = stats.total_backoff_ms
+        sleep_busy_retry(mut stats, 2i64)
+        let d2 = stats.total_backoff_ms - before2
+        assert stats.retries == 2u64 && d2 >= 4u64 && d2 <= 6u64
+
+        let before3 = stats.total_backoff_ms
+        sleep_busy_retry(mut stats, 3i64)
+        let d3 = stats.total_backoff_ms - before3
+        assert stats.retries == 3u64 && d3 >= 8u64 && d3 <= 12u64
+        assert stats.total_backoff_ms == 1u64 + d2 + d3
+    }
+}

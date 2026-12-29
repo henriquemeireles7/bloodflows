@@ -1,0 +1,76 @@
+namespace bloodflows.cli
+
+test "cli schedule next computes deterministic UTC cron instants in text and json" {
+    provide { std.sys.Host } {
+        let r = run_cli(["schedule", "next", "0 0 29 2 *", "--after-ms", "3981484800000", "--count", "2", "--json"])
+        assert r.exit_code == 0u8
+        assert r.stdout.contains("\"2104-02-29 00:00 UTC\"")
+        assert r.stdout.contains("\"2108-02-29 00:00 UTC\"")
+
+        let t = run_cli(["schedule", "next", "0 9 * * 1-5", "--after-ms", "1767344400000"])
+        assert t.exit_code == 0u8
+        assert t.stdout.contains("2026-01-05 09:00 UTC")
+
+        let bad = run_cli(["schedule", "next", "0 0 30 2 *", "--after-ms", "0"])
+        assert bad.exit_code == 1u8
+        assert bad.stderr.contains("never fire")
+    }
+}
+
+test "cli schedule add, list, tick, disable, and delete work end-to-end on SQLite WAL" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bf-cli-sched-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let db = std.path.join(td.path(), "sched.db")
+
+        let add = run_cli([
+            "schedule", "add", "--db", db.clone(), "--project", "acme", "--id", "daily-quote",
+            "--workflow", "quotation", "--cron", "0 9 * * 1-5", "--actor", "cron-1", "--role", "seller",
+            "--now-ms", "1767344400000", "--test-mode", "--json",
+        ])
+        assert add.exit_code == 0u8
+        assert add.stdout.contains("\"id\":\"daily-quote\"")
+        assert add.stdout.contains("\"2026-01-05 09:00 UTC\"")
+
+        let bad_role = run_cli([
+            "schedule", "add", "--db", db.clone(), "--project", "acme", "--id", "bad-role",
+            "--workflow", "quotation", "--cron", "0 9 * * 1-5", "--actor", "cron-1", "--role", "not_a_role",
+            "--now-ms", "1767344400000",
+        ])
+        assert bad_role.exit_code == 1u8
+        assert bad_role.stderr.contains("not declared")
+
+        let ls = run_cli(["schedule", "list", "--db", db.clone(), "--project", "acme", "--json"])
+        assert ls.exit_code == 0u8
+        assert ls.stdout.contains("\"daily-quote\"")
+
+        // Tick at 2026-01-05 09:00 UTC (1767603600000) fires once; repeat tick fires 0.
+        let tk1 = run_cli(["schedule", "tick", "--db", db.clone(), "--project", "acme", "--now-ms", "1767603600000", "--json"])
+        assert tk1.exit_code == 0u8
+        assert tk1.stdout.contains("\"fired_count\":1")
+        assert tk1.stdout.contains("\"instance_id\":\"sched:daily-quote:1767603600000\"")
+        assert tk1.stdout.contains("\"replayed\":false")
+
+        let tk2 = run_cli(["schedule", "tick", "--db", db.clone(), "--project", "acme", "--now-ms", "1767603600000", "--json"])
+        assert tk2.exit_code == 0u8
+        assert tk2.stdout.contains("\"fired_count\":0")
+
+        let dis = run_cli(["schedule", "disable", "--db", db.clone(), "--project", "acme", "--id", "daily-quote", "--now-ms", "1767603700000", "--json"])
+        assert dis.exit_code == 0u8 && dis.stdout.contains("\"changed\":true")
+
+        // Disabled schedule does not fire at next slot (2026-01-06 09:00 UTC = 1767690000000).
+        let tk3 = run_cli(["schedule", "tick", "--db", db.clone(), "--project", "acme", "--now-ms", "1767690000000", "--json"])
+        assert tk3.exit_code == 0u8 && tk3.stdout.contains("\"fired_count\":0")
+
+        // Re-enable schedule and verify it schedules & fires at next slot (2026-01-07 09:00 UTC = 1767776400000).
+        let ena = run_cli(["schedule", "enable", "--db", db.clone(), "--project", "acme", "--id", "daily-quote", "--now-ms", "1767690000000", "--json"])
+        assert ena.exit_code == 0u8 && ena.stdout.contains("\"enabled\":true") && ena.stdout.contains("\"2026-01-07 09:00 UTC\"")
+        let ena_miss = run_cli(["schedule", "enable", "--db", db.clone(), "--project", "acme", "--id", "no-such-sched", "--now-ms", "1767690000000"])
+        assert ena_miss.exit_code == 1u8
+        let tk4 = run_cli(["schedule", "tick", "--db", db.clone(), "--project", "acme", "--now-ms", "1767776400000", "--json"])
+        assert tk4.exit_code == 0u8 && tk4.stdout.contains("\"fired_count\":1")
+
+        let del = run_cli(["schedule", "delete", "--db", db.clone(), "--project", "acme", "--id", "daily-quote", "--json"])
+        assert del.exit_code == 0u8 && del.stdout.contains("\"changed\":true")
+    }
+}

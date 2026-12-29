@@ -1,0 +1,26 @@
+Package {
+    name: "bloodflows.transport"
+    version: "0.1.0"
+    caps: [.Fs, .Clock, .Stdio, .Net, .Random, .Scheduler]
+    test_caps: [.Fs, .Env, .Clock, .Stdio, .Net, .Random, .Scheduler]
+    test_deps: [Dep { name: "bloodflows.blueprints", caps: [] }]
+    deps: [
+        Dep { name: "bloodflows.core", caps: [] }
+        Dep { name: "bloodflows.adapters", caps: [.Fs, .Clock, .Random, .Stdio] }
+        Dep {
+            name: "bloodkit.http"
+            source: .Git { url: "https://github.com/henriquemeireles7/bloodkit.git", rev: "ac4aa1082b2e6df3fb6619c9e24ca6871a911a90", path: "packages/http" }
+            caps: [.Net, .Clock, .Random, .Scheduler, .Fs]
+        }
+        Dep {
+            name: "bloodkit.vault"
+            source: .Git { url: "https://github.com/henriquemeireles7/bloodkit.git", rev: "ac4aa1082b2e6df3fb6619c9e24ca6871a911a90", path: "packages/vault" }
+            caps: [.Fs, .Random]
+        }
+        Dep {
+            name: "bloodkit.resilience"
+            source: .Git { url: "https://github.com/henriquemeireles7/bloodkit.git", rev: "ac4aa1082b2e6df3fb6619c9e24ca6871a911a90", path: "packages/resilience" }
+            caps: [.Clock, .Fs, .Random, .Stdio]
+        }
+    ]
+}

@@ -1,0 +1,528 @@
+namespace bloodflows.core
+
+// Pure recurring schedules: 5-field UTC cron, minute resolution. Core has no
+// clock or time zone; callers pass epoch milliseconds and get epoch ms back.
+
+pub const MAX_SCHEDULE_ID_LENGTH: u64 = 120u64
+pub const MAX_CRON_EXPR_LENGTH: u64 = 256u64
+// Last millisecond of 9999-12-31 UTC; later instants are rejected.
+pub const MAX_CRON_AFTER_MS: i64 = 253_402_300_799_999i64
+// The longest gap between two Feb 29ths is 8 years (2096 -> 2104), so a
+// 9-year window finds every satisfiable spec and bounds impossible ones.
+pub const CRON_SEARCH_DAYS: i64 = 3288i64
+
+priv const MS_PER_MINUTE: i64 = 60_000i64
+priv const MS_PER_DAY: i64 = 86_400_000i64
+priv const CRON_FIELD_HELP: str = "Fields are minute(0-59) hour(0-23) day-of-month(1-31) month(1-12) day-of-week(0-7, 0 and 7 = Sunday), UTC."
+
+// Fields are bitmasks: bit n set means value n matches. Day-of-week 7 is
+// folded into bit 0. Fields are private so only parse_cron can build one.
+@derive(Copy, Eq, Show)
+pub struct CronSpec {
+    priv minutes: u64,
+    priv hours: u32,
+    priv days_of_month: u32,
+    priv months: u32,
+    priv days_of_week: u8,
+    priv dom_restricted: bool,
+    priv dow_restricted: bool,
+}
+
+@derive(Copy, Eq, Show)
+priv enum CronPart {
+    Minute,
+    Hour,
+    DayOfMonth,
+    Month,
+    DayOfWeek,
+}
+
+@derive(Copy, Eq, Show)
+priv struct CivilDate {
+    year: i64,
+    month: u32,
+    day: u32,
+}
+
+priv fn cron_part_name(p: CronPart) -> str {
+    match p {
+        .Minute => "minute",
+        .Hour => "hour",
+        .DayOfMonth => "day-of-month",
+        .Month => "month",
+        .DayOfWeek => "day-of-week",
+    }
+}
+
+priv fn cron_part_lo(p: CronPart) -> u64 {
+    match p {
+        .DayOfMonth | .Month => 1u64,
+        _ => 0u64,
+    }
+}
+
+priv fn cron_part_hi(p: CronPart) -> u64 {
+    match p {
+        .Minute => 59u64,
+        .Hour => 23u64,
+        .DayOfMonth => 31u64,
+        .Month => 12u64,
+        .DayOfWeek => 7u64,
+    }
+}
+
+priv fn cron_part_example(p: CronPart) -> str {
+    match p {
+        .Minute => "`0`, `*/15` or `0,30`",
+        .Hour => "`9`, `9-17` or `*/6`",
+        .DayOfMonth => "`1`, `1,15` or `*`",
+        .Month => "`1`, `1-6` or `*/3`",
+        .DayOfWeek => "`1-5` (Monday-Friday) or `0,6`",
+    }
+}
+
+// Byte span [from, to) of the expression, so parsing never copies text.
+@derive(Copy, Eq, Show)
+priv struct CronSpan {
+    from: u64,
+    to: u64,
+}
+
+// The field being parsed: which one it is and where it sits.
+@derive(Copy, Eq, Show)
+priv struct CronField {
+    part: CronPart,
+    span: CronSpan,
+}
+
+priv fn cron_error(expr: str, f: CronField, why: str, fix: str) -> WorkflowError {
+    let name = cron_part_name(f.part)
+    let field = expr[f.span.from..f.span.to].clone()
+    wf_error(
+        .InvalidSpec,
+        422u16,
+        "Invalid cron $name field `$field`",
+        "${why} ${CRON_FIELD_HELP}",
+        "${fix} Valid $name examples: ${cron_part_example(f.part)}.",
+    )
+}
+
+priv fn cron_shape_error(violation: str, why: str) -> WorkflowError {
+    wf_error(
+        .InvalidSpec,
+        422u16,
+        violation,
+        "${why} ${CRON_FIELD_HELP}",
+        "Write exactly 5 space-separated numeric fields, e.g. `*/15 * * * *` or `0 9 * * 1-5`.",
+    )
+}
+
+priv fn is_cron_space(b: u8) -> bool {
+    b == 32u8 || b == 9u8
+}
+
+// Next run of non-space bytes at or after pos; empty when none is left.
+priv fn next_cron_span(expr: str, pos: u64) -> CronSpan {
+    let n = expr.len()
+    let from = pos
+    while from < n && is_cron_space(expr.byte(from)) { from = from + 1u64 }
+    let to = from
+    while to < n && !is_cron_space(expr.byte(to)) { to = to + 1u64 }
+    CronSpan { from, to }
+}
+
+// Only runs on the error path, so the happy path scans the text once.
+priv fn count_cron_fields(expr: str) -> u64 {
+    let count = 0u64
+    let s = next_cron_span(expr, 0u64)
+    while s.from < s.to {
+        count = count + 1u64
+        s = next_cron_span(expr, s.to)
+    }
+    count
+}
+
+priv fn bad_cron_char_why(b: u8) -> str {
+    if is_ascii_alpha(b) {
+        return "Names (MON, JAN) and the letters L and W are not supported."
+    }
+    if b == 63u8 { return "`?` is not supported; use `*`." }
+    if b == 35u8 { return "`#` (nth weekday of the month) is not supported." }
+    "Only digits, `*`, `,`, `-` and `/` are allowed."
+}
+
+priv fn cron_bad_char(expr: str, f: CronField, b: u8) -> WorkflowError {
+    cron_error(expr, f, bad_cron_char_why(b), "Use plain numbers, e.g. `1-5` for Monday-Friday or `1,7` for January and July.")
+}
+
+// Fails where a number was expected at pos: a separator or the end means an empty part.
+priv fn cron_missing_number(expr: str, f: CronField, pos: u64, end: u64) -> WorkflowError {
+    let b = if pos < end { expr.byte(pos) } else { 44u8 }
+    if b == 44u8 || b == 45u8 || b == 47u8 {
+        return cron_error(expr, f, "A list item, range end or step is empty.", "Remove the stray `,`, `-` or `/` or put a number there.")
+    }
+    cron_bad_char(expr, f, b)
+}
+
+// Reads a decimal number at pos; returns (value capped near 1000, end).
+priv fn parse_cron_number(expr: str, f: CronField, pos: u64, end: u64) -> (u64, u64) fails { WorkflowError } {
+    let v = 0u64
+    let i = pos
+    while i < end && is_ascii_digit(expr.byte(i)) {
+        if v < 1000u64 { v = v * 10u64 + (expr.byte(i) - 48u8).to_u64() }
+        i = i + 1u64
+    }
+    if i == pos { fail cron_missing_number(expr, f, pos, end) }
+    (v, i)
+}
+
+priv fn check_cron_value(expr: str, f: CronField, v: u64) fails { WorkflowError } {
+    let lo = cron_part_lo(f.part)
+    let hi = cron_part_hi(f.part)
+    if v < lo || v > hi {
+        fail cron_error(expr, f, "Value $v is outside ${lo}-${hi}.", "Use a ${cron_part_name(f.part)} between $lo and $hi.")
+    }
+}
+
+// Reads `*`, `n` or `a-b` at the item start. Returns (first, last, single, end);
+// single marks a bare number, which may not take a step.
+priv fn parse_cron_range(expr: str, f: CronField, item: CronSpan) -> (u64, u64, bool, u64) fails { WorkflowError } {
+    if item.from < item.to && expr.byte(item.from) == 42u8 {
+        return (cron_part_lo(f.part), cron_part_hi(f.part), false, item.from + 1u64)
+    }
+    let first = parse_cron_number(expr, f, item.from, item.to)?
+    check_cron_value(expr, f, first.0)?
+    if first.1 >= item.to || expr.byte(first.1) != 45u8 { return (first.0, first.0, true, first.1) }
+    let last = parse_cron_number(expr, f, first.1 + 1u64, item.to)?
+    check_cron_value(expr, f, last.0)?
+    if first.0 > last.0 {
+        fail cron_error(expr, f, "Range ${first.0}-${last.0} is reversed.", "Write the smaller value first; wrap-around ranges are not supported, so split them, e.g. `22-23,0-2`.")
+    }
+    (first.0, last.0, false, last.1)
+}
+
+// Reads an optional `/n` at pos. Returns (step, end).
+priv fn parse_cron_step(expr: str, f: CronField, pos: u64, end: u64, single: bool) -> (u64, u64) fails { WorkflowError } {
+    if pos >= end || expr.byte(pos) != 47u8 { return (1u64, pos) }
+    if single {
+        fail cron_error(expr, f, "A step needs `*` or a range before `/`.", "Write `*/n` or `a-b/n`, e.g. `0-59/15`.")
+    }
+    let step = parse_cron_number(expr, f, pos + 1u64, end)?
+    let hi = cron_part_hi(f.part)
+    if step.0 == 0u64 || step.0 > hi {
+        fail cron_error(expr, f, "Step ${step.0} is outside 1-${hi}.", "Use a step between 1 and $hi.")
+    }
+    step
+}
+
+// One left-to-right pass: range, optional step, then the item must end.
+priv fn parse_cron_item(expr: str, f: CronField, item: CronSpan) -> u64 fails { WorkflowError } {
+    let range = parse_cron_range(expr, f, item)?
+    let step = parse_cron_step(expr, f, range.3, item.to, range.2)?
+    if step.1 != item.to { fail cron_bad_char(expr, f, expr.byte(step.1)) }
+    // Plain ranges (including `*`) are one subtraction instead of a bit loop.
+    if step.0 == 1u64 { return (2u64 << range.1) - (1u64 << range.0) }
+    let mask = 0u64
+    let v = range.0
+    while v <= range.1 {
+        mask = mask | (1u64 << v)
+        v = v + step.0
+    }
+    mask
+}
+
+priv fn parse_cron_field(expr: str, part: CronPart, span: CronSpan) -> u64 fails { WorkflowError } {
+    let f = CronField { part, span }
+    let mask = 0u64
+    let from = span.from
+    for i in span.from..span.to {
+        if expr.byte(i) == 44u8 {
+            mask = mask | parse_cron_item(expr, f, CronSpan { from, to: i })?
+            from = i + 1u64
+        }
+    }
+    mask | parse_cron_item(expr, f, CronSpan { from, to: span.to })?
+}
+
+priv fn max_day_of_month(month: u64) -> u64 {
+    if month == 2u64 { return 29u64 }
+    if month == 4u64 || month == 6u64 || month == 9u64 || month == 11u64 { return 30u64 }
+    31u64
+}
+
+// With AND day semantics, some day-of-month/month pairs never exist
+// (`0 0 30 2 *`). Reject them at parse time instead of searching for years.
+priv fn cron_days_possible(spec: CronSpec) -> bool {
+    // Every month has days 1-29, so only 30/31-only specs need the month scan.
+    if spec.dom_restricted && spec.dow_restricted || spec.days_of_month & 0x3FFF_FFFEu32 != 0u32 { return true }
+    for m in 1u64..=12u64 {
+        let in_month = spec.months & (1u32 << m.to_u32()) != 0u32
+        let reachable = spec.days_of_month.to_u64() & ((2u64 << max_day_of_month(m)) - 2u64)
+        if in_month && reachable != 0u64 { return true }
+    }
+    false
+}
+
+priv fn cron_field_count_error(expr: str) -> WorkflowError {
+    let count = count_cron_fields(expr)
+    cron_shape_error("Cron expression must have exactly 5 fields", "Got $count fields; seconds and year fields are not supported.")
+}
+
+pub fn parse_cron(expr: str) -> CronSpec fails { WorkflowError } {
+    if expr.len() > MAX_CRON_EXPR_LENGTH {
+        fail cron_shape_error("Cron expression is too long", "Expressions are limited to $MAX_CRON_EXPR_LENGTH bytes.")
+    }
+    let s_min = next_cron_span(expr, 0u64)
+    let s_hour = next_cron_span(expr, s_min.to)
+    let s_dom = next_cron_span(expr, s_hour.to)
+    let s_mon = next_cron_span(expr, s_dom.to)
+    let s_dow = next_cron_span(expr, s_mon.to)
+    if s_dow.from == s_dow.to || next_cron_span(expr, s_dow.to).from < expr.len() {
+        fail cron_field_count_error(expr)
+    }
+    let minutes = parse_cron_field(expr, .Minute, s_min)?
+    let hours = parse_cron_field(expr, .Hour, s_hour)?.to_u32()
+    let days_of_month = parse_cron_field(expr, .DayOfMonth, s_dom)?.to_u32()
+    let months = parse_cron_field(expr, .Month, s_mon)?.to_u32()
+    let dow_raw = parse_cron_field(expr, .DayOfWeek, s_dow)?
+    let spec = CronSpec {
+        minutes, hours, days_of_month, months,
+        days_of_week: ((dow_raw & 0x7Fu64) | (dow_raw >> 7u64)).to_u8(),
+        // Vixie cron: a field starting with `*` (including `*/n`) is unrestricted.
+        dom_restricted: expr.byte(s_dom.from) != 42u8,
+        dow_restricted: expr.byte(s_dow.from) != 42u8,
+    }
+    if !cron_days_possible(spec) {
+        let f = CronField { part: .DayOfMonth, span: s_dom }
+        fail cron_error(expr, f, "No listed day-of-month exists in any listed month, so it would never fire.", "Pick days that exist in the months, e.g. `28` for February or `30` for April.")
+    }
+    spec
+}
+
+// Howard Hinnant's days_from_civil: proleptic Gregorian date -> days since 1970-01-01.
+priv fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let m = month.to_i64()
+    let y = if m <= 2i64 { year - 1i64 } else { year }
+    let era = (if y >= 0i64 { y } else { y - 399i64 }) / 400i64
+    let yoe = y - era * 400i64
+    let mp = if m > 2i64 { m - 3i64 } else { m + 9i64 }
+    let doy = (153i64 * mp + 2i64) / 5i64 + day.to_i64() - 1i64
+    let doe = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    era * 146097i64 + doe - 719468i64
+}
+
+// Howard Hinnant's civil_from_days: days since 1970-01-01 -> civil date.
+priv fn civil_from_days(days: i64) -> CivilDate {
+    let z = days + 719468i64
+    let era = (if z >= 0i64 { z } else { z - 146096i64 }) / 146097i64
+    let doe = z - era * 146097i64
+    let yoe = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64
+    let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp = (5i64 * doy + 2i64) / 153i64
+    let d = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let m = if mp < 10i64 { mp + 3i64 } else { mp - 9i64 }
+    let y = yoe + era * 400i64 + (if m <= 2i64 { 1i64 } else { 0i64 })
+    CivilDate { year: y, month: m.to_u32(), day: d.to_u32() }
+}
+
+priv fn is_leap_year(y: i64) -> bool {
+    y % 4i64 == 0i64 && (y % 100i64 != 0i64 || y % 400i64 == 0i64)
+}
+
+// Fast weekday for non-negative epoch day counts (1970-01-01 was Thursday = 4; 0 = Sunday).
+priv fn weekday_nonneg(days: i64) -> u32 {
+    ((days + 4i64) % 7i64).to_u32()
+}
+
+// Bitmask of valid days 1..=dim for (year, month). 0x15AA has bits set for 31-day months.
+priv fn valid_days_mask(year: i64, month: u32) -> u32 {
+    if month == 2u32 {
+        return if is_leap_year(year) { 0x3FFF_FFFEu32 } else { 0x1FFF_FFFEu32 }
+    }
+    if (0x15AAu32 >> month) & 1u32 != 0u32 { 0xFFFF_FFFEu32 } else { 0x7FFF_FFFEu32 }
+}
+
+// Projects the 7-bit weekday mask onto days 1..=31 of a month whose 1st is first_weekday (0=Sun).
+priv fn dow_month_mask(days_of_week: u8, first_weekday: u32) -> u32 {
+    let dow = (days_of_week & 0x7Fu8).to_u32()
+    let rot = ((dow >> first_weekday) | (dow << (7u32 - first_weekday))) & 0x7Fu32
+    ((rot.to_u64() * 0x2040_8102u64) & 0xFFFF_FFFEu64).to_u32()
+}
+
+priv fn cron_month_dom_only_mask(spec: CronSpec, year: i64, month: u32) -> u32 {
+    let valid = valid_days_mask(year, month)
+    if spec.dom_restricted && spec.dow_restricted { valid } else { spec.days_of_month & valid }
+}
+
+priv fn cron_month_day_mask(spec: CronSpec, year: i64, month: u32, month_start_days: i64) -> u32 {
+    if spec.days_of_week == 0x7Fu8 {
+        return cron_month_dom_only_mask(spec, year, month)
+    }
+    let valid = valid_days_mask(year, month)
+    let dow = dow_month_mask(spec.days_of_week, weekday_nonneg(month_start_days))
+    let combined = if spec.dom_restricted && spec.dow_restricted {
+        spec.days_of_month | dow
+    } else {
+        spec.days_of_month & dow
+    }
+    combined & valid
+}
+
+priv fn cron_first_time_in_day(spec: CronSpec) -> i64 {
+    spec.hours.trailing_zeros().to_i64() * 60i64 + spec.minutes.trailing_zeros().to_i64()
+}
+
+// First matching minute-of-day at or after hour:minute, if any.
+priv fn cron_time_in_day(spec: CronSpec, hour: u32, minute: u64) -> Option<i64> {
+    let hm = spec.hours >> hour
+    if hm == 0u32 { return .None }
+    let h = hour + hm.trailing_zeros()
+    if h == hour {
+        let mm = spec.minutes >> minute
+        if mm != 0u64 { return .Some(h.to_i64() * 60i64 + (minute + mm.trailing_zeros()).to_i64()) }
+        let later = spec.hours >> (hour + 1u32)
+        if later == 0u32 { return .None }
+        let nh = hour + 1u32 + later.trailing_zeros()
+        return .Some(nh.to_i64() * 60i64 + spec.minutes.trailing_zeros().to_i64())
+    }
+    .Some(h.to_i64() * 60i64 + spec.minutes.trailing_zeros().to_i64())
+}
+
+// O(1) path for specs that fire every day or only constrain day-of-week (skips civil_from_days).
+priv fn cron_fast_every_or_weekday(spec: CronSpec, days: i64, hour: u32, minute: u64) -> Option<i64> {
+    if spec.months != 0x1FFEu32 { return .None }
+    let every_day = (spec.days_of_month == 0xFFFF_FFFEu32 && spec.days_of_week == 0x7Fu8)
+        || (spec.dom_restricted && spec.dow_restricted && (spec.days_of_month == 0xFFFF_FFFEu32 || spec.days_of_week == 0x7Fu8))
+    if every_day {
+        if cron_time_in_day(spec, hour, minute) is .Some(t) {
+            return .Some(days * MS_PER_DAY + t * MS_PER_MINUTE)
+        }
+        return .Some((days + 1i64) * MS_PER_DAY + cron_first_time_in_day(spec) * MS_PER_MINUTE)
+    }
+    if spec.days_of_month == 0xFFFF_FFFEu32 && !spec.dom_restricted && spec.days_of_week != 0u8 {
+        let w = weekday_nonneg(days)
+        if (spec.days_of_week >> w.to_u8()) & 1u8 != 0u8 {
+            if cron_time_in_day(spec, hour, minute) is .Some(t) {
+                return .Some(days * MS_PER_DAY + t * MS_PER_MINUTE)
+            }
+        }
+        let next_w = if w == 6u32 { 0u32 } else { w + 1u32 }
+        let dow = (spec.days_of_week & 0x7Fu8).to_u32()
+        let rot = ((dow >> next_w) | (dow << (7u32 - next_w))) & 0x7Fu32
+        let delta = 1i64 + rot.trailing_zeros().to_i64()
+        return .Some((days + delta) * MS_PER_DAY + cron_first_time_in_day(spec) * MS_PER_MINUTE)
+    }
+    .None
+}
+
+// First day (as CivilDate) of the next month whose bit is set, after `date`.
+priv fn cron_next_month(spec: CronSpec, date: CivilDate) -> CivilDate {
+    let later = spec.months >> (date.month + 1u32)
+    if later != 0u32 {
+        return CivilDate { year: date.year, month: date.month + 1u32 + later.trailing_zeros(), day: 1u32 }
+    }
+    CivilDate { year: date.year + 1i64, month: spec.months.trailing_zeros(), day: 1u32 }
+}
+
+priv fn cron_today_matches(spec: CronSpec, day: u32, days: i64) -> bool {
+    let dom_ok = (spec.days_of_month >> day) & 1u32 != 0u32
+    if spec.days_of_week == 0x7Fu8 {
+        return if spec.dom_restricted && spec.dow_restricted { true } else { dom_ok }
+    }
+    let dow_ok = (spec.days_of_week >> weekday_nonneg(days).to_u8()) & 1u8 != 0u8
+    if spec.dom_restricted && spec.dow_restricted { dom_ok || dow_ok } else { dom_ok && dow_ok }
+}
+
+priv fn cron_try_start_month(
+    spec: CronSpec, date: CivilDate, days: i64, limit: i64, hour: u32, minute: u64,
+) -> Option<i64> {
+    if spec.months & (1u32 << date.month) == 0u32 { return .None }
+    if cron_today_matches(spec, date.day, days) {
+        if cron_time_in_day(spec, hour, minute) is .Some(t) {
+            return .Some(days * MS_PER_DAY + t * MS_PER_MINUTE)
+        }
+    }
+    if date.day >= 31u32 { return .None }
+    let month_start_days = days - (date.day.to_i64() - 1i64)
+    let mask = cron_month_day_mask(spec, date.year, date.month, month_start_days)
+    let rem = mask >> (date.day + 1u32)
+    if rem == 0u32 { return .None }
+    let next_day = date.day + 1u32 + rem.trailing_zeros()
+    let fire_days = month_start_days + (next_day.to_i64() - 1i64)
+    if fire_days > limit { return .None }
+    .Some(fire_days * MS_PER_DAY + cron_first_time_in_day(spec) * MS_PER_MINUTE)
+}
+
+priv fn cron_search_later_months(
+    spec: CronSpec, start_date: CivilDate, limit: i64, first_time: i64,
+) -> Option<i64> {
+    let max_year = start_date.year + 10i64
+    let cur = cron_next_month(spec, start_date)
+    while cur.year <= max_year {
+        if spec.days_of_week == 0x7Fu8 {
+            let mask = cron_month_dom_only_mask(spec, cur.year, cur.month)
+            if mask != 0u32 {
+                let fire_days = days_from_civil(cur.year, cur.month, mask.trailing_zeros())
+                return if fire_days <= limit { .Some(fire_days * MS_PER_DAY + first_time * MS_PER_MINUTE) } else { .None }
+            }
+        } else {
+            let m_days = days_from_civil(cur.year, cur.month, 1u32)
+            let mask = cron_month_day_mask(spec, cur.year, cur.month, m_days)
+            if mask != 0u32 {
+                let fire_days = m_days + (mask.trailing_zeros().to_i64() - 1i64)
+                return if fire_days <= limit { .Some(fire_days * MS_PER_DAY + first_time * MS_PER_MINUTE) } else { .None }
+            }
+        }
+        cur = cron_next_month(spec, cur)
+    }
+    .None
+}
+
+priv fn cron_impossible_error() -> WorkflowError {
+    wf_error(
+        .InvalidSpec,
+        422u16,
+        "Cron schedule never fires",
+        "No matching minute exists within $CRON_SEARCH_DAYS days of the start.",
+        "Fix the day-of-month and month fields so the date exists, e.g. `0 0 28 2 *` instead of `0 0 30 2 *`.",
+    )
+}
+
+pub fn next_fire_after(spec: CronSpec, after_ms: i64) -> i64 fails { WorkflowError } {
+    assert_valid_timestamp(after_ms)?
+    if after_ms > MAX_CRON_AFTER_MS {
+        fail wf_error(.InvalidInput, 400u16, "Invalid timestamp $after_ms", "Schedules support instants up to the end of year 9999 UTC.", "Pass epoch milliseconds no later than $MAX_CRON_AFTER_MS.")
+    }
+    if spec.minutes == 0u64 || spec.hours == 0u32 || spec.months == 0u32 {
+        fail cron_impossible_error()
+    }
+    let start = (after_ms / MS_PER_MINUTE + 1i64) * MS_PER_MINUTE
+    let days = start / MS_PER_DAY
+    let minute_of_day = (start % MS_PER_DAY) / MS_PER_MINUTE
+    let hour = (minute_of_day / 60i64).to_u32()
+    let minute = (minute_of_day % 60i64).to_u64()
+    if cron_fast_every_or_weekday(spec, days, hour, minute) is .Some(t) {
+        return t
+    }
+    let limit = days + CRON_SEARCH_DAYS
+    let date = civil_from_days(days)
+    if cron_try_start_month(spec, date, days, limit, hour, minute) is .Some(t) {
+        return t
+    }
+    if cron_search_later_months(spec, date, limit, cron_first_time_in_day(spec)) is .Some(t) {
+        return t
+    }
+    fail cron_impossible_error()
+}
+
+// Deterministic per-fire idempotency key. A double scheduler tick yields the
+// same key, so create_workflow_instance replays instead of starting twice.
+// The timestamp is all digits after the last `:`, so keys never collide.
+pub fn schedule_fire_key(schedule_id: str, fire_at_ms: i64) -> str fails { WorkflowError } {
+    assert_valid_identifier("schedule_id", schedule_id, MAX_SCHEDULE_ID_LENGTH)?
+    assert_valid_timestamp(fire_at_ms)?
+    if fire_at_ms % MS_PER_MINUTE != 0i64 {
+        fail wf_error(.InvalidInput, 400u16, "Invalid fire_at_ms $fire_at_ms", "Schedule fire instants fall on whole UTC minutes.", "Pass the value returned by next_fire_after.")
+    }
+    "sched:$schedule_id:$fire_at_ms"
+}

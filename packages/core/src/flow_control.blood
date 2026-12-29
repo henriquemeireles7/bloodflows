@@ -1,0 +1,107 @@
+namespace bloodflows.core
+
+@derive(Eq, Show)
+pub struct FlowControlPolicy {
+    pub max_concurrent: i64,
+    pub throttle_limit: i64,
+    pub throttle_period_ms: i64,
+    pub debounce_window_ms: i64 = 0i64,
+}
+
+@derive(Eq, Show)
+pub enum FlowControlDecision {
+    Allow,
+    DelayUntil(i64),
+    Coalesced,
+    RateLimited,
+}
+
+pub struct FlowBucket {
+    pub active: i64 = 0i64,
+    pub credit: i64,
+    pub last_ms: i64,
+    pub pending: Option<str> = .None,
+    pub ready_ms: i64 = 0i64,
+}
+
+pub struct TenantFlowControl {
+    pub policy: FlowControlPolicy,
+    pub buckets: Map<str, FlowBucket> = Map.new(),
+    pub max_keys: u64 = 4096u64,
+}
+
+priv fn flow_key(project: str, key: str) -> str fails { WorkflowError } {
+    assert_valid_project_id(project)?
+    assert_valid_identifier("key", key, MAX_INSTANCE_ID_LENGTH)?
+    "$project|$key"
+}
+
+priv fn validate_flow(p: FlowControlPolicy, now: i64) fails { WorkflowError } {
+    if p.max_concurrent < 1i64 || p.throttle_limit < 1i64 || p.throttle_limit > 1000000i64 { fail wait_conflict() }
+    if p.throttle_period_ms < 1i64 || p.throttle_period_ms > MAX_TIMEOUT_MS { fail wait_conflict() }
+    if p.debounce_window_ms < 0i64 || p.debounce_window_ms > MAX_TIMEOUT_MS { fail wait_conflict() }
+    if now < 0i64 || now > 9223372036854775807i64 - MAX_TIMEOUT_MS { fail wait_conflict() }
+}
+
+priv fn refill_flow(mut b: FlowBucket, p: FlowControlPolicy, now: i64) {
+    let elapsed = std.num.min(now - b.last_ms, p.throttle_period_ms)
+    b.last_ms = now
+    b.credit = std.num.min(b.credit + elapsed * p.throttle_limit, p.throttle_period_ms * p.throttle_limit)
+}
+
+priv fn spend_credit(mut b: FlowBucket, p: FlowControlPolicy, now: i64) -> FlowControlDecision {
+    if b.active >= p.max_concurrent { return .RateLimited }
+    refill_flow(mut b, p, now)
+    if b.credit < p.throttle_period_ms {
+        let delay = (p.throttle_period_ms - b.credit + p.throttle_limit - 1i64) / p.throttle_limit
+        return .DelayUntil(now + delay)
+    }
+    b.credit -= p.throttle_period_ms
+    b.active += 1i64
+    .Allow
+}
+
+pub fn TenantFlowControl.offer(mut f: TenantFlowControl, project: str, key: str, payload: str, now: i64) -> FlowControlDecision fails { WorkflowError } {
+    let k = flow_key(project, key)?
+    let p = f.policy
+    validate_flow(p, now)?
+    if payload.len() > MAX_PAYLOAD_BYTES { fail wait_conflict() }
+    if f.buckets.len() >= f.max_keys && f.buckets.lookup(k).is_none() { return .RateLimited }
+    let b = f.buckets.remove(k) ?? FlowBucket { last_ms: now, credit: p.throttle_limit * p.throttle_period_ms }
+    if now < b.last_ms {
+        f.buckets.insert(k, move b)
+        fail wait_conflict()
+    }
+    let result = if p.debounce_window_ms > 0i64 {
+        b.pending = .Some(payload.clone())
+        b.ready_ms = now + p.debounce_window_ms
+        refill_flow(mut b, p, now)
+        FlowControlDecision.Coalesced
+    } else { spend_credit(mut b, p, now) }
+    f.buckets.insert(k, move b)
+    result
+}
+
+pub fn TenantFlowControl.take_ready(mut f: TenantFlowControl, project: str, key: str, now: i64) -> Option<str> fails { WorkflowError } {
+    let k = flow_key(project, key)?
+    validate_flow(f.policy, now)?
+    let .Some(b) = f.buckets.remove(k) else { return .None }
+    let out: Option<str> = .None
+    if b.pending.is_some() && now >= b.ready_ms && now >= b.last_ms && spend_credit(mut b, f.policy, now) is .Allow {
+        out = b.pending.clone()
+        b.pending = .None
+    }
+    f.buckets.insert(k, move b)
+    out
+}
+
+pub fn TenantFlowControl.complete(mut f: TenantFlowControl, project: str, key: str) fails { WorkflowError } {
+    let k = flow_key(project, key)?
+    let .Some(b) = f.buckets.remove(k) else { fail wait_conflict() }
+    if b.active == 0i64 {
+        f.buckets.insert(k, move b)
+        fail wait_conflict()
+    }
+    b.active -= 1i64
+    f.buckets.insert(k, move b)
+}

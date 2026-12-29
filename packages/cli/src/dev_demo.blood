@@ -1,0 +1,122 @@
+namespace bloodflows.cli
+
+// `dev --demo` seeds a throwaway store through the real engine, so every row
+// passes the same checks as production writes. All values are fake.
+
+pub struct DemoStore {
+    pub dir: str,
+    pub db: str,
+}
+
+priv const DEMO_PROJECT: str = "demo"
+priv const DEMO_MINUTE_MS: i64 = 60000i64
+// The one invite whose email always bounces, so the demo shows a dead letter and its incident.
+priv const DEMO_BOUNCED: str = "invite-3002"
+
+priv struct DemoWalk {
+    id: str,
+    creator: str,
+    steps: Vec<(str, str)>,
+}
+
+// Creates one test-mode instance and applies (action, role) steps, one minute apart.
+// Actors are "demo-<role>", so separation-of-duty rules see different people.
+priv fn demo_walk(
+    c: bloodflows.core.CompiledWorkflow, mut store: bloodflows.adapters.SqliteWorkflowStore, walk: DemoWalk, start_ms: i64,
+) needs { std.sys.Fs, std.sys.Clock } fails { bloodflows.core.WorkflowError } {
+    let created = bloodflows.adapters.sqlite_create_workflow_instance(c, mut store, bloodflows.core.CreateInstanceRequest {
+        id: walk.id.clone(), project_id: DEMO_PROJECT, actor_id: "demo-${walk.creator}", actor_role: walk.creator.clone(),
+        idempotency_key: "${walk.id}-create", now_ms: start_ms, is_test_mode: true,
+    })?
+    let inst = created.instance
+    let at = start_ms
+    for (action, role) in walk.steps {
+        at += DEMO_MINUTE_MS
+        let step = bloodflows.adapters.sqlite_transition_workflow(c, mut store, bloodflows.core.TransitionRequest {
+            instance_id: walk.id.clone(), project_id: DEMO_PROJECT, action: action.clone(),
+            actor_id: "demo-$role", actor_role: role.clone(), idempotency_key: "${walk.id}-${inst.rev}",
+            expected_rev: inst.rev, expected_version: .Some(inst.version), now_ms: at, money_approved: role == "finance",
+        })?
+        inst = step.instance
+    }
+}
+
+priv fn demo_compile(spec: bloodflows.core.WorkflowSpec) -> bloodflows.core.CompiledWorkflow fails { bloodflows.core.WorkflowError } {
+    bloodflows.core.compile_workflow(spec)?
+}
+
+// 11 instances across order (money), approval and invitation (people), spread over the last hour.
+priv fn demo_rows(mut store: bloodflows.adapters.SqliteWorkflowStore, t0: i64) needs { std.sys.Fs, std.sys.Clock } fails { bloodflows.core.WorkflowError } {
+    let order = demo_compile(bloodflows.blueprints.order_workflow())?
+    let approval = demo_compile(bloodflows.blueprints.approval_workflow())?
+    let invite = demo_compile(bloodflows.blueprints.invitation_workflow())?
+    demo_walk(order, mut store, DemoWalk { id: "order-1001", creator: "customer", steps: [] }, t0)?
+    demo_walk(order, mut store, DemoWalk { id: "order-1002", creator: "customer", steps: [("mark_paid", "finance")] }, t0 + DEMO_MINUTE_MS)?
+    demo_walk(order, mut store, DemoWalk {
+        id: "order-1003", creator: "customer",
+        steps: [("mark_paid", "finance"), ("start_fulfillment", "fulfiller"), ("deliver", "fulfiller")],
+    }, t0 + 2i64 * DEMO_MINUTE_MS)?
+    demo_walk(order, mut store, DemoWalk { id: "order-1004", creator: "customer", steps: [("cancel", "customer")] }, t0 + 3i64 * DEMO_MINUTE_MS)?
+    demo_walk(approval, mut store, DemoWalk { id: "approval-2001", creator: "submitter", steps: [] }, t0 + 4i64 * DEMO_MINUTE_MS)?
+    demo_walk(approval, mut store, DemoWalk {
+        id: "approval-2002", creator: "submitter", steps: [("submit", "submitter"), ("begin_review", "reviewer")],
+    }, t0 + 5i64 * DEMO_MINUTE_MS)?
+    demo_walk(approval, mut store, DemoWalk {
+        id: "approval-2003", creator: "submitter", steps: [("submit", "submitter"), ("begin_review", "reviewer"), ("approve", "reviewer")],
+    }, t0 + 6i64 * DEMO_MINUTE_MS)?
+    demo_walk(invite, mut store, DemoWalk { id: "invite-3001", creator: "inviter", steps: [] }, t0 + 7i64 * DEMO_MINUTE_MS)?
+    demo_walk(invite, mut store, DemoWalk { id: "invite-3002", creator: "inviter", steps: [("send", "inviter")] }, t0 + 8i64 * DEMO_MINUTE_MS)?
+    demo_walk(invite, mut store, DemoWalk {
+        id: "invite-3003", creator: "inviter", steps: [("send", "inviter"), ("open", "invitee"), ("accept", "invitee")],
+    }, t0 + 9i64 * DEMO_MINUTE_MS)?
+    // Deliver the outbox with one bouncing email: five failed attempts dead-letter it and open an incident.
+    for i in 0i64..5i64 {
+        let _ = bloodflows.adapters.sqlite_drain_workflow_outbox(mut store, DEMO_PROJECT, t0 + (20i64 + 5i64 * i) * DEMO_MINUTE_MS, 50u64, 1000i64, true,
+            { (item: bloodflows.core.WorkflowOutboxItem) -> Result<(), str> =>
+                if item.instance_id == DEMO_BOUNCED { .Err("demo: mailbox does not exist") } else { .Ok(()) } })?
+    }
+    // A last submission stays pending in the outbox.
+    demo_walk(approval, mut store, DemoWalk { id: "approval-2004", creator: "submitter", steps: [("submit", "submitter")] }, t0 + 50i64 * DEMO_MINUTE_MS)?
+}
+
+// bloodflows-demo-<pid>-<12 random hex>, owner-only. create_dir refuses an
+// existing path, so a collision fails instead of reusing someone else's directory.
+priv fn demo_dir(base: str) -> Option<str> needs { std.sys.Fs, std.sys.Random } {
+    let .Ok(noise) = try std.sys.Random.bytes(6u64) else { return .None }
+    let dir = std.path.join(base, "bloodflows-demo-${std.os.current_pid()}-${std.text.to_hex(noise)}")
+    let made = try { std.sys.Fs.create_dir_mode(dir, 0o700u32)?; true } catch { std.sys.IoError { .. } => false }
+    if made { .Some(dir) } else { .None }
+}
+
+/// Where dev --demo puts its store: XDG_RUNTIME_DIR when set (a per-user RAM disk on
+/// Linux, so seeding never waits on disk fsyncs), else the temp directory (TMPDIR).
+pub fn demo_base() -> str needs { std.sys.Env } {
+    match std.sys.Env.var_non_empty("XDG_RUNTIME_DIR") {
+        .Some(dir) => dir,
+        .None => std.sys.temp_dir(),
+    }
+}
+
+/// Creates a fresh, uniquely named directory under `base` holding a seeded WAL store.
+/// Remove it with remove_demo_store. `now_ms` anchors the fake timeline (its last hour).
+pub fn seed_demo_store(base: str, now_ms: i64) -> Result<DemoStore, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let .Some(dir) = demo_dir(base) else { return .Err("cannot create a temporary directory in $base") }
+    let demo = DemoStore { dir: dir.clone(), db: std.path.join(dir, "demo.sqlite") }
+    let seeded = match move try bloodflows.adapters.SqliteWorkflowStore.open_wal(demo.db) {
+        .Ok(store) => {
+            let rows = try demo_rows(mut store, now_ms - 60i64 * DEMO_MINUTE_MS)
+            bloodflows.adapters.SqliteWorkflowStore.close(move store)
+            rows.is_ok()
+        },
+        .Err(_) => false,
+    }
+    if !seeded {
+        let _ = remove_demo_store(demo)
+        return .Err("cannot seed the demo store in $dir")
+    }
+    .Ok(demo)
+}
+
+pub fn remove_demo_store(demo: DemoStore) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.remove_tree(demo.dir)?; true } catch { std.sys.IoError { .. } => false }
+}

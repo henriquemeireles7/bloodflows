@@ -1,0 +1,35 @@
+namespace bloodflows.transport
+
+pub struct SignedWebhookTransport {
+    pub project_id: str,
+    pub url: str,
+    pub secret_label: str,
+    pub circuit: bloodkit.resilience.CircuitBreaker,
+}
+
+pub fn SignedWebhookTransport.deliver(mut t: SignedWebhookTransport, mut store: bloodflows.adapters.SqliteWorkflowStore, vault: bloodkit.vault.VaultStore, item: bloodflows.core.WorkflowOutboxItem, now_ms: i64) -> i64 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { bloodflows.core.WorkflowError } {
+    if !t.url.starts_with("https://") || t.project_id != item.project_id || item.is_test_mode { fail bloodflows.core.signature_error() }
+    let .Some(secret) = bloodkit.vault.get_secret(vault,t.secret_label) else { fail bloodflows.core.signature_error() }
+    let sig = bloodflows.core.sign_webhook(item.payload_json,secret,now_ms/1000i64)?
+    if !bloodflows.adapters.claim_webhook(mut store,t.project_id,item,now_ms)? { fail bloodflows.core.wait_conflict() }
+    if !t.circuit.allow_request(now_ms) { fail bloodflows.core.wait_conflict() }
+    let opts = bloodkit.http.ClientOptions {
+        timeout_ms:5000i64, max_response_bytes:65536u64, follow_redirects:false,
+        headers:[
+            bloodkit.http.HttpHeader { name:"Content-Type",value:"application/json" },
+            bloodkit.http.HttpHeader { name:"X-BloodFlows-Signature",value:sig },
+            bloodkit.http.HttpHeader { name:"X-BloodFlows-Event-Id",value:"bf_evt_${item.id}" },
+        ],
+    }
+    let start = std.perf.now_ns()
+    let status = match bloodkit.http.http_request_safe("POST",t.url,item.payload_json,opts) {
+        .Ok(res) => res.status.to_i64(),
+        .Err(_) => 0i64,
+    }
+    let latency = (std.perf.now_ns() - start) / 1000000u64
+    if status >= 200i64 && status < 300i64 { t.circuit.record_success() } else { t.circuit.record_failure(now_ms) }
+    bloodflows.adapters.record_webhook_delivery(mut store,item,bloodflows.adapters.DeliveryAttempt {
+        http_status:status, latency_ms:latency.to_i64(), at:now_ms,
+    })?
+    status
+}

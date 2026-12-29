@@ -1,0 +1,771 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'unsafe-inline'; connect-src 'none'; img-src data:; base-uri 'none'; form-action 'none';">
+<title>BloodFlows — Zero-Alloc WASM Workflow Cockpit</title>
+<style>
+:root{
+  --bg:#0b0d12;--panel:#11151e;--inset:#080a0f;--hover:#181e2b;--border:#232a3a;--border-hi:#394661;
+  --text:#edf1f7;--muted:#98a3b8;--accent:#e5484d;--accent-btn:#c92a30;--accent-hi:#ff6e73;--accent-soft:rgba(229,72,77,.14);
+  --ok:#30d17d;--ok-soft:rgba(48,209,125,.14);--warn:#f2b84b;--warn-soft:rgba(242,184,75,.14);
+  --info:#5ba4ff;--info-soft:rgba(91,164,255,.14);--purple:#b084ff;--purple-soft:rgba(176,132,255,.14);
+  --sans:ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;
+  --mono:ui-monospace,"SFMono-Regular",Menlo,Monaco,Consolas,"Liberation Mono",monospace;
+}
+[data-theme="light"]{
+  --bg:#f4f6fa;--panel:#ffffff;--inset:#eef1f6;--hover:#e5ebf4;--border:#d4dce7;--border-hi:#9fb0c7;
+  --text:#111827;--muted:#4b5563;--accent:#c62828;--accent-btn:#b71c1c;--accent-hi:#b71c1c;--accent-soft:rgba(198,40,40,.11);
+  --ok:#0f7b43;--ok-soft:rgba(15,123,67,.11);--warn:#9a5b00;--warn-soft:rgba(154,91,0,.12);
+  --info:#1558b0;--info-soft:rgba(21,88,176,.11);--purple:#6b35c9;--purple-soft:rgba(107,53,201,.11);
+}
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{height:100%;background:var(--bg);color:var(--text);font:13px/1.45 var(--sans);overflow-x:hidden;-webkit-font-smoothing:antialiased}
+button,input,select{font:inherit;color:inherit}
+button{cursor:pointer;border:1px solid var(--border);background:var(--panel);border-radius:6px;padding:5px 9px}
+button:hover:not(:disabled){background:var(--hover);border-color:var(--border-hi)}
+button:disabled{opacity:.45;cursor:not-allowed}
+button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+.btn-accent{background:var(--accent-btn);border-color:var(--accent-btn);color:#fff;font-weight:600}
+.btn-accent:hover:not(:disabled){background:var(--accent);border-color:var(--accent)}
+.btn-xs{padding:3px 7px;font-size:11px}
+.mono{font-family:var(--mono)}.muted{color:var(--muted)}
+.pill{display:inline-flex;align-items:center;gap:4px;padding:2px 7px;border-radius:999px;border:1px solid var(--border);background:var(--inset);font:11px/1.3 var(--mono);color:var(--muted);white-space:nowrap}
+.pill.ok{color:var(--ok);border-color:var(--ok);background:var(--ok-soft)}
+.pill.warn{color:var(--warn);border-color:var(--warn);background:var(--warn-soft)}
+.pill.bad{color:var(--accent-hi);border-color:var(--accent);background:var(--accent-soft)}
+.pill.info{color:var(--info);border-color:var(--info);background:var(--info-soft)}
+.pill.purple{color:var(--purple);border-color:var(--purple);background:var(--purple-soft)}
+header.top{position:sticky;top:0;z-index:30;min-height:48px;display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 12px;background:var(--panel);border-bottom:1px solid var(--border);flex-wrap:wrap}
+.brand,.top-actions,.btn-group{display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0}
+.logo{display:inline-flex;align-items:center;gap:7px;font-weight:700;font-size:14px;letter-spacing:-.01em}
+.logo svg{width:20px;height:20px;flex-shrink:0}
+#drawer-btn{display:none}
+.bench{display:grid;grid-template-columns:270px minmax(0,1fr) 365px;height:calc(100vh - 49px);min-height:540px}
+.pane{display:flex;flex-direction:column;min-width:0;min-height:0;border-right:1px solid var(--border);background:var(--panel)}
+.pane:last-child{border-right:0}
+.pane-center{background:var(--bg);overflow-y:auto;padding:12px;gap:10px}
+.pane-center>*{flex-shrink:0}
+.cat-head{padding:10px;border-bottom:1px solid var(--border);display:flex;flex-direction:column;gap:7px}
+.cat-head input{width:100%;padding:6px 9px;border-radius:6px;border:1px solid var(--border);background:var(--inset)}
+.filter-row{display:flex;gap:5px;flex-wrap:wrap}
+.filter-row button.active{background:var(--accent-soft);border-color:var(--accent);color:var(--accent-hi);font-weight:600}
+.cat-list{overflow-y:auto;flex:1;padding:6px 8px 14px}
+.cat-group{margin-top:8px}.cat-group:first-child{margin-top:2px}
+.cat-gtitle{font:600 10px/1.2 var(--mono);text-transform:uppercase;letter-spacing:.07em;color:var(--muted);padding:4px 6px}
+.wf-item{width:100%;text-align:left;display:flex;flex-direction:column;gap:3px;padding:7px 8px;margin-bottom:3px;border:1px solid transparent;border-left:3px solid transparent;background:transparent;border-radius:6px}
+.wf-item:hover{background:var(--hover);border-color:var(--border)}
+.wf-item.active{background:var(--accent-soft);border-color:var(--border-hi);border-left-color:var(--accent)}
+.wf-row{display:flex;align-items:center;justify-content:space-between;gap:6px}
+.wf-name{font-weight:600;font-size:12.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.wf-meta{display:flex;align-items:center;gap:4px;font:10.5px var(--mono);color:var(--muted);flex-wrap:wrap}
+.tag{padding:1px 4px;border-radius:4px;font:600 9.5px var(--mono);border:1px solid var(--border);background:var(--inset);color:var(--muted)}
+.tag.m{color:var(--warn);border-color:var(--warn);background:var(--warn-soft)}
+.tag.e{color:var(--info);border-color:var(--info);background:var(--info-soft)}
+.tag.p{color:var(--purple);border-color:var(--purple);background:var(--purple-soft)}
+.card{background:var(--panel);border:1px solid var(--border);border-radius:8px;padding:10px 12px}
+.wf-hdr{display:flex;flex-direction:column;gap:8px}
+.wf-hdr-top{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.wf-title{font-size:16px;font-weight:700;letter-spacing:-.01em}.wf-sub{color:var(--muted);font-size:12px;margin-top:2px}
+.status-strip{display:flex;align-items:center;gap:6px;flex-wrap:wrap;padding-top:6px;border-top:1px solid var(--border)}
+.state-now{font:700 12px var(--mono);padding:3px 9px;border-radius:6px;background:var(--accent-btn);color:#fff}
+.state-now.term{background:var(--ok);color:#04150c}[data-theme="light"] .state-now.term{color:#fff}
+.stepper{display:flex;align-items:center;gap:4px;overflow-x:auto;padding:4px 0 2px}
+.step-node{display:inline-flex;align-items:center;padding:3px 7px;border-radius:5px;border:1px solid var(--border);background:var(--inset);font:11px var(--mono);color:var(--muted);white-space:nowrap}
+.step-node.visited{border-color:var(--ok);color:var(--ok)}
+.step-node.current{border-color:var(--accent);background:var(--accent-soft);color:var(--text);font-weight:700}
+.step-node.terminal{border-style:dashed}.step-sep{color:var(--muted);font-size:11px}
+.graph-wrap{background:var(--inset);border:1px solid var(--border);border-radius:8px;overflow:hidden}
+.graph-bar{display:flex;align-items:center;justify-content:space-between;padding:6px 10px;border-bottom:1px solid var(--border);font:11px var(--mono);color:var(--muted);flex-wrap:wrap;gap:6px}
+.graph-scroll{overflow-x:auto;padding:6px}
+#graph-svg{display:block;width:100%;height:auto;max-height:250px;min-height:150px}
+.g-edge{fill:none;stroke:var(--border-hi);stroke-width:1.4;transition:stroke .12s}
+.g-edge.clock{stroke-dasharray:4 3;stroke:var(--info)}
+.g-edge.out{stroke:var(--accent);stroke-width:2;cursor:pointer}.g-edge.out.clock{stroke:var(--info)}
+.g-elbl{font:9.5px var(--mono);fill:var(--muted);pointer-events:none;paint-order:stroke;stroke:var(--inset);stroke-width:3px;stroke-linejoin:round}.g-elbl.out{fill:var(--text);font-weight:600}
+.g-node rect{fill:var(--panel);stroke:var(--border-hi);stroke-width:1.3}
+.g-node.visited rect{stroke:var(--ok)}.g-node.current rect{fill:var(--accent-soft);stroke:var(--accent);stroke-width:2.4}
+.g-node.term rect{stroke-dasharray:3 2}
+.g-node text{font:600 10.5px var(--mono);fill:var(--text);text-anchor:middle;dominant-baseline:central}
+.banner{display:none;padding:9px 11px;border-radius:8px;border:1px solid var(--accent);background:var(--accent-soft);font-size:12px;gap:8px;align-items:flex-start;justify-content:space-between}
+.banner.show{display:flex}.banner.info{border-color:var(--info);background:var(--info-soft)}.banner.ok{border-color:var(--ok);background:var(--ok-soft)}
+.banner-title{font:700 12px var(--mono);color:var(--accent-hi);margin-bottom:2px}
+.banner.info .banner-title{color:var(--info)}.banner.ok .banner-title{color:var(--ok)}
+.banner-body{color:var(--text);font-size:12px;word-break:break-word}
+.ctrl-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(155px,1fr));gap:8px;align-items:start}
+.field{display:flex;flex-direction:column;gap:3px;min-width:0}
+.field label{font:600 10.5px var(--mono);color:var(--muted);text-transform:uppercase;letter-spacing:.04em}
+.field input,.field select{width:100%;min-width:0;padding:5px 7px;border-radius:6px;border:1px solid var(--border);background:var(--inset);font-size:12px}
+.preset-row{display:flex;gap:4px;flex-wrap:wrap;margin-top:2px}
+.check-box{display:flex;align-items:center;gap:6px;padding:6px 8px;border-radius:6px;border:1px solid var(--border);background:var(--inset);cursor:pointer;user-select:none;font-size:12px}
+.check-box.gated{border-color:var(--warn)}.check-box input{accent-color:var(--accent);width:15px;height:15px}
+.clock-row{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-top:8px;padding-top:8px;border-top:1px solid var(--border)}
+.tr-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(205px,1fr));gap:7px;margin-top:7px}
+.tr-btn{display:flex;flex-direction:column;align-items:flex-start;gap:4px;padding:8px 10px;text-align:left;border:1px solid var(--border);background:var(--inset);border-radius:7px}
+.tr-btn:hover:not(:disabled){border-color:var(--accent);background:var(--hover)}
+.tr-btn.ready{border-color:var(--ok)}.tr-btn.clock-tr{border-style:dashed;border-color:var(--info)}
+.tr-top{display:flex;align-items:center;justify-content:space-between;width:100%;gap:6px}
+.tr-lbl{font-weight:700;font-size:12.5px}.tr-path{font:11px var(--mono);color:var(--muted)}.tr-tags{display:flex;gap:4px;flex-wrap:wrap}
+.tabs{display:grid;grid-template-columns:repeat(4,1fr);border-bottom:1px solid var(--border);background:var(--inset)}
+.tab-btn{border:0;border-bottom:2px solid transparent;border-radius:0;background:transparent;padding:9px 4px;font:600 11px var(--mono);color:var(--muted);text-align:center}
+.tab-btn.active{color:var(--text);border-bottom-color:var(--accent);background:var(--panel)}
+.tab-body{flex:1;overflow-y:auto;padding:10px;display:flex;flex-direction:column;gap:8px}
+.item-card{border:1px solid var(--border);border-radius:7px;padding:8px 9px;background:var(--inset);display:flex;flex-direction:column;gap:4px}
+.item-head{display:flex;align-items:center;justify-content:space-between;gap:6px;font:600 11.5px var(--mono);flex-wrap:wrap}
+.item-sub{font:11px var(--mono);color:var(--muted);word-break:break-word}
+.arena-bar{display:flex;height:18px;border-radius:5px;overflow:hidden;border:1px solid var(--border);background:var(--inset)}
+.arena-seg{height:100%;min-width:2px;transition:width .18s}
+.arena-table{width:100%;border-collapse:collapse;font:11px var(--mono)}
+.arena-table td,.arena-table th{padding:4px 5px;border-bottom:1px solid var(--border);text-align:left}
+.arena-table td:last-child,.arena-table th:last-child{text-align:right}
+.swatch{display:inline-block;width:8px;height:8px;border-radius:2px;margin-right:5px;vertical-align:middle}
+.th-row{display:flex;align-items:center;justify-content:space-between;padding:5px 7px;border-radius:5px;border:1px solid var(--border);background:var(--inset);font:11.5px var(--mono)}
+.mini-arena{padding:7px 10px;border-top:1px solid var(--border);background:var(--inset);display:flex;flex-direction:column;gap:4px}
+@media (max-width:1080px){
+  .bench{grid-template-columns:245px minmax(0,1fr);height:auto}
+  .pane-right{grid-column:1/-1;border-top:1px solid var(--border)}
+}
+@media (max-width:780px){
+  #drawer-btn{display:inline-flex}
+  .bench{grid-template-columns:1fr;height:auto}.pane{border-right:0}
+  .pane-left{display:none;border-bottom:1px solid var(--border);max-height:55vh}.pane-left.open{display:flex}
+  .pane-center{padding:8px}.ctrl-grid{grid-template-columns:1fr 1fr}.tr-grid{grid-template-columns:1fr}
+}
+</style>
+</head>
+<body>
+<header class="top">
+  <div class="brand">
+    <button id="drawer-btn" type="button" aria-label="Toggle workflows catalog">&#9776; 31</button>
+    <span class="logo">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path fill="var(--accent)" d="M12 2C9.5 6.4 5 10.6 5 15a7 7 0 0 0 14 0c0-4.4-4.5-8.6-7-13Z"/><path fill="none" stroke="#fff" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" d="M9.2 14.8l2 2 3.8-4.2"/></svg>
+      BloodFlows
+    </span>
+    <span class="pill" id="wasm-size-pill">WASM &middot; __WASM_SIZE__</span>
+    <span class="pill ok" data-testid="alloc-pill" id="alloc-pill">0 allocs/step</span>
+    <span class="pill mono" data-testid="checksum-pill" id="checksum-pill">0x00000000</span>
+  </div>
+  <div class="top-actions">
+    <button id="verify-all-btn" data-testid="verify-all-btn" class="btn-accent" type="button">Verify All 31 in WASM</button>
+    <span id="verify-all-badge" data-testid="verify-all-badge" class="pill ok" style="display:none"></span>
+    <button id="mode-toggle" data-testid="mode-toggle" type="button">Test Mode</button>
+    <button id="reset-btn" data-testid="reset-btn" type="button">Reset</button>
+    <button id="theme-toggle" data-testid="theme-toggle" type="button" aria-label="Toggle Light/Dark theme">Light</button>
+  </div>
+</header>
+
+<main class="bench">
+  <aside class="pane pane-left" id="cat-pane" aria-label="Workflow Catalog">
+    <div class="cat-head">
+      <input id="cat-search" data-testid="catalog-search" type="search" placeholder="Search 31 workflows..." autocomplete="off">
+      <div class="filter-row">
+        <button class="btn-xs active" data-filter="all" type="button">All (31)</button>
+        <button class="btn-xs" data-filter="money" type="button">Money-Gated</button>
+        <button class="btn-xs" data-filter="explicit" type="button">Explicit Yes</button>
+      </div>
+    </div>
+    <div class="cat-list" id="cat-list" data-testid="catalog-list"></div>
+  </aside>
+
+  <section class="pane pane-center" aria-label="Workflow Cockpit">
+    <div class="card wf-hdr">
+      <div class="wf-hdr-top">
+        <div><div class="wf-title" id="wf-title">Loading WASM...</div><div class="wf-sub" id="wf-summary"></div></div>
+        <div class="btn-group" id="wf-policies"></div>
+      </div>
+      <div class="status-strip" id="status-strip"></div>
+      <div class="stepper" id="stepper" aria-label="State progress"></div>
+    </div>
+
+    <div class="banner" id="err-banner" data-testid="err-banner" role="status" aria-live="polite">
+      <div><div class="banner-title" id="err-title"></div><div class="banner-body" id="err-body"></div></div>
+      <button class="btn-xs" id="err-close" type="button" aria-label="Dismiss">&times;</button>
+    </div>
+
+    <div class="graph-wrap">
+      <details id="trace-box">
+        <summary class="graph-bar">Replay an ITF trace</summary>
+        <div class="graph-bar">
+          <label for="trace-file">Open a trace for this workflow</label>
+          <input id="trace-file" type="file" accept=".json,.itf" style="max-width:100%">
+          <label for="trace-index">Step</label>
+          <input id="trace-index" type="range" min="0" max="0" value="0" disabled>
+          <button type="button" class="btn-xs" id="trace-play" disabled>Play</button>
+          <button type="button" class="btn-xs" id="trace-exit" disabled>Back to workflow</button>
+          <output id="trace-note" aria-live="polite">Read-only graph preview</output>
+        </div>
+      </details>
+      <div class="graph-bar"><span>STATE GRAPH (CLICK HIGHLIGHTED EDGE OR BUTTON BELOW)</span><span id="graph-meta"></span></div>
+      <div class="graph-scroll"><svg id="graph-svg" data-testid="graph-svg" viewBox="0 0 760 220" role="img" aria-label="Workflow state graph"></svg></div>
+    </div>
+
+    <div class="card">
+      <div class="ctrl-grid">
+        <div class="field"><label for="role-select">Actor Role</label><select id="role-select" data-testid="role-select"></select></div>
+        <div class="field">
+          <label for="actor-input">Actor ID</label>
+          <input id="actor-input" data-testid="actor-input" type="text" value="alice" autocomplete="off">
+          <div class="preset-row">
+            <button class="btn-xs" data-actor="alice" type="button">alice</button>
+            <button class="btn-xs" data-actor="bob" type="button">bob</button>
+            <button class="btn-xs" data-actor="founder_1" type="button">founder_1</button>
+            <button class="btn-xs" data-actor="finance_1" type="button">finance_1</button>
+          </div>
+        </div>
+        <div class="field">
+          <label for="idem-input">Idempotency Key</label>
+          <input id="idem-input" data-testid="idem-input" type="text" value="step-1" autocomplete="off">
+          <div class="preset-row">
+            <button class="btn-xs" id="reuse-idem-btn" data-testid="reuse-idem-btn" type="button">Reuse Last Key</button>
+            <button class="btn-xs" id="fresh-idem-btn" type="button">Fresh Key</button>
+          </div>
+        </div>
+        <div class="field">
+          <label for="lock-select">Optimistic Lock</label>
+          <select id="lock-select" data-testid="lock-select">
+            <option value="match">Match (current rev &amp; ver)</option>
+            <option value="stale_rev">Simulate Stale Rev (409)</option>
+            <option value="stale_ver">Drop / Stale Version (409)</option>
+          </select>
+        </div>
+        <div class="field"><label for="note-input">Audit Note (PII/Secret Guard)</label><input id="note-input" data-testid="note-input" type="text" placeholder="Optional note..." autocomplete="off"></div>
+        <div class="field">
+          <label>Money Gate (Fail-Closed)</label>
+          <label class="check-box" id="money-wrap"><input id="money-approved" data-testid="money-approved" type="checkbox"><span>Money Approved</span></label>
+        </div>
+      </div>
+      <div class="clock-row">
+        <div class="btn-group">
+          <span class="pill mono" id="clock-display">Clock: --</span>
+          <button class="btn-xs" id="clock-1h" data-testid="clock-1h" type="button">+1h</button>
+          <button class="btn-xs" id="clock-24h" data-testid="clock-24h" type="button">+24h</button>
+          <button class="btn-xs" id="clock-7d" data-testid="clock-7d" type="button">+7d</button>
+          <button class="btn-xs" id="clock-next" data-testid="clock-next" type="button">Jump to Next Deadline</button>
+        </div>
+        <div class="btn-group"><button class="btn-xs" id="hold-btn" data-testid="hold-btn" type="button">Freeze Payment Hold</button></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="wf-row"><strong style="font-size:12.5px">Available &amp; Guarded Transitions</strong><span class="muted mono" style="font-size:11px">Click any action to execute live in WASM</span></div>
+      <div class="tr-grid" id="transitions-box" data-testid="transitions-box"></div>
+    </div>
+  </section>
+
+  <aside class="pane pane-right" aria-label="Inspector">
+    <div class="tabs" role="tablist">
+      <button class="tab-btn active" data-tab="audit" data-testid="tab-audit" role="tab" type="button">Audit (0)</button>
+      <button class="tab-btn" data-tab="outbox" data-testid="tab-outbox" role="tab" type="button">Outbox (0)</button>
+      <button class="tab-btn" data-tab="formal" data-testid="tab-formal" role="tab" type="button">Formal</button>
+      <button class="tab-btn" data-tab="arena" data-testid="tab-arena" role="tab" type="button">Arena</button>
+    </div>
+    <div class="tab-body" id="tab-body"></div>
+    <div class="mini-arena" id="mini-arena"></div>
+  </aside>
+</main>
+
+<script>
+"use strict";
+const WASM_B64 = "__WASM_B64__", WASM_SIZE_LABEL = "__WASM_SIZE__";
+const IN_CAP = 4096, OUT_CAP = 65536;
+const CATS = [["money_commerce","Money & Commerce"],["decisions_delivery","Decisions & Delivery"],["people_trust","People & Trust"],["content_async","Content & Async"],["growth_retention","Growth & Retention"]];
+const ERR_NAMES = ["OK","InvalidSpec","PolicyContradiction","InvalidInput","PiiOrSecretDetected","NotFound","AlreadyExists","StaleRevision","StaleVersion","TransitionNotAllowed","RoleForbidden","SeparationOfDuties","PaymentHeld","MoneyGateBlocked","GuardFailed","TestLiveMismatch","RateLimited","ClockHopLimit","ClockRegression","IdempotencyConflict","StorageError"];
+const THEOREMS = ["PolicyConsistency","ReachabilityCompleteness","DeadlockFreedom","TerminalReachabilityLiveness","TerminalAbsorptionSafety","ExplicitApprovalClockSafety","SeparationOfDutiesSafety","PaymentHoldFreezeSafety","CycleBoundedness"];
+const REGIONS = [["Header","#e5484d"],["Identity","#f2b84b"],["Actors","#5ba4ff"],["Idempotency","#b084ff"],["Audit Events","#30d17d"],["Outbox Ring","#22c7d8"],["BFS Scratch","#f472b6"],["Error Buffer","#94a3b8"]];
+
+const enc = new TextEncoder(), dec = new TextDecoder();
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const fmtHex = n => "0x" + ((n >>> 0).toString(16).padStart(8, "0").toUpperCase());
+const fmtUtc = ms => { if (typeof ms !== "number" || !Number.isFinite(ms) || ms <= 0) return "--"; const d = new Date(ms); return Number.isNaN(d.getTime()) ? "--" : d.toISOString().slice(0, 16).replace("T", " ") + " UTC"; };
+const fmtDur = ms => (typeof ms !== "number" || !Number.isFinite(ms)) ? "--" : ms <= 0 ? "due now" : ms < 36e5 ? Math.round(ms / 6e4) + "m" : ms < 1728e5 ? Math.round(ms / 36e5) + "h" : (ms / 864e5).toFixed(1).replace(/\.0$/, "") + "d";
+const evFrom = e => (e.from_state !== undefined ? e.from_state : e.from);
+const evTo = e => (e.to_state !== undefined ? e.to_state : e.to);
+const stIdx = (sp, v) => (v === null || v === undefined) ? -1 : typeof v === "number" ? (Number.isInteger(v) && v >= 0 && v < sp.states.length ? v : -1) : sp.states.findIndex(s => s.name === v);
+const stName = (sp, v, empty = "—") => (v === null || v === undefined) ? empty : typeof v === "number" ? (sp.states[v]?.name ?? String(v)) : String(v);
+const obStatus = s => typeof s === "number" ? (["pending","delivered","dead_letter"][s] || String(s)) : String(s ?? "pending");
+const obChan = c => typeof c === "number" ? (["email","webhook","notification","ledger","job","internal"][c] || String(c)) : String(c ?? "internal");
+const collectVisited = (spec, snap) => {
+  const visited = new Set(), initI = stIdx(spec, spec.initial_state);
+  if (initI >= 0) visited.add(initI);
+  for (const e of (snap.events || [])) { const f = stIdx(spec, evFrom(e)), t = stIdx(spec, evTo(e)); if (f >= 0) visited.add(f); if (t >= 0) visited.add(t); }
+  return visited;
+};
+
+const S = {
+  ex: null, arenaPtr: 0, arenaLen: 65536, outPtr: 0, inPtr: 0,
+  catalog: [], wfIdx: 0, spec: null, snap: null, checksum: 0,
+  nowMs: Date.UTC(2026, 5, 1, 12, 0, 0), isTestMode: true,
+  filter: "all", query: "", tab: "audit", stepSeq: 1, lastIdem: "", batchVerify: null,
+};
+
+const mem = () => new Uint8Array(S.ex.memory.buffer);
+const readOut = n => dec.decode(mem().subarray(S.outPtr, S.outPtr + (n >>> 0)));
+let traceRows = [], traceTimer;
+function closeTrace(keepFile = false) {
+  clearInterval(traceTimer); traceRows = [];
+  if (!keepFile) $("trace-file").value = "";
+  $("trace-play").disabled = $("trace-index").disabled = $("trace-exit").disabled = true;
+  $("trace-index").max = $("trace-index").value = "0";
+  $("trace-note").textContent = "Read-only graph preview";
+  if (S.spec && S.snap) renderGraph();
+}
+function traceFrame() {
+  const idx = Number($("trace-index").value), row = traceRows[idx];
+  if (!row) return;
+  renderGraph();
+  const svg = $("graph-svg"), seen = new Set(traceRows.slice(0, idx).map(s => s.state));
+  svg.querySelectorAll(".g-node").forEach((node, i) => {
+    node.classList.toggle("current", row.state === S.spec.states[i].name);
+    node.classList.toggle("visited", seen.has(S.spec.states[i].name));
+  });
+  svg.querySelectorAll(".g-edge").forEach(p => p.classList.toggle("out", Number(p.dataset.trIdx) === row.edge));
+  svg.querySelectorAll(".g-elbl").forEach(t => t.remove());
+  $("trace-note").textContent = "Step " + (idx + 1) + " of " + traceRows.length + " · " + row.action + " → " + row.state;
+  if (idx + 1 >= traceRows.length) clearInterval(traceTimer);
+}
+function traceRow(row, i, rows) {
+  if (typeof row?.state !== "string" || typeof row.action !== "string" || stIdx(S.spec, row.state) < 0 || row.step !== i) throw Error();
+  if (!i && (row.state !== stName(S.spec, stIdx(S.spec, S.spec.initial_state)) || row.action !== "__create__")) throw Error();
+  const prev = rows[i - 1]?.state;
+  const edge = S.spec.transitions.findIndex(t => t.action === row.action && stIdx(S.spec, t.from) === stIdx(S.spec, prev)
+    && stIdx(S.spec, t.to) === stIdx(S.spec, row.state) && Boolean(t.by_clock) === row.by_clock);
+  if (i && edge < 0 && !(prev === row.state && ["__hold__", "__release_hold__"].includes(row.action))) throw Error();
+  return {state:row.state, action:row.action, edge};
+}
+function bindTrace() {
+  $("trace-file").onchange = async e => {
+    const file = e.target.files[0]; if (!file) return;
+    closeTrace(true);
+    try {
+      if (file.size > 4096 * 1024) throw Error();
+      const itf = JSON.parse(await file.text());
+      if (e.target.files[0] !== file) return;
+      if (itf["#meta"]?.workflow_id !== S.spec.id || !Array.isArray(itf.states) || !itf.states.length || itf.states.length > 25000) throw Error();
+      traceRows = itf.states.map(traceRow);
+      $("trace-play").disabled = $("trace-index").disabled = $("trace-exit").disabled = false;
+      $("trace-index").max = String(traceRows.length - 1); traceFrame();
+    } catch { $("trace-note").textContent = "Choose a nonempty ITF trace for the selected workflow (4 MB max)."; }
+  };
+  $("trace-exit").onclick = () => closeTrace();
+  $("trace-index").oninput = () => { clearInterval(traceTimer); traceFrame(); };
+  $("trace-play").onclick = () => {
+    clearInterval(traceTimer); $("trace-index").value = "0"; traceFrame();
+    if (traceRows.length > 1) traceTimer = setInterval(() => { $("trace-index").stepUp(); traceFrame(); }, 750);
+  };
+  $("trace-box").ontoggle = () => { if (!$("trace-box").open) closeTrace(); };
+}
+function packStrs(strs) {
+  const encoded = strs.map(s => enc.encode(String(s ?? "")));
+  let total = 0;
+  for (const b of encoded) total += b.length;
+  if (total > IN_CAP) throw new RangeError(`Input exceeds ${IN_CAP}-byte WASM scratch buffer (${total} bytes).`);
+  const m = mem();
+  if (S.inPtr + total > m.byteLength) throw new RangeError("Input exceeds WASM linear memory bounds.");
+  let off = S.inPtr;
+  return encoded.map(b => { m.set(b, off); const p = off; off += b.length; return [p, b.length]; });
+}
+function readLastError() {
+  const n = S.ex.bf_last_error(S.arenaPtr, S.arenaLen, S.outPtr, OUT_CAP) >>> 0;
+  if (n === 0 || n > OUT_CAP) return "";
+  const raw = readOut(n).trim();
+  if (!raw || !raw.startsWith("{")) return raw;
+  try { const o = JSON.parse(raw); return [o.violation, o.why, o.fix].filter(Boolean).join(" — "); } catch (_) { return raw; }
+}
+function showBanner(kind, title, body) {
+  $("err-banner").className = "banner show" + (kind === "err" ? "" : " " + kind);
+  $("err-title").textContent = title; $("err-body").textContent = body;
+}
+const hideBanner = () => { $("err-banner").className = "banner"; };
+
+function refreshSnap() {
+  const n = S.ex.bf_snapshot_json(S.arenaPtr, S.arenaLen, S.outPtr, OUT_CAP) >>> 0;
+  if (n === 0 || n > OUT_CAP) {
+    showBanner("err", "Snapshot Unavailable", `bf_snapshot_json returned ${n} bytes (output buffer limit ${OUT_CAP} B).`);
+    return false;
+  }
+  try { S.snap = JSON.parse(readOut(n)); } catch (err) {
+    showBanner("err", "Snapshot Parse Error", String(err && err.message || err));
+    return false;
+  }
+  S.checksum = S.ex.bf_checksum(S.arenaPtr, S.arenaLen) >>> 0;
+  renderAll();
+  return true;
+}
+
+function initWorkflow(wfIdx, resetClock) {
+  closeTrace();
+  const specLen = S.ex.bf_workflow_spec_json(wfIdx, S.outPtr, OUT_CAP) >>> 0;
+  if (specLen === 0 || specLen > OUT_CAP) {
+    showBanner("err", "Workflow Load Failed", `bf_workflow_spec_json(${wfIdx}) returned ${specLen} bytes.`);
+    return;
+  }
+  S.wfIdx = wfIdx;
+  S.spec = JSON.parse(readOut(specLen));
+  if (resetClock) S.nowMs = Date.UTC(2026, 5, 1, 12, 0, 0);
+  S.stepSeq = 1;
+  $("idem-input").value = "step-1"; $("note-input").value = ""; $("lock-select").value = "match"; $("money-approved").checked = false;
+  hideBanner();
+
+  const initSt = stIdx(S.spec, S.spec.initial_state);
+  const firstHuman = S.spec.transitions.find(t => stIdx(S.spec, t.from) === initSt && !t.by_clock);
+  let defaultRole = 0;
+  if (firstHuman) for (let r = 0; r < S.spec.roles.length; r++) if ((firstHuman.allowed_roles_mask >>> r) & 1) { defaultRole = r; break; }
+  $("role-select").innerHTML = S.spec.roles.map((r, i) => `<option value="${i}">${esc(r)}</option>`).join("");
+  $("role-select").value = String(defaultRole);
+  if (!$("actor-input").value.trim()) $("actor-input").value = "alice";
+
+  S.resetSeq = (S.resetSeq || 0) + 1;
+  S.lastIdem = `init-${S.resetSeq}`;
+  let packed;
+  try {
+    packed = packStrs(["demo", `${S.spec.id}-${String(S.resetSeq).padStart(2, "0")}`, $("actor-input").value.trim() || "alice", S.lastIdem]);
+  } catch (err) {
+    showBanner("err", "Input Limit Exceeded", String(err && err.message || err));
+    return;
+  }
+  new Uint8Array(S.ex.memory.buffer, S.arenaPtr, 4).fill(0);
+  const [[pP, pL], [iP, iL], [aP, aL], [kP, kL]] = packed;
+  const rc = S.ex.bf_init(S.arenaPtr, S.arenaLen, wfIdx, pP, pL, iP, iL, aP, aL, defaultRole, kP, kL, BigInt(S.nowMs), S.isTestMode ? 1 : 0);
+  S.ex.bf_formal_verify(S.arenaPtr, S.arenaLen, wfIdx);
+  if (rc !== 0) showBanner("err", `Init Error #${rc} (${ERR_NAMES[rc] || "Error"})`, readLastError());
+  refreshSnap();
+}
+
+function execTransition(tr) {
+  if (!S.spec || !S.snap) return;
+  const actor = $("actor-input").value.trim() || "alice", roleIdx = Number($("role-select").value) || 0;
+  const idem = $("idem-input").value.trim() || `step-${S.stepSeq}`, note = $("note-input").value;
+  const moneyOk = $("money-approved").checked ? 1 : 0, lock = $("lock-select").value;
+  const expRev = lock === "stale_rev" ? (S.snap.rev + 1) : S.snap.rev;
+  const expVer = lock === "stale_ver"
+    ? (S.spec.policy.require_version_match ? 0 : (S.snap.version + 1))
+    : (S.spec.policy.require_version_match ? S.snap.version : 0);
+  let packed;
+  try { packed = packStrs([actor, idem, note]); } catch (err) {
+    showBanner("err", "Input Limit Exceeded", String(err && err.message || err));
+    return;
+  }
+  const [[aP, aL], [kP, kL], [nP, nL]] = packed;
+  const rc = S.ex.bf_step(S.arenaPtr, S.arenaLen, tr.action_idx, aP, aL, roleIdx, kP, kL, expRev, expVer, BigInt(S.nowMs), moneyOk, nP, nL);
+  if (!refreshSnap()) return;
+  if (rc !== 0) { showBanner("err", `HTTP ${S.snap.last_http_status || 400} · ${ERR_NAMES[rc] || "Error"} (#${rc})`, readLastError()); return; }
+  S.lastIdem = idem;
+  if (S.snap.last_replayed) {
+    showBanner("info", `REPLAYED (Idempotent · rev ${S.snap.rev})`, `Key "${idem}" matched prior request hash; exact result replayed with 0 duplicate side effects.`);
+  } else {
+    $("idem-input").value = `step-${++S.stepSeq}`; hideBanner();
+  }
+}
+
+function advanceClock(deltaMs, jumpToDue) {
+  if (!S.spec || !S.snap) return;
+  if (jumpToDue) {
+    if (!S.snap.due_at_ms || S.snap.due_at_ms <= 0) { showBanner("info", "No active deadline", "Current state has no pending deadline timer."); return; }
+    S.nowMs = Math.max(S.nowMs, S.snap.due_at_ms);
+  } else S.nowMs += deltaMs;
+  const rc = S.ex.bf_settle(S.arenaPtr, S.arenaLen, BigInt(S.nowMs));
+  if (!refreshSnap()) return;
+  if (rc !== 0) showBanner("err", `Clock Settle Error #${rc} (${ERR_NAMES[rc] || "Error"})`, readLastError());
+  else if (S.snap.last_settled_count > 0) showBanner("ok", `Deadline Settled (${S.snap.last_settled_count} clock hop${S.snap.last_settled_count > 1 ? "s" : ""})`, `Clock at ${fmtUtc(S.nowMs)}; state is now "${stName(S.spec, S.snap.state_idx)}".`);
+  else showBanner("info", "Clock Advanced", `Virtual clock is now ${fmtUtc(S.nowMs)}. No deadline due yet.`);
+}
+
+function toggleHold() {
+  if (!S.spec || !S.snap) return;
+  const actor = $("actor-input").value.trim() || "alice", roleIdx = Number($("role-select").value) || 0;
+  const nextHold = S.snap.is_held ? 0 : 1, idem = `hold-${S.stepSeq++}`;
+  let packed;
+  try { packed = packStrs([actor, idem, nextHold ? "Payment dispute hold" : "Hold resolved"]); } catch (err) {
+    showBanner("err", "Input Limit Exceeded", String(err && err.message || err));
+    return;
+  }
+  const [[aP, aL], [kP, kL], [rP, rL]] = packed;
+  const rc = S.ex.bf_hold(S.arenaPtr, S.arenaLen, nextHold, aP, aL, roleIdx, kP, kL, S.snap.rev, BigInt(S.nowMs), rP, rL);
+  if (!refreshSnap()) return;
+  if (rc !== 0) showBanner("err", `Hold Error #${rc} (${ERR_NAMES[rc] || "Error"})`, readLastError());
+  else showBanner("info", nextHold ? "Payment Hold Frozen" : "Payment Hold Released", nextHold ? "Non-hold-safe transitions frozen with PaymentHeld (409)." : "Transitions resumed and pending deadlines extended by frozen duration.");
+}
+
+function deliverOutbox(slot, ok01) {
+  if (!S.snap) return;
+  const item = (S.snap.outbox || []).find(o => o.slot === slot);
+  const atMs = item && item.next_attempt_at_ms > S.nowMs ? item.next_attempt_at_ms : S.nowMs;
+  if (atMs > S.nowMs) S.nowMs = atMs;
+  let packed;
+  try { packed = packStrs([ok01 ? "" : "simulated_upstream_503"]); } catch (err) {
+    showBanner("err", "Input Limit Exceeded", String(err && err.message || err));
+    return;
+  }
+  const [[eP, eL]] = packed;
+  const rc = S.ex.bf_outbox_deliver(S.arenaPtr, S.arenaLen, slot, ok01, BigInt(atMs), eP, eL);
+  if (!refreshSnap()) return;
+  if (rc !== 0) showBanner("err", `Outbox Error #${rc}`, readLastError());
+}
+
+function verifyAll31() {
+  if (!S.ex || !S.catalog.length) return;
+  const t0 = performance.now(), memBefore = S.ex.memory.buffer.byteLength;
+  let passed = 0, totalCfgs = 0, totalTrs = 0;
+  for (let i = 0; i < S.catalog.length; i++) {
+    const ok = S.ex.bf_formal_verify(S.arenaPtr, S.arenaLen, i) === 1;
+    const n = S.ex.bf_snapshot_json(S.arenaPtr, S.arenaLen, S.outPtr, OUT_CAP) >>> 0;
+    if (n === 0 || n > OUT_CAP) continue;
+    const sn = JSON.parse(readOut(n));
+    if (ok && sn.formal && sn.formal.passed_mask === 511) passed++;
+    totalCfgs += (sn.formal && sn.formal.explored_configs) || 0;
+    totalTrs += (sn.formal && sn.formal.explored_transitions) || 0;
+  }
+  const ms = performance.now() - t0, memDelta = S.ex.memory.buffer.byteLength - memBefore;
+  S.ex.bf_formal_verify(S.arenaPtr, S.arenaLen, S.wfIdx);
+  S.batchVerify = { passed, total: S.catalog.length, ms, totalCfgs, totalTrs, memDelta };
+  const badge = $("verify-all-badge");
+  badge.style.display = "inline-flex";
+  badge.className = "pill " + (passed === S.catalog.length ? "ok" : "bad");
+  badge.textContent = `${passed}/${S.catalog.length} PASSED (9/9) · ${ms.toFixed(1)}ms`;
+  S.tab = "formal"; refreshSnap();
+}
+
+function renderCatalog() {
+  const q = S.query.toLowerCase(); let html = "";
+  for (const [key, label] of CATS) {
+    const items = S.catalog.filter(w =>
+      w.category === key &&
+      (S.filter !== "money" || w.money_gated) &&
+      (S.filter !== "explicit" || w.requires_explicit_approval) &&
+      (!q || `${w.num} ${w.id} ${w.name} ${w.summary} ${label}`.toLowerCase().includes(q))
+    );
+    if (!items.length) continue;
+    html += `<div class="cat-group"><div class="cat-gtitle">${esc(label)} (${items.length})</div>` + items.map(w => {
+      const tags = (w.money_gated ? `<span class="tag m">$</span>` : "") + (w.requires_explicit_approval ? `<span class="tag e">YES</span>` : "") + (w.is_preset ? `<span class="tag p">PRESET</span>` : "");
+      return `<button class="wf-item${w.idx === S.wfIdx ? " active" : ""}" type="button" data-wf-idx="${w.idx}" data-wf-id="${esc(w.id)}" data-wf-preset="${w.is_preset ? 1 : 0}"><div class="wf-row"><span class="wf-name">#${w.num} ${esc(w.name)}</span><span>${tags}</span></div><div class="wf-meta"><span>${esc(w.id)}</span><span>&middot;</span><span>${w.state_count}s / ${w.transition_count}t</span></div></button>`;
+    }).join("") + `</div>`;
+  }
+  $("cat-list").innerHTML = html || `<div class="muted" style="padding:14px;text-align:center">No workflows match "${esc(S.query)}".</div>`;
+}
+
+function renderGraph() {
+  const spec = S.spec, snap = S.snap, n = spec.states.length, initI = stIdx(spec, spec.initial_state);
+  const depth = Array(n).fill(-1); depth[initI] = 0; const q = [initI];
+  while (q.length) { const u = q.shift(); for (const t of spec.transitions) { const f = stIdx(spec, t.from), to = stIdx(spec, t.to); if (f === u && depth[to] === -1) { depth[to] = depth[u] + 1; q.push(to); } } }
+  const maxD = Math.max(0, ...depth), layers = [];
+  for (let i = 0; i < n; i++) (layers[depth[i] < 0 ? maxD + 1 : depth[i]] ||= []).push(i);
+
+  const W = 114, H = 32, DX = 192, DY = 62, PX = 26, PY = 32;
+  const svgW = Math.max(540, PX * 2 + (layers.length - 1) * DX + W);
+  const svgH = Math.max(175, PY * 2 + (Math.max(...layers.map(l => l.length)) - 1) * DY + H + 20);
+  const pos = [];
+  layers.forEach((col, c) => { const y0 = (svgH - ((col.length - 1) * DY + H)) / 2; col.forEach((si, r) => { pos[si] = { x: PX + c * DX, y: y0 + r * DY }; }); });
+
+  const visited = collectVisited(spec, snap);
+  const pairSeen = {}; let edgesSvg = "";
+  spec.transitions.forEach((t, ti) => {
+    const f = stIdx(spec, t.from), to = stIdx(spec, t.to), a = pos[f], b = pos[to]; if (!a || !b) return;
+    const dup = pairSeen[f + ":" + to] = (pairSeen[f + ":" + to] || 0) + 1;
+    const isOut = f === snap.state_idx && !snap.is_terminal;
+    let d, lx, ly;
+    if (b.x > a.x) {
+      const x1 = a.x + W, y1 = a.y + H / 2, x2 = b.x, y2 = b.y + H / 2, cx = (x1 + x2) / 2, cy = (y1 + y2) / 2 - (dup - 1) * 18;
+      d = `M${x1},${y1} Q${cx},${cy} ${x2},${y2}`;
+      const tq = 0.64, uq = 1 - tq;
+      lx = uq * uq * x1 + 2 * uq * tq * cx + tq * tq * x2;
+      ly = uq * uq * y1 + 2 * uq * tq * cy + tq * tq * y2 - 4;
+    } else if (b.x === a.x) {
+      const x1 = a.x + W / 2, y1 = b.y > a.y ? a.y + H : a.y, y2 = b.y > a.y ? b.y : b.y + H, cx = x1 + 26 * dup, cy = (y1 + y2) / 2;
+      d = `M${x1},${y1} Q${cx},${cy} ${x1},${y2}`; lx = cx + 4; ly = cy;
+    } else {
+      const x1 = a.x + W / 2, x2 = b.x + W / 2, cy = Math.min(a.y, b.y) - 24 - dup * 12;
+      d = `M${x1},${a.y} Q${(x1 + x2) / 2},${cy} ${x2},${b.y}`; lx = (x1 + x2) / 2; ly = cy + 6;
+    }
+    const mk = isOut ? (t.by_clock ? "url(#arr-c)" : "url(#arr-a)") : "url(#arr-d)";
+    edgesSvg += `<path class="g-edge${t.by_clock ? " clock" : ""}${isOut ? " out" : ""}" d="${d}" marker-end="${mk}" data-tr-idx="${ti}"><title>${esc(t.action)} (${esc(stName(spec, f))} → ${esc(stName(spec, to))})</title></path>`;
+    if (isOut) edgesSvg += `<text class="g-elbl out" x="${lx}" y="${ly}" text-anchor="middle">${esc(t.action)}</text>`;
+  });
+
+  const nodesSvg = spec.states.map((st, i) => {
+    const p = pos[i], cls = "g-node" + (i === snap.state_idx ? " current" : visited.has(i) ? " visited" : "") + (st.terminal ? " term" : "");
+    const lbl = (st.name.length > 15 ? st.name.slice(0, 14) + "…" : st.name) + (st.approval_terminal ? " ✓" : st.deadline_after_ms > 0 ? " ⏱" : "");
+    return `<g class="${cls}" transform="translate(${p.x},${p.y})"><title>${esc(st.name)}${st.terminal ? " (terminal)" : ""}${st.deadline_after_ms > 0 ? " · deadline " + fmtDur(st.deadline_after_ms) : ""}</title><rect width="${W}" height="${H}" rx="7"/><text x="${W / 2}" y="${H / 2}">${esc(lbl)}</text></g>`;
+  }).join("");
+
+  const svg = $("graph-svg");
+  svg.setAttribute("viewBox", `0 0 ${svgW} ${svgH}`);
+  svg.innerHTML = `<defs><marker id="arr-d" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto"><path d="M0,1 L7,4 L0,7 Z" fill="var(--border-hi)"/></marker><marker id="arr-a" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto"><path d="M0,1 L7,4 L0,7 Z" fill="var(--accent)"/></marker><marker id="arr-c" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto"><path d="M0,1 L7,4 L0,7 Z" fill="var(--info)"/></marker></defs>${edgesSvg}${nodesSvg}`;
+  $("graph-meta").textContent = `${n} states · ${spec.transitions.length} transitions · ${layers.length} layers`;
+}
+
+function renderTransitions() {
+  const spec = S.spec, snap = S.snap, box = $("transitions-box");
+  if (!spec || !snap) return;
+  if (snap.is_terminal) {
+    box.innerHTML = `<div class="muted" style="grid-column:1/-1">Terminal state <strong>${esc(stName(spec, snap.state_idx))}</strong> reached (${snap.is_approval_terminal ? "Approval Terminal ✓" : "Terminal"}). Click <strong>Reset</strong> to replay.</div>`;
+    return;
+  }
+  let availMask = 0;
+  try {
+    const [[aP, aL]] = packStrs([$("actor-input").value.trim() || "alice"]);
+    availMask = S.ex.bf_available_actions_mask(S.arenaPtr, S.arenaLen, aP, aL, Number($("role-select").value) || 0, BigInt(S.nowMs)) >>> 0;
+  } catch (err) {
+    showBanner("err", "Input Limit Exceeded", String(err && err.message || err));
+  }
+  box.innerHTML = spec.transitions.filter(t => stIdx(spec, t.from) === snap.state_idx).map(t => {
+    const roles = spec.roles.filter((_, r) => (t.allowed_roles_mask >>> r) & 1).join(",");
+    const isAvail = !t.by_clock && (((availMask >>> t.action_idx) & 1) === 1);
+    const tags = (t.by_clock ? `<span class="pill info">CLOCK</span>` : isAvail ? `<span class="pill ok">READY</span>` : `<span class="pill">GUARDED</span>`) +
+      (t.requires_money_approval ? `<span class="pill warn">$ MONEY GATE</span>` : "") +
+      (t.forbid_same_actor_mask ? `<span class="pill purple">≠ SOD</span>` : "") +
+      (t.bumps_version ? `<span class="pill">v+1</span>` : "") +
+      (snap.is_held && !t.allowed_while_held ? `<span class="pill bad">HELD</span>` : "");
+    return `<button class="tr-btn${t.by_clock ? " clock-tr" : isAvail ? " ready" : ""}" type="button" data-tr-idx="${t.idx}" data-action="${esc(t.action)}" data-clock="${t.by_clock ? 1 : 0}"><div class="tr-top"><span class="tr-lbl">${esc(t.label || t.action)}</span><span class="mono muted" style="font-size:10.5px">${esc(roles)}</span></div><div class="tr-path">${esc(t.action)} &rarr; ${esc(stName(spec, t.to))}</div><div class="tr-tags">${tags}</div></button>`;
+  }).join("");
+}
+
+function renderArenaHtml(snap, compact) {
+  const a = snap.arena || {}, total = a.total_bytes || S.arenaLen;
+  const vals = [a.header_bytes || 0, a.identity_bytes || 0, (a.actors_used || 0) * 64, (a.idem_used || 0) * 128, (a.events_used || 0) * 128, (a.outbox_used || 0) * 128, a.bfs_bytes || 0, a.err_bytes || 0];
+  const used = Math.min(total, vals.reduce((x, y) => x + y, 0));
+  const bar = REGIONS.map((r, i) => vals[i] > 0 ? `<div class="arena-seg" style="width:${Math.max(1.2, (vals[i] / total) * 100).toFixed(2)}%;background:${r[1]}" title="${r[0]}: ${vals[i]} B"></div>` : "").join("");
+  if (compact) return `<div class="wf-row" style="font:10.5px var(--mono)"><span class="muted">ARENA 64KB (${used.toLocaleString()} / ${total.toLocaleString()} B)</span><span>${fmtHex(S.checksum)}</span></div><div class="arena-bar" style="height:10px">${bar}</div>`;
+  const slots = ["","",`${a.actors_used ?? 0}/${a.actors_cap ?? 0}`,`${a.idem_used ?? 0}/${a.idem_cap ?? 0}`,`${a.events_used ?? 0}/${a.events_cap ?? 0}`,`${a.outbox_used ?? 0}/${a.outbox_cap ?? 0}`,"fixed","fixed"];
+  const rows = REGIONS.map((r, i) => `<tr><td><span class="swatch" style="background:${r[1]}"></span>${r[0]}</td><td>${slots[i]}</td><td>${vals[i].toLocaleString()} B</td></tr>`).join("");
+  return `<div class="item-card" data-testid="arena-map"><div class="item-head"><span>Caller-Owned 64 KB Arena</span><span class="pill ok">${snap.alloc_count ?? 0} allocs/step</span></div><div class="arena-bar">${bar}</div><div class="item-sub">Checksum: <strong>${fmtHex(S.checksum)}</strong> &middot; Steps: ${snap.step_count ?? 0} &middot; Linear Mem: ${(S.ex.memory.buffer.byteLength / 1024).toFixed(0)} KB</div></div><table class="arena-table"><thead><tr><th>Region</th><th>Slots</th><th>Bytes</th></tr></thead><tbody>${rows}<tr><td><span class="swatch" style="background:var(--border)"></span>Free / Slack</td><td>&mdash;</td><td>${Math.max(0, total - used).toLocaleString()} B</td></tr></tbody></table>`;
+}
+
+function renderInspector() {
+  const snap = S.snap, spec = S.spec;
+  const f = snap.formal || { ok: false, passed_mask: 0, explored_configs: 0, explored_transitions: 0 };
+  const evList = snap.events || [], obList = snap.outbox || [];
+  const fPassed = THEOREMS.reduce((c, _, i) => c + (((f.passed_mask >>> i) & 1) ? 1 : 0), 0);
+  document.querySelector('[data-tab="audit"]').textContent = `Audit (${evList.length})`;
+  document.querySelector('[data-tab="outbox"]').textContent = `Outbox (${obList.length})`;
+  document.querySelector('[data-tab="formal"]').textContent = `Formal (${fPassed}/9)`;
+  document.querySelector('[data-tab="arena"]').textContent = "Arena 64K";
+  document.querySelectorAll(".tab-btn").forEach(b => b.classList.toggle("active", b.dataset.tab === S.tab));
+
+  const body = $("tab-body");
+  if (S.tab === "audit") {
+    const evs = [...evList].reverse();
+    body.innerHTML = evs.length ? evs.map(e => {
+      const fromLbl = stName(spec, evFrom(e), "init");
+      const toLbl = stName(spec, evTo(e), "—");
+      const roleLbl = spec.roles[e.role_idx] ?? (e.role_idx !== undefined && e.role_idx !== null ? `role#${e.role_idx}` : "system");
+      const actorLbl = e.by_clock ? "CLOCK" : `${esc(e.actor_id || "system")} (${esc(roleLbl)})`;
+      return `<div class="item-card"><div class="item-head"><span>#${e.seq ?? 0} ${esc(e.action || "event")}</span><span class="pill ${e.by_clock ? "info" : ""}">rev ${e.rev ?? 0} · v${e.version ?? 0}</span></div><div class="item-sub">${esc(fromLbl)} &rarr; <strong>${esc(toLbl)}</strong></div><div class="item-sub">${actorLbl} &middot; key:${esc(e.idem_key || "—")}${e.money_approved ? " · $OK" : ""}</div><div class="item-sub">${fmtUtc(e.at_ms)}${e.note ? " &middot; " + esc(e.note) : ""}</div></div>`;
+    }).join("") : `<div class="muted">No events recorded yet.</div>`;
+  } else if (S.tab === "outbox") {
+    body.innerHTML = obList.length ? obList.map(o => {
+      const st = obStatus(o.status), cls = st === "delivered" ? "ok" : st === "dead_letter" ? "bad" : "warn";
+      const btns = st === "pending" ? `<div class="btn-group" style="margin-top:4px"><button class="btn-xs" data-ob-ok="${o.slot}" type="button">Deliver OK</button><button class="btn-xs" data-ob-fail="${o.slot}" type="button">Simulate Fail</button></div>` : "";
+      return `<div class="item-card"><div class="item-head"><span>${esc(o.topic || "event")}</span><span class="pill ${cls}">${esc(st)}</span></div><div class="item-sub">${esc(obChan(o.channel))} &middot; ${o.is_test_mode ? "TEST" : "LIVE"} &middot; attempts ${o.attempts ?? 0}/${o.max_attempts ?? 5}</div>${o.last_error ? `<div class="item-sub" style="color:var(--accent-hi)">err: ${esc(o.last_error)}</div>` : ""}${btns}</div>`;
+    }).join("") : `<div class="muted">Transactional outbox is empty.</div>`;
+  } else if (S.tab === "formal") {
+    const thRows = THEOREMS.map((name, i) => { const ok = ((f.passed_mask >>> i) & 1) === 1; return `<div class="th-row"><span>${i + 1}. ${name}</span><span class="pill ${ok ? "ok" : "bad"}">${ok ? "PASS" : "FAIL"}</span></div>`; }).join("");
+    const bv = S.batchVerify;
+    const batchHtml = bv ? `<div class="item-card" style="margin-top:4px"><div class="item-head"><span>All-31 WASM Proof</span><span class="pill ${bv.passed === bv.total ? "ok" : "bad"}">${bv.passed}/${bv.total} PASSED</span></div><div class="item-sub">${bv.ms.toFixed(1)} ms &middot; ${bv.totalCfgs.toLocaleString()} configs &middot; ${bv.totalTrs.toLocaleString()} edges &middot; mem Δ ${bv.memDelta} B</div></div>` : "";
+    body.innerHTML = `<div class="item-card"><div class="item-head"><span>BFS Formal Checker (WASM)</span><span class="pill ${f.ok ? "ok" : "bad"}">${fPassed}/9 THEOREMS</span></div><div class="item-sub">Explored ${f.explored_configs ?? 0} configs &middot; ${f.explored_transitions ?? 0} transitions inside caller arena</div></div>${thRows}${batchHtml}`;
+  } else {
+    body.innerHTML = renderArenaHtml(snap, false);
+  }
+  $("mini-arena").innerHTML = renderArenaHtml(snap, true);
+}
+
+function renderAll() {
+  if (traceRows.length) closeTrace();
+  const spec = S.spec, snap = S.snap; if (!spec || !snap) return;
+  $("wf-title").textContent = `#${spec.num} ${spec.name}`;
+  $("wf-summary").textContent = spec.summary;
+  $("alloc-pill").textContent = `${snap.alloc_count ?? 0} allocs/step`;
+  $("checksum-pill").textContent = fmtHex(S.checksum);
+  $("mode-toggle").textContent = S.isTestMode ? "Test Mode" : "Live Mode";
+  $("clock-display").textContent = `Clock: ${fmtUtc(S.nowMs)}`;
+  $("money-wrap").classList.toggle("gated", !!spec.policy.money_gated);
+  const p = spec.policy;
+  $("wf-policies").innerHTML = (p.money_gated ? `<span class="pill warn">money_gated</span>` : "") + (p.requires_explicit_approval ? `<span class="pill info">explicit_approval</span>` : "") + (!p.allow_self_approval ? `<span class="pill purple">no_self_approval</span>` : "") + (p.require_version_match ? `<span class="pill">version_lock</span>` : "") + (p.freeze_on_payment_hold ? `<span class="pill">freeze_on_hold</span>` : "");
+
+  const duePill = snap.due_at_ms > 0 ? `<span class="pill info">Due in ${fmtDur(snap.due_at_ms - S.nowMs)}</span>` : "";
+  $("status-strip").innerHTML = `<span class="state-now${snap.is_terminal ? " term" : ""}" data-testid="state-badge">${esc(stName(spec, snap.state_idx))}</span><span class="pill">rev ${snap.rev ?? 0}</span><span class="pill">v${snap.version ?? 0}</span><span class="pill">revs ${snap.revisions_used ?? 0}</span><span class="pill">retries ${snap.retries_used ?? 0}</span>${snap.is_held ? `<span class="pill bad">PAYMENT HELD</span>` : ""}${snap.last_replayed ? `<span class="pill info">REPLAYED</span>` : ""}${duePill}`;
+
+  const visited = collectVisited(spec, snap);
+  $("stepper").innerHTML = spec.states.map((st, i) => (i > 0 ? `<span class="step-sep">&rsaquo;</span>` : "") + `<span class="step-node${i === snap.state_idx ? " current" : visited.has(i) ? " visited" : ""}${st.terminal ? " terminal" : ""}">${esc(st.name)}</span>`).join("");
+
+  $("hold-btn").disabled = !p.freeze_on_payment_hold || snap.is_terminal;
+  $("hold-btn").textContent = snap.is_held ? "Release Payment Hold" : "Freeze Payment Hold";
+  $("clock-next").disabled = !(snap.due_at_ms > 0) || snap.is_terminal;
+  renderCatalog(); renderGraph(); renderTransitions(); renderInspector();
+}
+
+function applyTheme(t) {
+  document.documentElement.setAttribute("data-theme", t);
+  $("theme-toggle").textContent = t === "dark" ? "Light" : "Dark";
+  try { localStorage.setItem("bf_theme", t); } catch (_) {}
+}
+
+function bindEvents() {
+  bindTrace();
+  $("drawer-btn").onclick = () => $("cat-pane").classList.toggle("open");
+  $("theme-toggle").onclick = () => applyTheme(document.documentElement.getAttribute("data-theme") === "dark" ? "light" : "dark");
+  $("mode-toggle").onclick = () => { S.isTestMode = !S.isTestMode; initWorkflow(S.wfIdx, false); };
+  $("reset-btn").onclick = () => initWorkflow(S.wfIdx, true);
+  $("verify-all-btn").onclick = verifyAll31;
+  $("err-close").onclick = hideBanner;
+  $("hold-btn").onclick = toggleHold;
+  $("clock-1h").onclick = () => advanceClock(36e5, false);
+  $("clock-24h").onclick = () => advanceClock(864e5, false);
+  $("clock-7d").onclick = () => advanceClock(7 * 864e5, false);
+  $("clock-next").onclick = () => advanceClock(0, true);
+  $("reuse-idem-btn").onclick = () => { if (S.lastIdem) $("idem-input").value = S.lastIdem; };
+  $("fresh-idem-btn").onclick = () => { $("idem-input").value = `step-${++S.stepSeq}`; };
+  $("role-select").onchange = renderTransitions; $("actor-input").oninput = renderTransitions;
+  $("cat-search").oninput = e => { S.query = e.target.value; renderCatalog(); };
+  document.querySelectorAll("[data-filter]").forEach(b => b.onclick = () => { S.filter = b.dataset.filter; document.querySelectorAll("[data-filter]").forEach(x => x.classList.toggle("active", x === b)); renderCatalog(); });
+  document.querySelectorAll("[data-actor]").forEach(b => b.onclick = () => { $("actor-input").value = b.dataset.actor; renderTransitions(); });
+  document.querySelectorAll(".tab-btn").forEach(b => b.onclick = () => { S.tab = b.dataset.tab; renderInspector(); });
+  $("cat-list").onclick = e => { const b = e.target.closest("[data-wf-idx]"); if (!b) return; $("cat-pane").classList.remove("open"); initWorkflow(Number(b.dataset.wfIdx), true); };
+  $("transitions-box").onclick = e => {
+    const b = e.target.closest("[data-tr-idx]"); if (!b) return;
+    if (b.dataset.clock === "1") { advanceClock(0, true); return; }
+    const tr = S.spec.transitions.find(t => t.idx === Number(b.dataset.trIdx)); if (tr) execTransition(tr);
+  };
+  $("graph-svg").onclick = e => {
+    if (traceRows.length) return;
+    const p = e.target.closest("[data-tr-idx]"); if (!p) return;
+    const tr = S.spec.transitions[Number(p.dataset.trIdx)]; if (!tr || stIdx(S.spec, tr.from) !== S.snap.state_idx) return;
+    if (tr.by_clock) advanceClock(0, true); else execTransition(tr);
+  };
+  $("tab-body").onclick = e => {
+    const okBtn = e.target.closest("[data-ob-ok]"); if (okBtn) { deliverOutbox(Number(okBtn.dataset.obOk), 1); return; }
+    const failBtn = e.target.closest("[data-ob-fail]"); if (failBtn) deliverOutbox(Number(failBtn.dataset.obFail), 0);
+  };
+}
+
+async function boot() {
+  try { const saved = localStorage.getItem("bf_theme"); if (saved === "light" || saved === "dark") applyTheme(saved); } catch (_) {}
+  bindEvents();
+  try {
+    const bytes = Uint8Array.from(atob(WASM_B64), c => c.charCodeAt(0));
+    const { instance } = await WebAssembly.instantiate(bytes, {});
+    const ex = instance.exports;
+    if (ex.__wasm_call_ctors) ex.__wasm_call_ctors();
+    S.ex = ex;
+    S.arenaLen = ex.bf_arena_size() >>> 0;
+    S.arenaPtr = ex.blood_alloc(S.arenaLen, 16) >>> 0;
+    S.outPtr = ex.blood_alloc(OUT_CAP, 16) >>> 0;
+    S.inPtr = ex.blood_alloc(IN_CAP, 16) >>> 0;
+    const curPill = $("wasm-size-pill").textContent;
+    const sz = !WASM_SIZE_LABEL.startsWith("__") ? WASM_SIZE_LABEL : (!curPill.includes("__") ? curPill.replace(/^WASM\s*·\s*/, "") : `${(bytes.length / 1024).toFixed(1)} KB`);
+    const catB = `${(ex.bf_catalog_bytes_len() / 1024).toFixed(1)} KB`;
+    $("wasm-size-pill").textContent = `WASM · ${sz}`;
+    $("wasm-size-pill").title = `Embedded binary catalog: ${catB}`;
+    const catLen = ex.bf_catalog_summary_json(S.outPtr, OUT_CAP) >>> 0;
+    if (catLen === 0 || catLen > OUT_CAP) throw new Error(`bf_catalog_summary_json returned ${catLen} bytes.`);
+    S.catalog = JSON.parse(readOut(catLen));
+    initWorkflow(0, true);
+  } catch (err) {
+    showBanner("err", "WASM Boot Failed", String(err && err.message || err));
+  }
+}
+boot();
+</script>
+</body>
+</html>

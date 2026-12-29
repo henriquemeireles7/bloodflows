@@ -1,0 +1,389 @@
+namespace bloodflows.cli
+
+priv fn parse_nonneg_i64(raw: str) -> Option<i64> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || trimmed.len() > 18u64 {
+        return .None
+    }
+    let acc = 0i64
+    for i in 0u64..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        acc = acc * 10i64 + (b - 48u8).to_i64()
+    }
+    .Some(acc)
+}
+
+priv fn pad2_i64(v: i64) -> str {
+    if v < 10i64 { "0$v" } else { "$v" }
+}
+
+priv fn pad4_i64(v: i64) -> str {
+    if v < 10i64 { return "000$v" }
+    if v < 100i64 { return "00$v" }
+    if v < 1000i64 { return "0$v" }
+    "$v"
+}
+
+// Formats epoch milliseconds as UTC YYYY-MM-DD HH:MM UTC using Hinnant civil conversion.
+priv fn format_utc_minute(ms: i64) -> str {
+    let days = ms / 86_400_000i64
+    let z = days + 719_468i64
+    let era = (if z >= 0i64 { z } else { z - 146_096i64 }) / 146_097i64
+    let doe = z - era * 146_097i64
+    let yoe = (doe - doe / 1460i64 + doe / 36_524i64 - doe / 146_096i64) / 365i64
+    let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp = (5i64 * doy + 2i64) / 153i64
+    let day = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let month = if mp < 10i64 { mp + 3i64 } else { mp - 9i64 }
+    let year = yoe + era * 400i64 + (if month <= 2i64 { 1i64 } else { 0i64 })
+    let mins = (ms % 86_400_000i64) / 60_000i64
+    let hour = mins / 60i64
+    let minute = mins % 60i64
+    "${pad4_i64(year)}-${pad2_i64(month)}-${pad2_i64(day)} ${pad2_i64(hour)}:${pad2_i64(minute)} UTC"
+}
+
+priv fn wall_now_ms() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000i64
+}
+
+priv fn schedule_usage() -> str {
+    let out = "Usage:\n"
+    out.push("  bloodflows schedule next <cron> [--after-ms <N>] [--count <K>] [--json]\n")
+    out.push("  bloodflows schedule add --db <path> --project <id> --id <sched-id> --workflow <wf-id> --cron <expr> --actor <actor> --role <role> [--now-ms <N>] [--test-mode] [--json]\n")
+    out.push("  bloodflows schedule list --db <path> --project <id> [--all] [--limit <N>] [--json]\n")
+    out.push("  bloodflows schedule disable --db <path> --project <id> --id <sched-id> [--now-ms <N>] [--json]\n")
+    out.push("  bloodflows schedule enable --db <path> --project <id> --id <sched-id> [--now-ms <N>] [--json]\n")
+    out.push("  bloodflows schedule delete --db <path> --project <id> --id <sched-id> [--json]\n")
+    out.push("  bloodflows schedule tick --db <path> --project <id> [--now-ms <N>] [--limit <N>] [--json]\n")
+    out
+}
+
+priv fn schedule_json(s: bloodflows.adapters.WorkflowSchedule) -> str {
+    let en = if s.enabled { "true" } else { "false" }
+    let tm = if s.is_test_mode { "true" } else { "false" }
+    let lf = match s.last_fired_at_ms { .Some(v) => "$v", .None => "null" }
+    let out = "{\"id\":${std.json.encode(s.id)},\"project_id\":${std.json.encode(s.project_id)}"
+    out.push(",\"workflow_id\":${std.json.encode(s.workflow_id)},\"cron\":${std.json.encode(s.cron_expr)}")
+    out.push(",\"actor_id\":${std.json.encode(s.actor_id)},\"actor_role\":${std.json.encode(s.actor_role)}")
+    out.push(",\"enabled\":$en,\"is_test_mode\":$tm,\"next_fire_at_ms\":${s.next_fire_at_ms}")
+    out.push(",\"next_fire_utc\":${std.json.encode(format_utc_minute(s.next_fire_at_ms))},\"last_fired_at_ms\":$lf}")
+    out
+}
+
+priv fn cmd_schedule_next(args: [str]) -> CliOutput needs { std.sys.Clock } {
+    if args.is_empty() { return err_out("Expected cron expression. Run 'bloodflows schedule --help'.\n") }
+    let expr = args[0u64]
+    let after_ms = wall_now_ms()
+    let count = 1u64
+    let as_json = false
+    let i = 1u64
+    while i < args.len {
+        let a = args[i]
+        if a == "--json" {
+            as_json = true
+            i = i + 1u64
+        } else if a == "--after-ms" && (i + 1u64) < args.len {
+            let .Some(v) = parse_nonneg_i64(args[i + 1u64]) else { return err_out("Invalid --after-ms value.\n") }
+            after_ms = v
+            i = i + 2u64
+        } else if a == "--count" && (i + 1u64) < args.len {
+            let .Some(c) = parse_u64_pos(args[i + 1u64]) else { return err_out("Invalid --count value.\n") }
+            count = std.num.min(c, 100u64)
+            i = i + 2u64
+        } else {
+            return err_out("Unknown option for 'schedule next': \"$a\"\n")
+        }
+    }
+    let spec = match try bloodflows.core.parse_cron(expr) {
+        .Ok(s) => s,
+        .Err(e) => return err_out("${e.violation}: ${e.why}\n"),
+    }
+    let fires: Vec<i64> = []
+    let cursor = after_ms
+    for _ in 0u64..count {
+        match try bloodflows.core.next_fire_after(spec, cursor) {
+            .Ok(t) => {
+                fires.push(t)
+                cursor = t
+            },
+            .Err(e) => return err_out("${e.violation}: ${e.why}\n"),
+        }
+    }
+    if as_json {
+        let out = "{\"cron\":${std.json.encode(expr)},\"after_ms\":$after_ms,\"fires\":["
+        for j in 0u64..fires.len() {
+            if j > 0u64 { out.push(",") }
+            out.push("{\"fire_at_ms\":${fires[j]},\"utc\":${std.json.encode(format_utc_minute(fires[j]))}}")
+        }
+        out.push("]}\n")
+        return ok_out(out)
+    }
+    let out = ""
+    for t in fires {
+        out.push("$t  ${format_utc_minute(t)}\n")
+    }
+    ok_out(out)
+}
+
+priv struct AddSchedFlags {
+    db: str = "",
+    project: str = "",
+    id: str = "",
+    workflow: str = "",
+    cron: str = "",
+    actor: str = "",
+    role: str = "",
+    now_ms: Option<i64> = .None,
+    test_mode: bool = false,
+    as_json: bool = false,
+}
+
+priv fn parse_add_flags(args: [str]) -> Result<AddSchedFlags, str> {
+    let f = AddSchedFlags {}
+    let i = 0u64
+    while i < args.len {
+        let a = args[i]
+        if a == "--test-mode" { f.test_mode = true; i = i + 1u64; continue }
+        if a == "--json" { f.as_json = true; i = i + 1u64; continue }
+        if (i + 1u64) >= args.len { return .Err("Missing value for option \"$a\".\n") }
+        let v = args[i + 1u64]
+        if a == "--db" { f.db = v.clone() }
+        else if a == "--project" { f.project = v.clone() }
+        else if a == "--id" { f.id = v.clone() }
+        else if a == "--workflow" { f.workflow = v.clone() }
+        else if a == "--cron" { f.cron = v.clone() }
+        else if a == "--actor" { f.actor = v.clone() }
+        else if a == "--role" { f.role = v.clone() }
+        else if a == "--now-ms" {
+            let .Some(n) = parse_nonneg_i64(v) else { return .Err("Invalid --now-ms value.\n") }
+            f.now_ms = .Some(n)
+        } else {
+            return .Err("Unknown option for 'schedule add': \"$a\"\n")
+        }
+        i = i + 2u64
+    }
+    if f.db.is_empty() || f.project.is_empty() || f.id.is_empty() || f.workflow.is_empty() || f.cron.is_empty() || f.actor.is_empty() || f.role.is_empty() {
+        return .Err("schedule add requires --db, --project, --id, --workflow, --cron, --actor, and --role.\n")
+    }
+    .Ok(f)
+}
+
+priv fn cmd_schedule_add(args: [str]) -> CliOutput needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let f = match parse_add_flags(args) { .Ok(v) => v, .Err(msg) => return err_out(msg) }
+    let .Some(entry) = resolve_catalog_entry(f.workflow) else {
+        return err_out("Unknown workflow \"${f.workflow}\".\n")
+    }
+    let .Ok(compiled) = try bloodflows.core.compile_workflow(entry.spec) else {
+        return err_out("Cannot compile workflow \"${f.workflow}\".\n")
+    }
+    if !compiled.roles.contains(f.role) {
+        return err_out("Role \"${f.role}\" is not declared on workflow \"${compiled.spec.id}\".\n")
+    }
+    let .Ok(store) = move try bloodflows.adapters.SqliteWorkflowStore.open_wal(f.db) else {
+        return err_out("Cannot open workflow database.\n")
+    }
+    defer bloodflows.adapters.SqliteWorkflowStore.close(move store)
+    let req = bloodflows.adapters.RegisterScheduleRequest {
+        project_id: f.project,
+        id: f.id,
+        workflow_id: compiled.spec.id,
+        cron_expr: f.cron,
+        actor_id: f.actor,
+        actor_role: f.role,
+        is_test_mode: f.test_mode,
+        now_ms: f.now_ms ?? wall_now_ms(),
+    }
+    match try bloodflows.adapters.register_schedule(mut store, req) {
+        .Ok(s) => if f.as_json {
+            ok_out("${schedule_json(s)}\n")
+        } else {
+            ok_out("Registered schedule ${s.id} (${s.workflow_id}) next_fire=${s.next_fire_at_ms} (${format_utc_minute(s.next_fire_at_ms)})\n")
+        },
+        .Err(e) => err_out("${e.violation}: ${e.why}\n"),
+    }
+}
+
+priv struct CommonSchedFlags {
+    db: str = "",
+    project: str = "",
+    id: str = "",
+    now_ms: Option<i64> = .None,
+    limit: u64 = 100u64,
+    include_all: bool = false,
+    as_json: bool = false,
+}
+
+priv fn apply_common_sched_kv(sub: str, mut f: CommonSchedFlags, a: str, v: str) -> Result<bool, str> {
+    if a == "--db" { f.db = v.clone(); return .Ok(true) }
+    if a == "--project" { f.project = v.clone(); return .Ok(true) }
+    if a == "--id" && (sub == "disable" || sub == "enable" || sub == "delete") { f.id = v.clone(); return .Ok(true) }
+    if a == "--now-ms" && (sub == "disable" || sub == "enable" || sub == "tick") {
+        let .Some(n) = parse_nonneg_i64(v) else { return .Err("Invalid --now-ms value.\n") }
+        f.now_ms = .Some(n)
+        return .Ok(true)
+    }
+    if a == "--limit" && (sub == "list" || sub == "tick") {
+        let .Some(l) = parse_u64_pos(v) else { return .Err("Invalid --limit value.\n") }
+        f.limit = l
+        return .Ok(true)
+    }
+    .Err("Unknown option for 'schedule $sub': \"$a\"\n")
+}
+
+priv fn parse_common_sched_flags(sub: str, args: [str]) -> Result<CommonSchedFlags, str> {
+    let f = CommonSchedFlags {}
+    let i = 0u64
+    while i < args.len {
+        let a = args[i]
+        if a == "--json" { f.as_json = true; i = i + 1u64; continue }
+        if a == "--all" && sub == "list" { f.include_all = true; i = i + 1u64; continue }
+        if (i + 1u64) >= args.len { return .Err("Missing value for option \"$a\".\n") }
+        match apply_common_sched_kv(sub, mut f, a, args[i + 1u64]) {
+            .Ok(_) => { i = i + 2u64 },
+            .Err(msg) => return .Err(msg),
+        }
+    }
+    if f.db.is_empty() || f.project.is_empty() {
+        return .Err("schedule $sub requires --db and --project.\n")
+    }
+    if (sub == "disable" || sub == "enable" || sub == "delete") && f.id.is_empty() {
+        return .Err("schedule $sub requires --id.\n")
+    }
+    .Ok(f)
+}
+
+priv fn cmd_schedule_list(args: [str]) -> CliOutput needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let f = match parse_common_sched_flags("list", args) { .Ok(v) => v, .Err(msg) => return err_out(msg) }
+    let .Ok(store) = move try bloodflows.adapters.SqliteWorkflowStore.open_wal(f.db) else {
+        return err_out("Cannot open workflow database.\n")
+    }
+    defer bloodflows.adapters.SqliteWorkflowStore.close(move store)
+    let .Ok(rows) = try bloodflows.adapters.list_schedules(mut store, f.project, f.include_all, f.limit) else {
+        return err_out("Cannot list schedules.\n")
+    }
+    if f.as_json {
+        let out = "["
+        for j in 0u64..rows.len() {
+            if j > 0u64 { out.push(",") }
+            out.push(schedule_json(rows[j]))
+        }
+        out.push("]\n")
+        return ok_out(out)
+    }
+    let out = ""
+    for s in rows {
+        let st = if s.enabled { "enabled" } else { "disabled" }
+        out.push("${s.id} | ${s.workflow_id} | ${s.cron_expr} | $st | next=${s.next_fire_at_ms} (${format_utc_minute(s.next_fire_at_ms)})\n")
+    }
+    out.push("Total: ${rows.len()} schedules\n")
+    ok_out(out)
+}
+
+priv fn cmd_schedule_toggle_delete(sub: str, args: [str]) -> CliOutput needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let f = match parse_common_sched_flags(sub, args) { .Ok(v) => v, .Err(msg) => return err_out(msg) }
+    let .Ok(store) = move try bloodflows.adapters.SqliteWorkflowStore.open_wal(f.db) else {
+        return err_out("Cannot open workflow database.\n")
+    }
+    defer bloodflows.adapters.SqliteWorkflowStore.close(move store)
+    let res = if sub == "disable" {
+        try bloodflows.adapters.disable_schedule(mut store, f.project, f.id, f.now_ms ?? wall_now_ms())
+    } else {
+        try bloodflows.adapters.delete_schedule(mut store, f.project, f.id)
+    }
+    match res {
+        .Ok(changed) => if f.as_json {
+            let ch = if changed { "true" } else { "false" }
+            ok_out("{\"ok\":true,\"id\":${std.json.encode(f.id)},\"changed\":$ch}\n")
+        } else {
+            ok_out("schedule $sub ${f.id} changed=$changed\n")
+        },
+        .Err(e) => err_out("${e.violation}: ${e.why}\n"),
+    }
+}
+
+priv fn cmd_schedule_enable(args: [str]) -> CliOutput needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let f = match parse_common_sched_flags("enable", args) { .Ok(v) => v, .Err(msg) => return err_out(msg) }
+    let .Ok(store) = move try bloodflows.adapters.SqliteWorkflowStore.open_wal(f.db) else {
+        return err_out("Cannot open workflow database.\n")
+    }
+    defer bloodflows.adapters.SqliteWorkflowStore.close(move store)
+    match try bloodflows.adapters.enable_schedule(mut store, f.project, f.id, f.now_ms ?? wall_now_ms()) {
+        .Ok(.Some(s)) => if f.as_json {
+            ok_out("${schedule_json(s)}\n")
+        } else {
+            ok_out("Enabled schedule ${s.id} (${s.workflow_id}) next_fire=${s.next_fire_at_ms} (${format_utc_minute(s.next_fire_at_ms)})\n")
+        },
+        .Ok(.None) => err_out("Schedule \"${f.id}\" not found.\n"),
+        .Err(e) => err_out("${e.violation}: ${e.why}\n"),
+    }
+}
+
+priv fn compile_specs_for_ids(wf_ids: [str]) -> Vec<bloodflows.core.CompiledWorkflow> {
+    let out: Vec<bloodflows.core.CompiledWorkflow> = []
+    for wf_id in wf_ids {
+        if resolve_catalog_entry(wf_id) is .Some(entry) {
+            match try bloodflows.core.compile_workflow(entry.spec) {
+                .Ok(c) => out.push(move c),
+                .Err(_) => (),
+            }
+        }
+    }
+    out
+}
+
+priv fn render_tick_output(rep: bloodflows.adapters.ScheduleTickReport, as_json: bool) -> str {
+    if as_json {
+        let out = "{\"ok\":true,\"fired_count\":${rep.fired.len()},\"skipped_missing_spec\":${rep.skipped_missing_spec},\"skipped_disabled\":${rep.skipped_disabled},\"failed_count\":${rep.failed_count},\"fired\":["
+        for i in 0u64..rep.fired.len() {
+            if i > 0u64 { out.push(",") }
+            let f = rep.fired[i]
+            let r = if f.replayed { "true" } else { "false" }
+            out.push("{\"schedule_id\":${std.json.encode(f.schedule_id)},\"workflow_id\":${std.json.encode(f.workflow_id)}")
+            out.push(",\"instance_id\":${std.json.encode(f.instance_id)},\"fire_at_ms\":${f.fire_at_ms}")
+            out.push(",\"next_fire_at_ms\":${f.next_fire_at_ms},\"replayed\":$r}")
+        }
+        out.push("]}\n")
+        return out
+    }
+    let out = ""
+    for f in rep.fired {
+        out.push("fired ${f.schedule_id} -> ${f.instance_id} (${f.workflow_id}) at=${f.fire_at_ms} next=${f.next_fire_at_ms} replayed=${f.replayed}\n")
+    }
+    out.push("Tick complete: fired=${rep.fired.len()} skipped_missing=${rep.skipped_missing_spec} failed=${rep.failed_count}\n")
+    out
+}
+
+priv fn cmd_schedule_tick(args: [str]) -> CliOutput needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let f = match parse_common_sched_flags("tick", args) { .Ok(v) => v, .Err(msg) => return err_out(msg) }
+    let now_ms = f.now_ms ?? wall_now_ms()
+    let .Ok(store) = move try bloodflows.adapters.SqliteWorkflowStore.open_wal(f.db) else {
+        return err_out("Cannot open workflow database.\n")
+    }
+    defer bloodflows.adapters.SqliteWorkflowStore.close(move store)
+    let .Ok(due_wf_ids) = try bloodflows.adapters.list_due_schedule_workflow_ids(mut store, f.project, now_ms, f.limit) else {
+        return err_out("Cannot load due schedules.\n")
+    }
+    let specs = compile_specs_for_ids(due_wf_ids.view_of())
+    match try bloodflows.adapters.tick_schedules(mut store, specs.view_of(), f.project, now_ms, f.limit) {
+        .Ok(rep) => ok_out(render_tick_output(rep, f.as_json)),
+        .Err(e) => err_out("${e.violation}: ${e.why}\n"),
+    }
+}
+
+pub fn cmd_schedule(args: [str]) -> CliOutput needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if args.is_empty() || args[0u64] == "--help" || args[0u64] == "-h" || args[0u64] == "help" {
+        return ok_out(schedule_usage())
+    }
+    let sub = args[0u64]
+    let rest = args[1u64..args.len]
+    if sub == "next" { return cmd_schedule_next(rest) }
+    if sub == "add" { return cmd_schedule_add(rest) }
+    if sub == "list" { return cmd_schedule_list(rest) }
+    if sub == "enable" { return cmd_schedule_enable(rest) }
+    if sub == "disable" || sub == "delete" { return cmd_schedule_toggle_delete(sub, rest) }
+    if sub == "tick" { return cmd_schedule_tick(rest) }
+    err_out("Unknown schedule subcommand \"$sub\".\n${schedule_usage()}")
+}

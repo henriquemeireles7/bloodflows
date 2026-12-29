@@ -1,0 +1,193 @@
+namespace bloodflows.adapters
+
+priv fn sched_test_spec() -> bloodflows.core.CompiledWorkflow fails { bloodflows.core.WorkflowError } {
+    bloodflows.core.compile_workflow(test_money_approval_spec())?
+}
+
+test "scheduler CRUD, idempotency, conflict rejection, tenant isolation and due-index plan" {
+    provide { std.sys.Host } {
+        let .Ok(store) = move try SqliteWorkflowStore.open_memory() else { assert false; return }
+        defer SqliteWorkflowStore.close(move store)
+
+        let t0 = 1_767_225_600_000i64 // 2026-01-01 00:00 UTC
+        let req = RegisterScheduleRequest {
+            project_id: "tenant-a",
+            id: "hourly-check",
+            workflow_id: "payout_approval",
+            cron_expr: "0 * * * *",
+            actor_id: "sched-bot",
+            actor_role: "creator",
+            is_test_mode: true,
+            now_ms: t0,
+        }
+        let .Ok(s1) = try register_schedule(mut store, req.clone()) else { assert false; return }
+        assert s1.enabled && s1.next_fire_at_ms == t0 + 3_600_000i64 && s1.last_fired_at_ms.is_none()
+
+        // Identical re-registration is idempotent.
+        let .Ok(s2) = try register_schedule(mut store, req.clone()) else { assert false; return }
+        assert s2 == s1
+
+        // Conflicting re-registration is refused with 409 AlreadyExists.
+        let conflict = RegisterScheduleRequest { cron_expr: "*/15 * * * *", ..req.clone() }
+        let .Err(ce) = try register_schedule(mut store, conflict) else { assert false; return }
+        assert ce.code == .AlreadyExists && ce.status == 409u16
+
+        // Invalid cron expression is rejected fail-closed.
+        let bad_cron = RegisterScheduleRequest { id: "bad-cron", cron_expr: "0 0 30 2 *", ..req }
+        let .Err(be) = try register_schedule(mut store, bad_cron) else { assert false; return }
+        assert be.code == .InvalidSpec
+
+        // Strict tenant isolation: tenant-b sees zero schedules.
+        assert (try get_schedule(mut store, "tenant-b", "hourly-check")) is .Ok(.None)
+        let .Ok(b_list) = try list_schedules(mut store, "tenant-b", true, 50u64) else { assert false; return }
+        assert b_list.is_empty()
+
+        // Due query uses idx_wf_schedules_due (no TableScan).
+        let q_params: Vec<bsqlite.OwnedVal> = [
+            bloodkit.sqlite.sql_text("tenant-a"),
+            bloodkit.sqlite.sql_int(t0 + 3_600_000i64),
+            bloodkit.sqlite.sql_int(50i64),
+        ]
+        let rs = store.db.query_params(
+            "SELECT id FROM workflow_schedules WHERE project_id = ?1 AND enabled = 1 AND next_fire_at_ms <= ?2 ORDER BY next_fire_at_ms, id LIMIT ?3",
+            q_params.view_of(),
+        )?
+        assert !(rs.outcome.plan is .TableScan) && rs.rows.len() == 1u64
+
+        // Disable, list filtering, re-enable without backfill, and delete.
+        assert (try disable_schedule(mut store, "tenant-a", "hourly-check", t0 + 1000i64)) is .Ok(true)
+        assert (try disable_schedule(mut store, "tenant-a", "hourly-check", t0 + 2000i64)) is .Ok(false)
+        let .Ok(active_only) = try list_schedules(mut store, "tenant-a", false, 50u64) else { assert false; return }
+        assert active_only.is_empty()
+        let .Ok(with_disabled) = try list_schedules(mut store, "tenant-a", true, 50u64) else { assert false; return }
+        assert with_disabled.len() == 1u64 && !with_disabled[0u64].enabled
+
+        // Re-enable 3 hours later: next_fire_at_ms jumps past now_ms (no stale backfill).
+        let later = t0 + 3i64 * 3_600_000i64 + 60_000i64
+        let .Ok(.Some(reenabled)) = try enable_schedule(mut store, "tenant-a", "hourly-check", later) else { assert false; return }
+        assert reenabled.enabled && reenabled.next_fire_at_ms == t0 + 4i64 * 3_600_000i64
+
+        assert (try delete_schedule(mut store, "tenant-a", "hourly-check")) is .Ok(true)
+        assert (try delete_schedule(mut store, "tenant-a", "hourly-check")) is .Ok(false)
+        assert (try get_schedule(mut store, "tenant-a", "hourly-check")) is .Ok(.None)
+    }
+}
+
+test "tick_schedules fires due slots atomically, prevents duplicates, and isolates bad schedules" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bf-sched-wal")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db_path = std.path.join(dir.path(), "sched.db")
+        let .Ok(compiled) = try sched_test_spec() else { assert false; return }
+        let specs: Vec<bloodflows.core.CompiledWorkflow> = [compiled.clone()]
+        let t0 = 1_767_225_600_000i64 // 2026-01-01 00:00 UTC
+
+        {
+            let .Ok(store) = move try SqliteWorkflowStore.open_wal(db_path.clone()) else { assert false; return }
+            defer SqliteWorkflowStore.close(move store)
+
+            let .Ok(_) = try register_schedule(mut store, RegisterScheduleRequest {
+                project_id: "proj-ops",
+                id: "q15",
+                workflow_id: "payout_approval",
+                cron_expr: "*/15 * * * *",
+                actor_id: "cron-sys",
+                actor_role: "creator",
+                is_test_mode: true,
+                now_ms: t0,
+            }) else { assert false; return }
+
+            // Bad-role schedule and unknown-workflow schedule must not block healthy schedules.
+            let .Ok(_) = try register_schedule(mut store, RegisterScheduleRequest {
+                project_id: "proj-ops",
+                id: "bad-role",
+                workflow_id: "payout_approval",
+                cron_expr: "*/15 * * * *",
+                actor_id: "cron-sys",
+                actor_role: "undeclared_role",
+                is_test_mode: true,
+                now_ms: t0,
+            }) else { assert false; return }
+            let .Ok(_) = try register_schedule(mut store, RegisterScheduleRequest {
+                project_id: "proj-ops",
+                id: "missing-wf",
+                workflow_id: "unknown_wf",
+                cron_expr: "*/15 * * * *",
+                actor_id: "cron-sys",
+                actor_role: "creator",
+                is_test_mode: true,
+                now_ms: t0,
+            }) else { assert false; return }
+
+            // Tick before due: nothing fires.
+            let .Ok(early) = try tick_schedules(mut store, specs.view_of(), "proj-ops", t0 + 899_999i64, 50u64) else { assert false; return }
+            assert early.fired.is_empty() && early.skipped_missing_spec == 0u64 && early.failed_count == 0u64
+
+            // Tick at 00:15 UTC: q15 fires once, bad-role fails cleanly, missing-wf skipped.
+            let t1 = t0 + 900_000i64
+            let .Ok(rep1) = try tick_schedules(mut store, specs.view_of(), "proj-ops", t1, 50u64) else { assert false; return }
+            assert rep1.fired.len() == 1u64
+            assert rep1.skipped_missing_spec == 1u64
+            assert rep1.failed_count == 1u64
+            let f1 = rep1.fired[0u64]
+            assert f1.schedule_id == "q15" && f1.fire_at_ms == t1 && f1.next_fire_at_ms == t0 + 1_800_000i64
+            assert !f1.replayed && f1.instance_id == "sched:q15:$t1"
+
+            // Instance was persisted with schedule lineage metadata.
+            let .Ok(.Some(inst)) = try store.get_instance("proj-ops", f1.instance_id) else { assert false; return }
+            assert inst.workflow_id == "payout_approval" && inst.created_at == t1
+            assert inst.metadata.lookup("schedule_id") == .Some("q15")
+
+            // Bad-role schedule was rolled back by its savepoint: next_fire_at_ms did NOT advance.
+            let .Ok(.Some(bad_after)) = try get_schedule(mut store, "proj-ops", "bad-role") else { assert false; return }
+            assert bad_after.next_fire_at_ms == t1 && bad_after.last_fired_at_ms.is_none()
+
+            // Repeated tick at the same instant produces zero duplicate fires for q15.
+            let .Ok(rep_dup) = try tick_schedules(mut store, specs.view_of(), "proj-ops", t1 + 1000i64, 50u64) else { assert false; return }
+            assert rep_dup.fired.is_empty()
+
+            // Simulated crash/rewind: if next_fire_at_ms is rewound to t1, deterministic fire key replays cleanly!
+            let _ = store.db.exec_params(
+                "UPDATE workflow_schedules SET next_fire_at_ms = ?1 WHERE project_id = 'proj-ops' AND id = 'q15'",
+                [bloodkit.sqlite.sql_int(t1)],
+            )?
+            let .Ok(rep_replay) = try tick_schedules(mut store, specs.view_of(), "proj-ops", t1 + 5000i64, 50u64) else { assert false; return }
+            assert rep_replay.fired.len() == 1u64 && rep_replay.fired[0u64].replayed
+            assert rep_replay.fired[0u64].instance_id == f1.instance_id
+            let .Ok(evs) = try store.list_events(bloodflows.core.ListEventsQuery { project_id: "proj-ops", instance_id: f1.instance_id }) else { assert false; return }
+            assert evs.len() == 1u64
+        }
+
+        // Reopen WAL DB and verify durability + next tick at 00:30 UTC + index plans + rowid delete.
+        {
+            let .Ok(store) = move try SqliteWorkflowStore.open_wal(db_path) else { assert false; return }
+            defer SqliteWorkflowStore.close(move store)
+            let t2 = t0 + 1_800_000i64
+            let .Ok(rep2) = try tick_schedules(mut store, specs.view_of(), "proj-ops", t2, 50u64) else { assert false; return }
+            assert rep2.fired.len() == 1u64 && !rep2.fired[0u64].replayed
+            assert rep2.fired[0u64].fire_at_ms == t2 && rep2.fired[0u64].next_fire_at_ms == t0 + 2_700_000i64
+
+            // include_disabled=true listing uses idx_wf_schedules_proj_next (no TableScan) after WAL reopen.
+            assert (try disable_schedule(mut store, "proj-ops", "bad-role", t2 + 1000i64)) is .Ok(true)
+            let p_all: Vec<bsqlite.OwnedVal> = [bloodkit.sqlite.sql_text("proj-ops"), bloodkit.sqlite.sql_int(50i64)]
+            let rs_all = store.db.query_params(
+                "$SQL_SELECT_SCHEDULE_COLS WHERE project_id = ?1 ORDER BY next_fire_at_ms, id LIMIT ?2",
+                p_all.view_of(),
+            )?
+            assert !(rs_all.outcome.plan is .TableScan) && rs_all.rows.len() == 3u64
+            let .Ok(all_scheds) = try list_schedules(mut store, "proj-ops", true, 50u64) else { assert false; return }
+            assert all_scheds.len() == 3u64
+            assert all_scheds[0u64].id == "bad-role" && !all_scheds[0u64].enabled
+            assert all_scheds[1u64].id == "missing-wf" && all_scheds[1u64].enabled
+            assert all_scheds[2u64].id == "q15" && all_scheds[2u64].enabled
+
+            // Reopened-WAL delete_schedule: tenant isolation, miss returns false, hit deletes exactly target row.
+            assert (try delete_schedule(mut store, "other-proj", "q15")) is .Ok(false)
+            assert (try delete_schedule(mut store, "proj-ops", "no-such-sched")) is .Ok(false)
+            assert (try delete_schedule(mut store, "proj-ops", "missing-wf")) is .Ok(true)
+            assert (try delete_schedule(mut store, "proj-ops", "missing-wf")) is .Ok(false)
+            assert (try get_schedule(mut store, "proj-ops", "missing-wf")) is .Ok(.None)
+            assert (try get_schedule(mut store, "proj-ops", "q15")) is .Ok(.Some(_))
+        }
+    }
+}

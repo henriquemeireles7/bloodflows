@@ -1,0 +1,81 @@
+namespace bloodflows.adapters
+
+priv fn review_grant(actor: str, version: i64, key: str) -> str fails { bloodflows.core.WorkflowError } {
+    bloodflows.core.sign_waitpoint(bloodflows.core.WaitpointToken {
+        project_id:"acme",handle:"human",action:"approve",actor_id:actor.clone(),actor_role:"finance",
+        expected_version:version,expires_at:6000i64,require_human_confirm:true,
+    },key)?
+}
+
+test "signed review blocks prefetch, same actor, missing confirmation and late retries" {
+    provide { std.sys.Host } {
+        let .Ok(c) = try bloodflows.core.compile_workflow(test_money_approval_spec()) else { assert false; return }
+        let .Ok(s) = move try SqliteWorkflowStore.open_memory() else { assert false; return }
+        defer SqliteWorkflowStore.close(move s)
+        assert (try install_workflow_bridge(mut s)) is .Ok(_)
+        assert (try bridge_create(c,mut s,"review")) is .Ok(_)
+        let reg = WaitRegistration { project_id:"acme",instance_id:"review",handle:"human",now_ms:1001i64,
+            spec:bloodflows.core.AwakeableSpec { name:"finance",on_resolve_action:"approve",on_reject_action:"reject",timeout_ms:4000i64 },
+        }
+        let bad = WaitRegistration { project_id:"acme",instance_id:"review",handle:"human",now_ms:1001i64,spec:bloodflows.core.AwakeableSpec { name:"finance",on_resolve_action:"approve" } }
+        bad.spec.on_resolve_action = "invalid"
+        assert (try sqlite_transition_and_wait(c,mut s,bridge_submit("review"),bad)) is .Err(_)
+        let .Ok(.Some(start)) = try s.get_instance("acme","review") else { assert false; return }
+        assert start.rev == 1i64
+        let .Ok(res) = try sqlite_transition_and_wait(c,mut s,bridge_submit("review"),reg) else { assert false; return }
+        let .Ok(again) = try sqlite_transition_and_wait(c,mut s,bridge_submit("review"),reg) else { assert false; return }
+        assert again.replayed
+        let .Ok(w) = try sqlite_open_awakeable(c,mut s,reg) else { assert false; return }
+        assert w.version == res.instance.version
+        assert (try sqlite_open_awakeable(c,mut s,reg)).ok() == .Some(w.clone())
+        let secret = "sample-key-for-local-tests-only-0000"
+        let .Ok(alice) = try review_grant("alice",w.version,secret) else { assert false; return }
+        let .Ok(bob) = try review_grant("bob",w.version,secret) else { assert false; return }
+        let post = WaitpointPost { method:"GET",project_id:"acme",token:alice,now_ms:1002i64,confirmed:true }
+        assert (try post_waitpoint(c,mut s,post,secret)) is .Err(_)
+        post.method = "POST"
+        let .Err(e) = try post_waitpoint(c,mut s,post,secret) else { assert false; return }
+        assert e.code == .SeparationOfDuties
+        post.token = bob.clone()
+        post.confirmed = false
+        assert (try post_waitpoint(c,mut s,post,secret)) is .Err(_)
+        post.confirmed = true
+        post.now_ms = 5001i64
+        assert (try post_waitpoint(c,mut s,post,secret)) is .Err(_)
+        post.now_ms = 5000i64
+        let .Ok(result) = try post_waitpoint(c,mut s,post,secret) else { assert false; return }
+        assert result.instance.state == "approved"
+        let .Ok(rep) = try post_waitpoint(c,mut s,post,secret) else { assert false; return }
+        assert rep.replayed
+        let rows = s.db.query("SELECT id FROM workflow_outbox WHERE channel='ledger'")?
+        assert rows.rows.len() == 1u64
+        assert to_slack_block_kit_json("Test",bob).contains("confirm")
+    }
+}
+
+test "indexed event wakes only target 42 and rejects stale or cross tenant callbacks" {
+    provide { std.sys.Host } {
+        let spec = test_money_approval_spec()
+        spec.transitions[0u64].allowed_roles.push("system")
+        let .Ok(c) = try bloodflows.core.compile_workflow(spec) else { assert false; return }
+        let .Ok(s) = move try SqliteWorkflowStore.open_memory() else { assert false; return }
+        defer SqliteWorkflowStore.close(move s)
+        assert (try install_workflow_bridge(mut s)) is .Ok(_)
+        for i in 0u64..100u64 {
+            let id = "o$i"
+            assert (try bridge_create(c,mut s,id)) is .Ok(_)
+            let reg = WaitRegistration { project_id:"acme",instance_id:id.clone(),handle:"payment:$i",now_ms:1000i64,
+                spec:bloodflows.core.AwakeableSpec { name:"paid",on_resolve_action:"submit" },topic:"payment.settled",correlation_meta_key:"order_ref",
+            }
+            assert (try sqlite_open_awakeable(c,mut s,reg)) is .Ok(_)
+        }
+        let ev = InboundEvent { project_id:"beta",topic:"payment.settled",key:"order_ref",value:"ORD-o42",now_ms:1001i64 }
+        assert (try sqlite_correlate_event(c,mut s,ev)) is .Err(_)
+        ev.project_id = "acme"
+        let .Ok(r) = try sqlite_correlate_event(c,mut s,ev) else { assert false; return }
+        assert r.instance.id == "o42"
+        assert (try sqlite_correlate_event(c,mut s,ev)) is .Err(_)
+        let rows = s.db.query("SELECT count(*) FROM workflow_instances WHERE rev=1")?
+        assert number(rows.rows[0u64],0u64) == 99i64
+    }
+}

@@ -1,0 +1,633 @@
+namespace bloodflows.adapters
+
+const CHAOS_BASE_TIME: i64 = 1_766_500_000_000i64
+const CHAOS_PROJ_A: str = "proj-alpha"
+const CHAOS_PROJ_B: str = "proj-beta"
+
+@derive(Copy, Eq, Hash, Show)
+pub enum FailureClassId {
+    LegalTransitionsAndAudit,
+    IllegalTransitionRejected,
+    WrongRoleRejected,
+    StaleRevAndVersionRejected,
+    IdempotencyReplaySafe,
+    ExactDeadlineBoundary,
+    CrossProjectIsolation,
+    OutboxCrashAndDlqRecovery,
+}
+
+@derive(Eq, Show)
+pub struct FailureClassResult {
+    pub class_id: FailureClassId,
+    pub passed: bool,
+    pub detail: str,
+}
+
+@derive(Eq, Show)
+pub struct WorkflowVerificationReport {
+    pub workflow_id: str,
+    pub ok: bool,
+    pub classes: Vec<FailureClassResult>,
+    pub formal_ok: bool,
+}
+
+@derive(Eq, Show)
+pub struct FuzzRunResult {
+    pub workflow_id: str,
+    pub seed: u64,
+    pub steps_attempted: u64,
+    pub transitions_committed: u64,
+    pub invariant_violations: Vec<str>,
+    pub ok: bool,
+}
+
+@derive(Eq, Show)
+pub struct ConcurrencyRaceResult {
+    pub workflow_id: str,
+    pub contenders: u64,
+    pub succeeded: u64,
+    pub conflict_rejected: u64,
+    pub final_rev: i64,
+    pub ok: bool,
+}
+
+priv fn splitmix64_step(mut state: u64) -> u64 {
+    state = state.wrapping_add(0x9E37_79B9_7F4A_7C15u64)
+    let z = state
+    z = (z ^ (z >> 30u64)).wrapping_mul(0xBF58_476D_1CE4_E5B9u64)
+    z = (z ^ (z >> 27u64)).wrapping_mul(0x94D0_49BB_1331_11EBu64)
+    z ^ (z >> 31u64)
+}
+
+priv fn is_wf_err_code<T>(res: Result<T, bloodflows.core.WorkflowError>, want: bloodflows.core.WorkflowErrorCode) -> bool {
+    match res {
+        .Ok(_) => false,
+        .Err(e) => e.code == want,
+    }
+}
+
+priv fn pick_authorized_role(tr: bloodflows.core.WorkflowTransitionSpec, money_gated: bool) -> str {
+    if money_gated && tr.requires_money_approval {
+        for r in tr.allowed_roles {
+            if r != "system" {
+                return r.clone()
+            }
+        }
+    }
+    if tr.allowed_roles.is_empty() {
+        return "system"
+    }
+    tr.allowed_roles[0u64].clone()
+}
+
+priv fn first_initial_edge(spec: bloodflows.core.WorkflowSpec) -> Option<bloodflows.core.WorkflowTransitionSpec> {
+    for tr in spec.transitions {
+        if tr.from == spec.initial_state && !tr.by_clock {
+            return .Some(tr.clone())
+        }
+    }
+    for tr in spec.transitions {
+        if tr.from == spec.initial_state {
+            return .Some(tr.clone())
+        }
+    }
+    .None
+}
+
+priv fn find_outbox_edge(spec: bloodflows.core.WorkflowSpec) -> Option<bloodflows.core.WorkflowTransitionSpec> {
+    for tr in spec.transitions {
+        if !tr.by_clock && !tr.outbox.is_empty() {
+            return .Some(tr.clone())
+        }
+    }
+    for tr in spec.transitions {
+        if !tr.outbox.is_empty() {
+            return .Some(tr.clone())
+        }
+    }
+    .None
+}
+
+priv struct PathParent {
+    prev_state: str,
+    tr_idx: u64,
+}
+
+priv fn reconstruct_path(
+    spec: bloodflows.core.WorkflowSpec,
+    parents: Map<str, PathParent>,
+    start: str,
+    target: str,
+) -> Vec<bloodflows.core.WorkflowTransitionSpec> {
+    let rev_path: Vec<bloodflows.core.WorkflowTransitionSpec> = []
+    let cur = target.clone()
+    let guard = 0u64
+    while cur != start && guard < 1024u64 {
+        guard = guard + 1u64
+        let .Some(p) = parents.lookup(cur) else { break }
+        rev_path.push(spec.transitions[p.tr_idx].clone())
+        cur = p.prev_state
+    }
+    rev_path.reverse()
+    rev_path
+}
+
+priv fn find_shortest_path_to_set(
+    compiled: bloodflows.core.CompiledWorkflow,
+    start: str,
+    targets: Set<str>,
+) -> Option<Vec<bloodflows.core.WorkflowTransitionSpec>> {
+    if targets.contains(start) {
+        return .Some([])
+    }
+    let visited: Set<str> = Set.new()
+    visited.insert(start.clone())
+    let parents: Map<str, PathParent> = Map.new()
+    let queue: Vec<str> = [start.clone()]
+    let head = 0u64
+    while head < queue.len() {
+        let cur = queue[head].clone()
+        head = head + 1u64
+        let edges = compiled.transitions_by_state.lookup(cur) ?? []
+        for idx in edges {
+            let tr = compiled.spec.transitions[idx]
+            if visited.contains(tr.to) {
+                continue
+            }
+            visited.insert(tr.to.clone())
+            parents.insert(tr.to.clone(), PathParent { prev_state: cur.clone(), tr_idx: idx })
+            if targets.contains(tr.to) {
+                return .Some(reconstruct_path(compiled.spec, parents, start, tr.to))
+            }
+            queue.push(tr.to.clone())
+        }
+    }
+    .None
+}
+
+priv fn chaos_create_req(
+    spec: bloodflows.core.WorkflowSpec,
+    id: str,
+    idem: str,
+) -> bloodflows.core.CreateInstanceRequest {
+    let role = if spec.roles.is_empty() { "system" } else { spec.roles[0u64].clone() }
+    bloodflows.core.CreateInstanceRequest {
+        id: id.clone(),
+        project_id: CHAOS_PROJ_A,
+        actor_id: "actor-creator",
+        actor_role: role,
+        idempotency_key: idem.clone(),
+        now_ms: CHAOS_BASE_TIME,
+    }
+}
+
+priv fn chaos_step_req(
+    spec: bloodflows.core.WorkflowSpec,
+    instance_id: str,
+    project_id: str,
+    tr: bloodflows.core.WorkflowTransitionSpec,
+    actor_id: str,
+    idem: str,
+    rev: i64,
+    ver: i64,
+    now_ms: i64,
+) -> bloodflows.core.TransitionRequest {
+    let money_needed = spec.policy.money_gated && tr.requires_money_approval
+    bloodflows.core.TransitionRequest {
+        instance_id: instance_id.clone(),
+        project_id: project_id.clone(),
+        action: tr.action.clone(),
+        actor_id: actor_id.clone(),
+        actor_role: pick_authorized_role(tr, spec.policy.money_gated),
+        idempotency_key: idem.clone(),
+        expected_rev: rev,
+        expected_version: .Some(ver),
+        now_ms,
+        money_approved: money_needed,
+    }
+}
+
+priv struct WalkOutcome {
+    instance: bloodflows.core.WorkflowInstance,
+    now_ms: i64,
+}
+
+priv fn walk_path_memory(
+    compiled: bloodflows.core.CompiledWorkflow,
+    mut store: bloodflows.core.MemoryWorkflowStore,
+    instance_id: str,
+    start: bloodflows.core.WorkflowInstance,
+    path: [bloodflows.core.WorkflowTransitionSpec],
+    prefix: str,
+    start_time: i64,
+) -> Option<WalkOutcome> {
+    let inst = start.clone()
+    let t = start_time
+    for i in 0u64..path.len {
+        let step = path[i]
+        if step.by_clock && inst.due_at is .Some(due) {
+            t = due
+            let .Ok(.Some(settled)) = try bloodflows.core.read_and_settle_instance(compiled, mut store, CHAOS_PROJ_A, instance_id, t) else {
+                return .None
+            }
+            inst = settled
+            continue
+        }
+        t = t + 1000i64
+        let req = chaos_step_req(compiled.spec, instance_id, CHAOS_PROJ_A, step, "actor-$prefix-$i", "$prefix-step-$i", inst.rev, inst.version, t)
+        let .Ok(res) = try bloodflows.core.transition_workflow(compiled, mut store, req) else {
+            return .None
+        }
+        inst = res.instance
+    }
+    .Some(WalkOutcome { instance: inst, now_ms: t })
+}
+
+priv fn mem_class_1_legal(compiled: bloodflows.core.CompiledWorkflow) -> FailureClassResult {
+    let store = bloodflows.core.MemoryWorkflowStore.new()
+    let .Some(edge) = first_initial_edge(compiled.spec) else {
+        return FailureClassResult { class_id: .LegalTransitionsAndAudit, passed: false, detail: "No initial transition found." }
+    }
+    let .Ok(created) = try bloodflows.core.create_workflow_instance(compiled, mut store, chaos_create_req(compiled.spec, "inst-1", "create-1")) else {
+        return FailureClassResult { class_id: .LegalTransitionsAndAudit, passed: false, detail: "Failed to create workflow instance." }
+    }
+    let ok = created.instance.state == compiled.spec.initial_state && created.instance.rev == 1i64
+    if ok && !edge.by_clock {
+        if compiled.spec.policy.money_gated && edge.requires_money_approval {
+            let blocked_req = bloodflows.core.TransitionRequest {
+                money_approved: false,
+                idempotency_key: "move-1-blocked",
+                ..chaos_step_req(compiled.spec, "inst-1", CHAOS_PROJ_A, edge, "actor-mover", "move-1", 1i64, 1i64, CHAOS_BASE_TIME + 1000i64)
+            }
+            if !is_wf_err_code(try bloodflows.core.transition_workflow(compiled, mut store, blocked_req), .MoneyGateBlocked) {
+                return FailureClassResult { class_id: .LegalTransitionsAndAudit, passed: false, detail: "Money-gated transition did not fail closed." }
+            }
+        }
+        let req = chaos_step_req(compiled.spec, "inst-1", CHAOS_PROJ_A, edge, "actor-mover", "move-1", 1i64, 1i64, CHAOS_BASE_TIME + 1000i64)
+        let .Ok(moved) = try bloodflows.core.transition_workflow(compiled, mut store, req) else {
+            return FailureClassResult { class_id: .LegalTransitionsAndAudit, passed: false, detail: "Legal initial transition failed." }
+        }
+        let events = store.list_events(bloodflows.core.ListEventsQuery { project_id: CHAOS_PROJ_A, instance_id: "inst-1" })
+        ok = moved.instance.state == edge.to && moved.instance.rev == 2i64 && events.len() == 2u64
+        ok = ok && replay_matches(compiled, moved.instance, events.view_of())
+    }
+    let detail = if ok { "Create + initial action committed and appended audit log." } else { "Legal transition or audit append failed." }
+    FailureClassResult { class_id: .LegalTransitionsAndAudit, passed: ok, detail }
+}
+
+priv fn chaos_illegal_req(
+    spec: bloodflows.core.WorkflowSpec,
+    instance_id: str,
+) -> bloodflows.core.TransitionRequest {
+    bloodflows.core.TransitionRequest {
+        instance_id: instance_id.clone(),
+        project_id: CHAOS_PROJ_A,
+        action: "__nonexistent_action__",
+        actor_id: "actor-mover",
+        actor_role: spec.roles[0u64].clone(),
+        idempotency_key: "bad-act",
+        expected_rev: 1i64,
+        expected_version: .Some(1i64),
+        now_ms: CHAOS_BASE_TIME + 1000i64,
+    }
+}
+
+priv fn chaos_wrong_role_req(
+    edge: bloodflows.core.WorkflowTransitionSpec,
+    instance_id: str,
+) -> bloodflows.core.TransitionRequest {
+    bloodflows.core.TransitionRequest {
+        instance_id: instance_id.clone(),
+        project_id: CHAOS_PROJ_A,
+        action: edge.action.clone(),
+        actor_id: "actor-intruder",
+        actor_role: "intruder_role",
+        idempotency_key: "bad-role",
+        expected_rev: 1i64,
+        expected_version: .Some(1i64),
+        now_ms: CHAOS_BASE_TIME + 1000i64,
+        money_approved: true,
+    }
+}
+
+priv fn chaos_race_create_req(spec: bloodflows.core.WorkflowSpec) -> bloodflows.core.CreateInstanceRequest {
+    bloodflows.core.CreateInstanceRequest {
+        id: "race-1",
+        project_id: "race-proj",
+        actor_id: "actor-creator",
+        actor_role: spec.roles[0u64].clone(),
+        idempotency_key: "race-create",
+        now_ms: CHAOS_BASE_TIME,
+    }
+}
+
+priv fn find_path_to_state(
+    compiled: bloodflows.core.CompiledWorkflow,
+    target: str,
+) -> Option<Vec<bloodflows.core.WorkflowTransitionSpec>> {
+    let targets: Set<str> = Set.new()
+    targets.insert(target.clone())
+    find_shortest_path_to_set(compiled, compiled.spec.initial_state, targets)
+}
+
+priv fn failed_verification_report(workflow_id: str, formal_ok: bool) -> WorkflowVerificationReport {
+    WorkflowVerificationReport {
+        workflow_id: workflow_id.clone(),
+        ok: false,
+        classes: [],
+        formal_ok,
+    }
+}
+
+priv fn failed_race_result(workflow_id: str, contenders: u64) -> ConcurrencyRaceResult {
+    ConcurrencyRaceResult {
+        workflow_id: workflow_id.clone(),
+        contenders,
+        succeeded: 0u64,
+        conflict_rejected: 0u64,
+        final_rev: 0i64,
+        ok: false,
+    }
+}
+
+priv fn class_result(class_id: FailureClassId, passed: bool, detail: str) -> FailureClassResult {
+    FailureClassResult { class_id, passed, detail: detail.clone() }
+}
+
+priv struct RaceSetup {
+    compiled: bloodflows.core.CompiledWorkflow,
+    edge: bloodflows.core.WorkflowTransitionSpec,
+}
+
+priv fn prepare_race_setup(spec: bloodflows.core.WorkflowSpec) -> Option<RaceSetup> {
+    let .Ok(compiled) = try bloodflows.core.compile_workflow(spec) else { return .None }
+    let .Some(edge) = first_initial_edge(spec) else { return .None }
+    .Some(RaceSetup { compiled, edge })
+}
+
+priv fn resolve_deadline_path_or_result(
+    compiled: bloodflows.core.CompiledWorkflow,
+    initial_due_at: Option<i64>,
+) -> Result<Vec<bloodflows.core.WorkflowTransitionSpec>, FailureClassResult> {
+    if compiled.spec.deadlines.is_empty() {
+        return .Err(class_result(.ExactDeadlineBoundary, initial_due_at.is_none(), "No deadlines declared; due_at remained None."))
+    }
+    let .Some(path) = find_deadline_path(compiled) else {
+        return .Err(class_result(.ExactDeadlineBoundary, false, "No path to deadline state."))
+    }
+    .Ok(path)
+}
+
+priv fn find_deadline_path(
+    compiled: bloodflows.core.CompiledWorkflow,
+) -> Option<Vec<bloodflows.core.WorkflowTransitionSpec>> {
+    let targets: Set<str> = Set.new()
+    for d in compiled.spec.deadlines {
+        targets.insert(d.state.clone())
+    }
+    find_shortest_path_to_set(compiled, compiled.spec.initial_state, targets)
+}
+
+priv fn is_deadline_boundary_ok(
+    base_rev: i64,
+    before: Option<bloodflows.core.WorkflowInstance>,
+    exact: Option<bloodflows.core.WorkflowInstance>,
+    repeat: Option<bloodflows.core.WorkflowInstance>,
+) -> bool {
+    match (before, exact, repeat) {
+        (.Some(b), .Some(ex), .Some(rep)) => b.rev == base_rev && ex.rev == base_rev + 1i64 && rep.rev == ex.rev,
+        _ => false,
+    }
+}
+
+priv fn is_outbox_recovery_ok(
+    expected_enqueued: u64,
+    pending: u64,
+    fail_once: bloodflows.core.OutboxDeliveryOutcome,
+    too_soon: bloodflows.core.OutboxDeliveryOutcome,
+    recover: bloodflows.core.OutboxDeliveryOutcome,
+    replay: bloodflows.core.OutboxDeliveryOutcome,
+) -> bool {
+    expected_enqueued > 0u64
+        && pending >= expected_enqueued
+        && fail_once.retried == pending
+        && too_soon.delivered == 0u64
+        && recover.delivered == pending
+        && replay.delivered == 0u64
+}
+
+priv fn build_verification_report(
+    workflow_id: str,
+    formal_ok: bool,
+    classes: Vec<FailureClassResult>,
+) -> WorkflowVerificationReport {
+    let all_ok = formal_ok
+    for c in classes {
+        if !c.passed {
+            all_ok = false
+        }
+    }
+    WorkflowVerificationReport {
+        workflow_id: workflow_id.clone(),
+        ok: all_ok,
+        classes: classes.clone(),
+        formal_ok,
+    }
+}
+
+priv fn build_race_result(
+    workflow_id: str,
+    contenders: u64,
+    succeeded: u64,
+    conflict_rejected: u64,
+    final_rev: i64,
+) -> ConcurrencyRaceResult {
+    let ok = contenders > 0u64 && succeeded == 1u64 && conflict_rejected == contenders - 1u64 && final_rev == 2i64
+    ConcurrencyRaceResult {
+        workflow_id: workflow_id.clone(),
+        contenders,
+        succeeded,
+        conflict_rejected,
+        final_rev,
+        ok,
+    }
+}
+
+priv fn mem_class_2_illegal(compiled: bloodflows.core.CompiledWorkflow) -> FailureClassResult {
+    let store = bloodflows.core.MemoryWorkflowStore.new()
+    let _ = try bloodflows.core.create_workflow_instance(compiled, mut store, chaos_create_req(compiled.spec, "inst-2", "create-2"))
+    let ok = is_wf_err_code(try bloodflows.core.transition_workflow(compiled, mut store, chaos_illegal_req(compiled.spec, "inst-2")), .TransitionNotAllowed)
+    let detail = if ok { "Unlisted action rejected with 409 transition_not_allowed." } else { "Illegal action was not rejected." }
+    FailureClassResult { class_id: .IllegalTransitionRejected, passed: ok, detail }
+}
+
+priv fn mem_class_3_role(compiled: bloodflows.core.CompiledWorkflow) -> FailureClassResult {
+    let store = bloodflows.core.MemoryWorkflowStore.new()
+    let .Some(edge) = first_initial_edge(compiled.spec) else {
+        return FailureClassResult { class_id: .WrongRoleRejected, passed: false, detail: "No initial transition found." }
+    }
+    let _ = try bloodflows.core.create_workflow_instance(compiled, mut store, chaos_create_req(compiled.spec, "inst-3", "create-3"))
+    let ok = is_wf_err_code(try bloodflows.core.transition_workflow(compiled, mut store, chaos_wrong_role_req(edge, "inst-3")), .RoleForbidden)
+    let detail = if ok { "Unauthorized role rejected with 403 role_forbidden." } else { "Wrong role was not rejected." }
+    FailureClassResult { class_id: .WrongRoleRejected, passed: ok, detail }
+}
+
+priv fn mem_class_4_stale(compiled: bloodflows.core.CompiledWorkflow) -> FailureClassResult {
+    let store = bloodflows.core.MemoryWorkflowStore.new()
+    let .Some(edge) = first_initial_edge(compiled.spec) else {
+        return FailureClassResult { class_id: .StaleRevAndVersionRejected, passed: false, detail: "No initial transition found." }
+    }
+    let _ = try bloodflows.core.create_workflow_instance(compiled, mut store, chaos_create_req(compiled.spec, "inst-4", "create-4"))
+    let rev_req = chaos_step_req(compiled.spec, "inst-4", CHAOS_PROJ_A, edge, "actor-mover", "stale-rev", 99i64, 1i64, CHAOS_BASE_TIME + 1000i64)
+    let ver_req = chaos_step_req(compiled.spec, "inst-4", CHAOS_PROJ_A, edge, "actor-mover", "stale-ver", 1i64, 99i64, CHAOS_BASE_TIME + 1000i64)
+    let rev_ok = is_wf_err_code(try bloodflows.core.transition_workflow(compiled, mut store, rev_req), .StaleRevision)
+    let ver_ok = is_wf_err_code(try bloodflows.core.transition_workflow(compiled, mut store, ver_req), .StaleVersion)
+    let ok = rev_ok && ver_ok
+    let detail = if ok { "Stale rev and stale version both rejected with 409." } else { "Stale optimistic lock check failed." }
+    FailureClassResult { class_id: .StaleRevAndVersionRejected, passed: ok, detail }
+}
+
+priv fn mem_class_5_idempotency(compiled: bloodflows.core.CompiledWorkflow) -> FailureClassResult {
+    let store = bloodflows.core.MemoryWorkflowStore.new()
+    let .Some(edge) = first_initial_edge(compiled.spec) else {
+        return FailureClassResult { class_id: .IdempotencyReplaySafe, passed: false, detail: "No initial transition found." }
+    }
+    let _ = try bloodflows.core.create_workflow_instance(compiled, mut store, chaos_create_req(compiled.spec, "inst-5", "create-5"))
+    let r1_req = chaos_step_req(compiled.spec, "inst-5", CHAOS_PROJ_A, edge, "actor-mover", "dup-click-1", 1i64, 1i64, CHAOS_BASE_TIME + 1000i64)
+    let r2_req = bloodflows.core.TransitionRequest { now_ms: CHAOS_BASE_TIME + 2000i64, ..r1_req.clone() }
+    let .Ok(r1) = try bloodflows.core.transition_workflow(compiled, mut store, r1_req) else {
+        return FailureClassResult { class_id: .IdempotencyReplaySafe, passed: false, detail: "First transition failed." }
+    }
+    let .Ok(r2) = try bloodflows.core.transition_workflow(compiled, mut store, r2_req) else {
+        return FailureClassResult { class_id: .IdempotencyReplaySafe, passed: false, detail: "Replay transition failed." }
+    }
+    let evs = store.list_events(bloodflows.core.ListEventsQuery { project_id: CHAOS_PROJ_A, instance_id: "inst-5" })
+    let ok = !r1.replayed && r2.replayed && r2.instance.rev == r1.instance.rev && evs.len() == 2u64
+    let detail = if ok { "Duplicate idempotency_key returned replayed=true without mutating rev." } else { "Idempotency replay failed." }
+    FailureClassResult { class_id: .IdempotencyReplaySafe, passed: ok, detail }
+}
+
+priv fn mem_class_6_deadline(compiled: bloodflows.core.CompiledWorkflow) -> FailureClassResult {
+    let store = bloodflows.core.MemoryWorkflowStore.new()
+    let .Ok(created) = try bloodflows.core.create_workflow_instance(compiled, mut store, chaos_create_req(compiled.spec, "inst-6", "create-6")) else {
+        return class_result(.ExactDeadlineBoundary, false, "Failed creating instance.")
+    }
+    let path = match resolve_deadline_path_or_result(compiled, created.instance.due_at) {
+        .Ok(p) => p,
+        .Err(res) => return res,
+    }
+    let .Some(walked) = walk_path_memory(compiled, mut store, "inst-6", created.instance, path.view_of(), "dl", CHAOS_BASE_TIME) else {
+        return class_result(.ExactDeadlineBoundary, false, "Failed walking to deadline state.")
+    }
+    let .Some(due) = walked.instance.due_at else {
+        return class_result(.ExactDeadlineBoundary, false, "due_at was None on deadline state.")
+    }
+    let before = (try bloodflows.core.read_and_settle_instance(compiled, mut store, CHAOS_PROJ_A, "inst-6", due - 1i64)).ok() ?? .None
+    let exact = (try bloodflows.core.read_and_settle_instance(compiled, mut store, CHAOS_PROJ_A, "inst-6", due)).ok() ?? .None
+    let repeat = (try bloodflows.core.read_and_settle_instance(compiled, mut store, CHAOS_PROJ_A, "inst-6", due)).ok() ?? .None
+    let ok = is_deadline_boundary_ok(walked.instance.rev, before, exact, repeat)
+    let detail = if ok { "due_at - 1 did not fire; due_at settled once deterministically." } else { "Deadline boundary check failed." }
+    class_result(.ExactDeadlineBoundary, ok, detail)
+}
+
+priv fn mem_class_7_isolation(compiled: bloodflows.core.CompiledWorkflow) -> FailureClassResult {
+    let store = bloodflows.core.MemoryWorkflowStore.new()
+    let .Some(edge) = first_initial_edge(compiled.spec) else {
+        return FailureClassResult { class_id: .CrossProjectIsolation, passed: false, detail: "No initial transition found." }
+    }
+    let _ = try bloodflows.core.create_workflow_instance(compiled, mut store, chaos_create_req(compiled.spec, "inst-7", "create-7"))
+    let hidden = match try bloodflows.core.read_and_settle_instance(compiled, mut store, CHAOS_PROJ_B, "inst-7", CHAOS_BASE_TIME + 1000i64) {
+        .Ok(.None) => true,
+        _ => false,
+    }
+    let req = chaos_step_req(compiled.spec, "inst-7", CHAOS_PROJ_B, edge, "actor-b", "cross-proj", 1i64, 1i64, CHAOS_BASE_TIME + 1000i64)
+    let blocked = is_wf_err_code(try bloodflows.core.transition_workflow(compiled, mut store, req), .NotFound)
+    let ok = hidden && blocked
+    let detail = if ok { "Cross-project read returned None and write returned 404." } else { "Cross-project isolation breached." }
+    FailureClassResult { class_id: .CrossProjectIsolation, passed: ok, detail }
+}
+
+priv fn mem_class_8_outbox(compiled: bloodflows.core.CompiledWorkflow) -> FailureClassResult {
+    let .Some(edge) = find_outbox_edge(compiled.spec) else {
+        return FailureClassResult { class_id: .OutboxCrashAndDlqRecovery, passed: true, detail: "No outbox side effects declared on this blueprint." }
+    }
+    let store = bloodflows.core.MemoryWorkflowStore.new()
+    let .Ok(created) = try bloodflows.core.create_workflow_instance(compiled, mut store, chaos_create_req(compiled.spec, "inst-8", "create-8")) else {
+        return FailureClassResult { class_id: .OutboxCrashAndDlqRecovery, passed: false, detail: "Failed creating instance." }
+    }
+    let .Some(path) = find_path_to_state(compiled, edge.from) else {
+        return class_result(.OutboxCrashAndDlqRecovery, false, "No path to outbox transition.")
+    }
+    let .Some(walked) = walk_path_memory(compiled, mut store, "inst-8", created.instance, path.view_of(), "ob", CHAOS_BASE_TIME) else {
+        return FailureClassResult { class_id: .OutboxCrashAndDlqRecovery, passed: false, detail: "Failed walking to outbox state." }
+    }
+    let t = walked.now_ms
+    let expected_enqueued = edge.outbox.len()
+    if edge.by_clock && walked.instance.due_at is .Some(due) {
+        t = due
+        let _ = try bloodflows.core.read_and_settle_instance(compiled, mut store, CHAOS_PROJ_A, "inst-8", t)
+    } else {
+        t = t + 1000i64
+        let req = chaos_step_req(compiled.spec, "inst-8", CHAOS_PROJ_A, edge, "actor-ob-final", "ob-trigger", walked.instance.rev, walked.instance.version, t)
+        let .Ok(tr_res) = try bloodflows.core.transition_workflow(compiled, mut store, req) else {
+            return FailureClassResult { class_id: .OutboxCrashAndDlqRecovery, passed: false, detail: "Failed triggering outbox transition." }
+        }
+        expected_enqueued = tr_res.outbox_enqueued.len()
+    }
+    let pending = store.list_due_outbox(CHAOS_PROJ_A, t, 50u64).len()
+    let .Ok(fail_once) = try bloodflows.core.drain_workflow_outbox(mut store, CHAOS_PROJ_A, t, 50u64, 1000i64, false, { (_item: bloodflows.core.WorkflowOutboxItem) -> Result<(), str> => .Err("simulated_network_crash") }) else {
+        return FailureClassResult { class_id: .OutboxCrashAndDlqRecovery, passed: false, detail: "Outbox fail-once drain errored." }
+    }
+    let .Ok(too_soon) = try bloodflows.core.drain_workflow_outbox(mut store, CHAOS_PROJ_A, t + 500i64, 50u64, 1000i64, false, { (_item: bloodflows.core.WorkflowOutboxItem) -> Result<(), str> => .Ok(()) }) else {
+        return FailureClassResult { class_id: .OutboxCrashAndDlqRecovery, passed: false, detail: "Outbox too-soon drain errored." }
+    }
+    let .Ok(recover) = try bloodflows.core.drain_workflow_outbox(mut store, CHAOS_PROJ_A, t + 2000i64, 50u64, 1000i64, false, { (_item: bloodflows.core.WorkflowOutboxItem) -> Result<(), str> => .Ok(()) }) else {
+        return FailureClassResult { class_id: .OutboxCrashAndDlqRecovery, passed: false, detail: "Outbox recovery drain errored." }
+    }
+    let .Ok(replay) = try bloodflows.core.drain_workflow_outbox(mut store, CHAOS_PROJ_A, t + 10000i64, 50u64, 1000i64, false, { (_item: bloodflows.core.WorkflowOutboxItem) -> Result<(), str> => .Ok(()) }) else {
+        return FailureClassResult { class_id: .OutboxCrashAndDlqRecovery, passed: false, detail: "Outbox replay drain errored." }
+    }
+    let ok = is_outbox_recovery_ok(expected_enqueued, pending, fail_once, too_soon, recover, replay)
+    let detail = if ok { "Simulated delivery crash retried with backoff and delivered once." } else { "Outbox crash recovery failed." }
+    FailureClassResult { class_id: .OutboxCrashAndDlqRecovery, passed: ok, detail }
+}
+
+priv fn compile_and_formally_verify(
+    spec: bloodflows.core.WorkflowSpec,
+) -> Result<(bloodflows.core.CompiledWorkflow, bool), WorkflowVerificationReport> {
+    let .Ok(compiled) = try bloodflows.core.compile_workflow(spec) else {
+        let formal = bloodflows.core.formally_verify_workflow(spec, 25000u64)
+        return .Err(failed_verification_report(spec.id, formal.ok))
+    }
+    let formal = bloodflows.core.formally_verify_compiled(compiled, 25000u64)
+    .Ok((compiled, formal.ok))
+}
+
+pub fn verify_workflow_spec_memory(spec: bloodflows.core.WorkflowSpec) -> WorkflowVerificationReport {
+    let (compiled, formal_ok) = match compile_and_formally_verify(spec) {
+        .Ok(pair) => pair,
+        .Err(rep) => return rep,
+    }
+    let classes: Vec<FailureClassResult> = [
+        mem_class_1_legal(compiled),
+        mem_class_2_illegal(compiled),
+        mem_class_3_role(compiled),
+        mem_class_4_stale(compiled),
+        mem_class_5_idempotency(compiled),
+        mem_class_6_deadline(compiled),
+        mem_class_7_isolation(compiled),
+        mem_class_8_outbox(compiled),
+    ]
+    build_verification_report(spec.id, formal_ok, classes)
+}
+
+priv fn replay_matches(
+    c: bloodflows.core.CompiledWorkflow, live: bloodflows.core.WorkflowInstance,
+    events: [bloodflows.core.WorkflowEvent],
+) -> bool {
+    let .Ok(past) = try bloodflows.core.replay_instance_from_events(c, events, .None) else { return false }
+    if past.state != live.state || past.rev != live.rev || past.version != live.version { return false }
+    if past.due_at != live.due_at || past.is_test_mode != live.is_test_mode { return false }
+    return bloodflows.core.canonical_map_json(past.actors_by_action) == bloodflows.core.canonical_map_json(live.actors_by_action)
+        && bloodflows.core.canonical_map_json(past.metadata) == bloodflows.core.canonical_map_json(live.metadata)
+}

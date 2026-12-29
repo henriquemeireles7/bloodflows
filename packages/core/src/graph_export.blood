@@ -1,0 +1,170 @@
+namespace bloodflows.core
+
+// Deterministic diagram text from the same spec the formal checker proves.
+// State names may hold . : @ / - which Mermaid ids reject, so Mermaid gets a
+// safe id plus a quoted label; DOT quotes every name instead.
+
+pub enum GraphFormat {
+    Mermaid,
+    Dot,
+}
+
+pub fn parse_graph_format(name: str) -> Option<GraphFormat> {
+    match name {
+        "mermaid" => .Some(.Mermaid),
+        "dot" => .Some(.Dot),
+        _ => .None,
+    }
+}
+
+pub fn export_workflow_graph(spec: WorkflowSpec, format: GraphFormat) -> str {
+    match format {
+        .Mermaid => export_mermaid(spec),
+        .Dot => export_dot(spec),
+    }
+}
+
+// Marks a reader needs before acting: who may not repeat, money, clock.
+priv fn transition_marks(t: WorkflowTransitionSpec) -> str {
+    let marks = ""
+    if t.requires_money_approval { marks.push(", money") }
+    if !t.forbid_same_actor_as.is_empty() { marks.push(", SoD") }
+    if t.by_clock { marks.push(", clock") }
+    if marks.is_empty() { return "" }
+    " [${marks[2u64..marks.len()]}]"
+}
+
+
+priv fn is_mermaid_keyword(id: str) -> bool {
+    match id {
+        "end" | "state" | "note" | "direction" | "class" | "classDef" | "click" | "style" => true,
+        _ => false,
+    }
+}
+
+// Plain ASCII words that are not Mermaid keywords can be used as ids as-is.
+priv fn is_mermaid_safe(name: str) -> bool {
+    if name.is_empty() || is_mermaid_keyword(name) { return false }
+    for i in 0u64..name.len() {
+        let b = name.byte(i)
+        if !is_ascii_alnum(b) && b != 95u8 { return false }
+    }
+    true
+}
+
+priv fn mermaid_base_id(name: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(name.len() + 1u64)
+    for i in 0u64..name.len() {
+        let b = name.byte(i)
+        out.push_byte(if is_ascii_alnum(b) || b == 95u8 { b } else { 95u8 })
+    }
+    // Every byte is ASCII here, so the conversion cannot fail.
+    let id = (try out.to_str()).ok() ?? "state_"
+    if is_mermaid_keyword(id) { return "${id}_" }
+    id
+}
+
+// One id per state, in spec order. A collision after sanitizing gets a number
+// suffix, bumped until no earlier id holds it.
+priv fn mermaid_ids(states: [str]) -> Map<str, str> {
+    let ids: Map<str, str> = Map.new()
+    let taken: Map<str, bool> = Map.new()
+    for i in 0u64..states.len {
+        let base = mermaid_base_id(states[i])
+        let id = base.clone()
+        let n = i
+        while taken.contains_str(id) {
+            id = "${base}_$n"
+            n += 1u64
+        }
+        taken.insert(id.clone(), true)
+        ids.insert(states[i].clone(), id)
+    }
+    ids
+}
+
+priv fn push_mermaid_edge(mut out: str, from: str, to: str, t: WorkflowTransitionSpec) {
+    out.push("    ")
+    out.push(from)
+    out.push(" --> ")
+    out.push(to)
+    out.push(" : ")
+    out.push(t.action)
+    out.push(transition_marks(t))
+    out.push("\n")
+}
+
+priv fn export_mermaid(spec: WorkflowSpec) -> str {
+    let out = "stateDiagram-v2\n"
+    // Blueprint states are plain words, so most specs skip the id maps.
+    if all_mermaid_safe(spec.states.view_of()) {
+        out.push("    [*] --> ${spec.initial_state}\n")
+        for t in spec.transitions { push_mermaid_edge(mut out, t.from, t.to, t) }
+        for s in spec.terminal_states { out.push("    $s --> [*]\n") }
+        return out
+    }
+    let ids = mermaid_ids(spec.states.view_of())
+    for s in spec.states {
+        let id = ids.get(s) ?? s
+        if id != s { out.push("    state \"$s\" as $id\n") }
+    }
+    out.push("    [*] --> ${ids.get(spec.initial_state) ?? spec.initial_state}\n")
+    for t in spec.transitions {
+        push_mermaid_edge(mut out, ids.get(t.from) ?? t.from, ids.get(t.to) ?? t.to, t)
+    }
+    for s in spec.terminal_states {
+        out.push("    ${ids.get(s) ?? s} --> [*]\n")
+    }
+    out
+}
+
+// Most names need no escaping, so skip the two replace passes for them.
+priv fn push_dot_escaped(mut out: str, s: str) {
+    if s.contains("\\") || s.contains("\"") {
+        out.push(s.replace("\\", "\\\\").replace("\"", "\\\""))
+    } else {
+        out.push(s)
+    }
+}
+
+priv fn push_dot_quoted(mut out: str, s: str) {
+    out.push("\"")
+    push_dot_escaped(mut out, s)
+    out.push("\"")
+}
+
+priv fn export_dot(spec: WorkflowSpec) -> str {
+    let out = "digraph "
+    push_dot_quoted(mut out, spec.id)
+    out.push(" {\n    rankdir=LR;\n    node [shape=box, style=rounded];\n    \"__start\" [shape=point, label=\"\"];\n    \"__start\" -> ")
+    push_dot_quoted(mut out, spec.initial_state)
+    out.push(";\n")
+    for s in spec.terminal_states {
+        out.push("    ")
+        push_dot_quoted(mut out, s)
+        out.push(" [shape=doubleoctagon];\n")
+    }
+    for t in spec.transitions {
+        out.push("    ")
+        push_dot_quoted(mut out, t.from)
+        out.push(" -> ")
+        push_dot_quoted(mut out, t.to)
+        out.push(" [label=\"")
+        push_dot_escaped(mut out, t.action)
+        // Marks are fixed ASCII words, so they never need escaping.
+        out.push(transition_marks(t))
+        out.push("\"")
+        if t.requires_money_approval { out.push(", color=red, penwidth=2") }
+        if t.by_clock { out.push(", style=dashed") }
+        out.push("];\n")
+    }
+    out.push("}\n")
+    out
+}
+
+priv fn all_mermaid_safe(states: [str]) -> bool {
+    for s in states {
+        if !is_mermaid_safe(s) { return false }
+    }
+    true
+}

@@ -1,0 +1,103 @@
+namespace bloodflows.core
+
+pub struct TestClockDriver {
+    pub now_ms: i64,
+    pub max_steps: u64 = 100000u64,
+}
+
+priv struct TimerEntry {
+    id: str,
+    spec_idx: u64,
+    due: i64,
+}
+
+priv fn collect_timers(
+    store: MemoryWorkflowStore,
+    specs: [CompiledWorkflow],
+    project_id: str,
+    target: i64,
+) -> Vec<TimerEntry> fails { WorkflowError } {
+    let entries: Vec<TimerEntry> = []
+    let index: Map<str, u64> = Map.new()
+    for inst in store.instances.values_view() {
+        if inst.project_id != project_id || !inst.is_test_mode || inst.held_at.is_some() { continue }
+        let .Some(due) = inst.due_at else { continue }
+        if due > target { continue }
+        if index.len() == 0u64 {
+            for i in 0u64..specs.len { index.insert(specs[i].spec.id.clone(), i) }
+        }
+        let .Some(idx) = index.lookup(inst.workflow_id) else { continue }
+        check_spec_version(specs[idx], inst)?
+        entries.push(TimerEntry { id: inst.id.clone(), spec_idx: idx, due })
+    }
+    entries
+}
+
+priv fn earlier(a: TimerEntry, b: TimerEntry) -> bool {
+    a.due < b.due || (a.due == b.due && a.id < b.id)
+}
+
+priv fn bubble_timer(mut timers: Vec<TimerEntry>, root: u64) {
+    let i = root
+    while i * 2u64 + 1u64 < timers.len() {
+        let child = i * 2u64 + 1u64
+        let other = child + 1u64
+        if other < timers.len() && earlier(timers[other], timers[child]) { child = other }
+        if !earlier(timers[child], timers[i]) { break }
+        let tmp = timers[i].clone()
+        timers[i] = timers[child].clone()
+        timers[child] = move tmp
+        i = child
+    }
+}
+
+priv fn run_clock(
+    mut store: MemoryWorkflowStore, specs: [CompiledWorkflow], project_id: str, target: i64, max_steps: u64,
+) -> u64 fails { WorkflowError } {
+    let pending = collect_timers(store, specs, project_id, target)?
+    let root = pending.len() / 2u64
+    while root > 0u64 {
+        root -= 1u64
+        bubble_timer(mut pending, root)
+    }
+    let count = 0u64
+    while !pending.is_empty() {
+        if count >= max_steps {
+            fail wf_error(.ClockHopLimit, 409u16, "Clock step limit exceeded.", "The requested advance is too large.", "Use a shorter test interval.")
+        }
+        let timer = pending[0u64].clone()
+        let .Some(current) = store.get_instance(project_id, timer.id) else { fail bad_history() }
+        let .Some(step) = evaluate_clock_step(specs[timer.spec_idx], current, timer.due, 0u64)? else { fail bad_history() }
+        if !store.update_instance_cas(step.instance, current.rev) { fail bad_history() }
+        store.append_event(step.event)
+        store.enqueue_outbox(step.outbox.view_of())
+        count += 1u64
+        if step.instance.due_at is .Some(next) && next <= target {
+            pending[0u64].due = next
+        } else {
+            let last = pending.len() - 1u64
+            pending[0u64] = pending[last].clone()
+            let _ = try pending.pop()
+        }
+        bubble_timer(mut pending, 0u64)
+    }
+    count
+}
+
+/// Advance test-mode instances only, ordering equal instants by instance ID.
+pub fn TestClockDriver.advance_to(
+    mut clock: TestClockDriver,
+    mut store: MemoryWorkflowStore,
+    specs: [CompiledWorkflow],
+    project_id: str,
+    target_ms: i64,
+) -> u64 fails { WorkflowError } {
+    assert_valid_project_id(project_id)?
+    assert_valid_timestamp(target_ms)?
+    if target_ms < clock.now_ms { fail wf_error(.ClockRegression, 409u16, "Clock moved backwards.", "Time only advances.", "Choose a later instant.") }
+    store.begin_tx()
+    match try run_clock(mut store, specs, project_id, target_ms, clock.max_steps) {
+        .Ok(n) => { store.commit_tx(); clock.now_ms = target_ms; n },
+        .Err(e) => { store.rollback_tx(); fail e },
+    }
+}

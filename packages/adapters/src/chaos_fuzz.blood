@@ -1,0 +1,210 @@
+namespace bloodflows.adapters
+
+priv struct FuzzContext {
+    inst: bloodflows.core.WorkflowInstance,
+    now_ms: i64,
+    rng: u64,
+    committed: u64,
+    used_keys: Vec<str>,
+}
+
+priv fn fuzz_rand_pct(mut ctx: FuzzContext) -> u64 {
+    let v = splitmix64_step(mut ctx.rng)
+    v % 100u64
+}
+
+priv fn fuzz_try_transition(
+    compiled: bloodflows.core.CompiledWorkflow,
+    mut store: bloodflows.core.MemoryWorkflowStore,
+    mut ctx: FuzzContext,
+    step_idx: u64,
+) {
+    let edges = compiled.transitions_by_state.lookup(ctx.inst.state) ?? []
+    let candidate = if !edges.is_empty() && fuzz_rand_pct(mut ctx) < 80u64 {
+        let pick = splitmix64_step(mut ctx.rng) % edges.len()
+        compiled.spec.transitions[edges[pick]].clone()
+    } else {
+        let pick = splitmix64_step(mut ctx.rng) % compiled.spec.transitions.len()
+        compiled.spec.transitions[pick].clone()
+    }
+    let key = if !ctx.used_keys.is_empty() && fuzz_rand_pct(mut ctx) < 15u64 {
+        let pick = splitmix64_step(mut ctx.rng) % ctx.used_keys.len()
+        ctx.used_keys[pick].clone()
+    } else {
+        "fuzz-act-$step_idx"
+    }
+    let actor_id = if fuzz_rand_pct(mut ctx) < 85u64 { "actor-$step_idx" } else { "actor-0" }
+    let actor_role = if fuzz_rand_pct(mut ctx) < 85u64 {
+        pick_authorized_role(candidate, compiled.spec.policy.money_gated)
+    } else {
+        "rogue_role"
+    }
+    let exp_rev = if fuzz_rand_pct(mut ctx) < 15u64 {
+        std.num.max(1i64, ctx.inst.rev - 1i64)
+    } else {
+        ctx.inst.rev
+    }
+    let money_ok = compiled.spec.policy.money_gated && candidate.requires_money_approval && fuzz_rand_pct(mut ctx) < 85u64
+    let req = bloodflows.core.TransitionRequest {
+        instance_id: ctx.inst.id.clone(),
+        project_id: "fuzz-proj",
+        action: candidate.action.clone(),
+        actor_id,
+        actor_role,
+        idempotency_key: key.clone(),
+        expected_rev: exp_rev,
+        expected_version: .Some(ctx.inst.version),
+        now_ms: ctx.now_ms,
+        money_approved: money_ok,
+    }
+    if (try bloodflows.core.transition_workflow(compiled, mut store, req)) is .Ok(res) {
+        if !res.replayed {
+            ctx.committed = ctx.committed + 1u64
+            ctx.used_keys.push(key)
+        }
+        ctx.inst = res.instance
+    }
+}
+
+priv fn fuzz_execute_step(
+    compiled: bloodflows.core.CompiledWorkflow,
+    mut store: bloodflows.core.MemoryWorkflowStore,
+    mut ctx: FuzzContext,
+    step_idx: u64,
+) {
+    if fuzz_rand_pct(mut ctx) < 25u64 {
+        let jump = (splitmix64_step(mut ctx.rng) % 129_600_000u64).to_i64()
+        ctx.now_ms = ctx.now_ms + jump
+        if (try bloodflows.core.read_and_settle_instance(compiled, mut store, "fuzz-proj", ctx.inst.id, ctx.now_ms)) is .Ok(.Some(settled)) {
+            ctx.inst = settled
+        }
+        return
+    }
+    if compiled.spec.policy.freeze_on_payment_hold && fuzz_rand_pct(mut ctx) < 10u64 {
+        ctx.now_ms = ctx.now_ms + 1000i64
+        let hold_req = bloodflows.core.HoldRequest {
+            instance_id: ctx.inst.id.clone(),
+            project_id: "fuzz-proj",
+            actor_id: "actor-finance",
+            actor_role: "system",
+            idempotency_key: "fuzz-hold-$step_idx",
+            expected_rev: ctx.inst.rev,
+            hold: ctx.inst.held_at.is_none(),
+            now_ms: ctx.now_ms,
+        }
+        if (try bloodflows.core.set_workflow_hold(compiled, mut store, hold_req)) is .Ok(updated) {
+            ctx.inst = updated
+        }
+        return
+    }
+    ctx.now_ms = ctx.now_ms + 500i64
+    fuzz_try_transition(compiled, mut store, mut ctx, step_idx)
+}
+
+pub fn run_workflow_property_fuzz(
+    spec: bloodflows.core.WorkflowSpec,
+    seed: u64,
+    steps: u64,
+) -> FuzzRunResult {
+    let .Ok(compiled) = try bloodflows.core.compile_workflow(spec) else {
+        return FuzzRunResult {
+            workflow_id: spec.id.clone(),
+            seed,
+            steps_attempted: 0u64,
+            transitions_committed: 0u64,
+            invariant_violations: ["spec failed to compile"],
+            ok: false,
+        }
+    }
+    let store = bloodflows.core.MemoryWorkflowStore.new()
+    let instance_id = "fuzz-${spec.id}-$seed"
+    let role = if spec.roles.is_empty() { "system" } else { spec.roles[0u64].clone() }
+    let create_req = bloodflows.core.CreateInstanceRequest {
+        id: instance_id.clone(),
+        project_id: "fuzz-proj",
+        actor_id: "actor-0",
+        actor_role: role,
+        idempotency_key: "fuzz-create",
+        now_ms: CHAOS_BASE_TIME,
+    }
+    let .Ok(created) = try bloodflows.core.create_workflow_instance(compiled, mut store, create_req) else {
+        return FuzzRunResult {
+            workflow_id: spec.id.clone(),
+            seed,
+            steps_attempted: 0u64,
+            transitions_committed: 0u64,
+            invariant_violations: ["failed to create fuzz instance"],
+            ok: false,
+        }
+    }
+    let ctx = FuzzContext {
+        inst: created.instance,
+        now_ms: CHAOS_BASE_TIME,
+        rng: seed,
+        committed: 0u64,
+        used_keys: [],
+    }
+    let violations: Vec<str> = []
+    for i in 0u64..steps {
+        let prev_rev = ctx.inst.rev
+        let prev_state = ctx.inst.state.clone()
+        fuzz_execute_step(compiled, mut store, mut ctx, i)
+        let .Some(fresh) = store.get_instance("fuzz-proj", instance_id) else {
+            violations.push("step $i: lost instance")
+            break
+        }
+        if fresh.rev < prev_rev {
+            violations.push("step $i: rev regressed")
+        }
+        if compiled.terminals.contains(prev_state) && fresh.state != prev_state {
+            violations.push("step $i: terminal mutated")
+        }
+        if fresh.project_id != "fuzz-proj" {
+            violations.push("step $i: project_id mutated")
+        }
+        let ev_count = store.list_events(bloodflows.core.ListEventsQuery { project_id: "fuzz-proj", instance_id: instance_id.clone(), limit: 1000u64 }).len()
+        if ev_count.to_i64() != fresh.rev {
+            violations.push("step $i: audit count mismatch")
+        }
+        ctx.inst = fresh
+    }
+    FuzzRunResult {
+        workflow_id: spec.id.clone(),
+        seed,
+        steps_attempted: steps,
+        transitions_committed: ctx.committed,
+        ok: violations.is_empty(),
+        invariant_violations: violations,
+    }
+}
+
+pub fn run_workflow_concurrency_race_memory(
+    spec: bloodflows.core.WorkflowSpec,
+    contenders: u64,
+) -> ConcurrencyRaceResult {
+    let .Some(setup) = prepare_race_setup(spec) else {
+        return failed_race_result(spec.id, contenders)
+    }
+    let compiled = setup.compiled
+    let edge = setup.edge
+    let store = bloodflows.core.MemoryWorkflowStore.new()
+    let _ = try bloodflows.core.create_workflow_instance(compiled, mut store, chaos_race_create_req(spec))
+    let succeeded = 0u64
+    let conflict_rejected = 0u64
+    for i in 0u64..contenders {
+        let req = chaos_step_req(spec, "race-1", "race-proj", edge, "contender-$i", "race-click-$i", 1i64, 1i64, CHAOS_BASE_TIME + 100i64)
+        match try bloodflows.core.transition_workflow(compiled, mut store, req) {
+            .Ok(_) => { succeeded = succeeded + 1u64 },
+            .Err(e) => {
+                if e.code == .StaleRevision {
+                    conflict_rejected = conflict_rejected + 1u64
+                }
+            },
+        }
+    }
+    let final_rev = match store.get_instance("race-proj", "race-1") {
+        .Some(inst) => inst.rev,
+        .None => 0i64,
+    }
+    build_race_result(spec.id, contenders, succeeded, conflict_rejected, final_rev)
+}

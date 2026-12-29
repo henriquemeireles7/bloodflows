@@ -1,0 +1,59 @@
+namespace bloodflows.cli
+
+@derive(std.Json)
+priv struct SpecDraft {
+    index: u64,
+    initial: u64,
+    targets: Vec<u64>,
+    deadlines: Vec<i64>,
+    money: bool,
+}
+
+// Only edit fixed-shape, bounded fields. All role, separation, actor, retry
+// and approval requirements remain attached to their original transitions.
+priv fn apply_draft(mut spec: bloodflows.core.WorkflowSpec, draft: SpecDraft) -> bool {
+    if draft.initial >= spec.states.len() || draft.targets.len() != spec.transitions.len() { return false }
+    if spec.policy.money_gated && !draft.money { return false }
+    if draft.deadlines.len() != spec.states.len() { return false }
+    spec.policy.money_gated = draft.money
+    spec.initial_state = spec.states[draft.initial].clone()
+    for i in 0u64..draft.targets.len() {
+        let target = draft.targets[i]
+        if target >= spec.states.len() { return false }
+        spec.transitions[i].to = spec.states[target].clone()
+    }
+    for i in 0u64..spec.deadlines.len() {
+        for j in 0u64..spec.states.len() {
+            if spec.states[j] != spec.deadlines[i].state { continue }
+            if draft.deadlines[j] <= 0i64 { return false }
+            spec.deadlines[i].after_ms = draft.deadlines[j]
+        }
+    }
+    true
+}
+
+fn verify_draft(query: str) -> bloodkit.http.HttpResponse {
+    let .Ok(draft) = try std.json.decode<SpecDraft>(bloodkit.http.query_param(query, "draft")) else {
+        return bloodkit.http.error_response(400u16, "Malformed draft")
+    }
+    let entries = all_catalog_entries()
+    if draft.index >= entries.len() || !apply_draft(mut entries[draft.index].spec, draft) {
+        return bloodkit.http.error_response(422u16, "Invalid draft or disabled money gate")
+    }
+    let e = entries[draft.index]
+    let proof = bloodflows.core.formally_verify_workflow(e.spec, 25000u64)
+    let code = if proof.ok { render_workflow_file("flows", e) } else { "" }
+    let flags: Vec<bool> = []
+    let specs: Vec<bloodflows.core.WorkflowSpec> = []
+    for entry in move entries {
+        flags.push(entry.is_preset)
+        specs.push(move entry.spec)
+    }
+    let .Ok(pack) = bloodflows.core.encode_catalog_pack_checked(specs.view_of(), flags.view_of()) else {
+        return bloodkit.http.error_response(422u16, "Draft exceeds arena limits")
+    }
+    // Same-size records make it possible to install this exact compiler output
+    // inside an isolated copy of the bundled WASM catalogue.
+    let bytes = std.json.encode(pack)
+    bloodkit.http.json_response(200u16, "{\"code\":${std.json.encode(code)},\"catalog\":$bytes}")
+}

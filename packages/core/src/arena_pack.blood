@@ -1,0 +1,389 @@
+namespace bloodflows.core
+
+// ---------------------------------------------------------------------------
+// Build/Test-Time Binary Catalog Encoder (BFC1) — Offline Only (Never WASM)
+// ---------------------------------------------------------------------------
+
+priv fn push_u16_le(mut out: Vec<u8>, v: u16) {
+    out.push((v & 0xFFu16).to_u8())
+    out.push(((v >> 8u16) & 0xFFu16).to_u8())
+}
+
+priv fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+priv fn push_u64_le(mut out: Vec<u8>, v: u64) {
+    push_u32_le(mut out, (v & 0xFFFF_FFFFu64).to_u32())
+    push_u32_le(mut out, ((v >> 32u64) & 0xFFFF_FFFFu64).to_u32())
+}
+
+priv fn encode_category_u8(c: WorkflowCategory) -> u8 {
+    match c {
+        .MoneyCommerce => 0u8,
+        .DecisionsDelivery => 1u8,
+        .PeopleTrust => 2u8,
+        .ContentAsync => 3u8,
+        .GrowthRetention => 4u8,
+    }
+}
+
+priv fn encode_maturity_u8(m: WorkflowMaturity) -> u8 {
+    match m {
+        .Proven => 0u8,
+        .Blueprint => 1u8,
+    }
+}
+
+priv fn encode_risk_u8(r: WorkflowRiskFamily) -> u8 {
+    match r {
+        .Money => 0u8,
+        .Async => 1u8,
+        .Public => 2u8,
+        .Realtime => 3u8,
+        .Standard => 4u8,
+    }
+}
+
+priv fn encode_timeout_u8(t: TimeoutBehavior) -> u8 {
+    match t {
+        .None => 0u8,
+        .AutoApprove => 1u8,
+        .Expire => 2u8,
+        .Pause => 3u8,
+        .Escalate => 4u8,
+        .Cancel => 5u8,
+        .Release => 6u8,
+    }
+}
+
+priv fn encode_channel_u8(c: OutboxChannel) -> u8 {
+    match c {
+        .Email => 0u8,
+        .Webhook => 1u8,
+        .Notification => 2u8,
+        .Ledger => 3u8,
+        .Job => 4u8,
+        .Internal => 5u8,
+    }
+}
+
+priv fn encode_policy_flags(p: WorkflowPolicy, is_preset: bool) -> u16 {
+    let f: u16 = 0u16
+    if p.requires_explicit_approval { f = f | PF_EXPLICIT_APPROVAL }
+    if p.allow_self_approval { f = f | PF_ALLOW_SELF_APPROVAL }
+    if p.require_second_person_appeal { f = f | PF_SECOND_PERSON_APPEAL }
+    if p.freeze_on_payment_hold { f = f | PF_FREEZE_ON_HOLD }
+    if p.money_gated { f = f | PF_MONEY_GATED }
+    if p.require_version_match { f = f | PF_REQUIRE_VERSION }
+    if p.allow_cycles { f = f | PF_ALLOW_CYCLES }
+    if p.require_single_use_token { f = f | PF_SINGLE_USE_TOKEN }
+    if is_preset { f = f | PF_IS_PRESET }
+    f
+}
+
+priv fn intern_pool_str(mut pool: Vec<u8>, mut index: Map<str, u16>, pool_base: u64, s: str, mut overflow: bool) -> u16 {
+    if index.lookup(s) is .Some(off) {
+        return off
+    }
+    let abs = pool_base + pool.len()
+    if abs > 65535u64 {
+        overflow = true
+        return 0u16
+    }
+    let rel = abs.to_u16()
+    let n = utf8_safe_cap_str(s, 255u64)
+    pool.push(n.to_u8())
+    for i in 0u64..n {
+        pool.push(s.byte(i))
+    }
+    index.insert(s.clone(), rel)
+    rel
+}
+
+priv fn collect_action_names(spec: WorkflowSpec) -> (Vec<str>, Map<str, u8>) {
+    let names: Vec<str> = []
+    let by_name: Map<str, u8> = Map.new()
+    for tr in spec.transitions {
+        if !by_name.contains(tr.action) {
+            let idx = (names.len() & 0xFFu64).to_u8()
+            names.push(tr.action.clone())
+            by_name.insert(tr.action.clone(), idx)
+        }
+    }
+    (move names, move by_name)
+}
+
+priv fn pack_spec_err(msg: str) -> WorkflowError {
+    wf_error(.InvalidSpec, 400u16, msg, "Workflow spec exceeds BFC1 binary catalog limits.", "Keep states<=16, roles<=8, actions<=31, transitions<=64, outbox<=1, caps in 0..=63, pool<=65535B.")
+}
+
+priv fn validate_pack_spec_limits(spec: WorkflowSpec, action_count: u64) -> Option<WorkflowError> {
+    if spec.states.is_empty() || spec.states.len() > 16u64 {
+        return .Some(pack_spec_err("BFC1 requires 1..=16 states"))
+    }
+    if spec.roles.len() > 8u64 {
+        return .Some(pack_spec_err("BFC1 supports at most 8 roles"))
+    }
+    if action_count > 31u64 {
+        return .Some(pack_spec_err("BFC1 supports at most 31 distinct actions"))
+    }
+    if spec.transitions.len() > BFC1_MAX_TRANSITIONS {
+        return .Some(pack_spec_err("BFC1 supports at most 64 transitions"))
+    }
+    for tr in spec.transitions {
+        if tr.outbox.len() > 1u64 {
+            return .Some(pack_spec_err("BFC1 supports at most 1 outbox entry per transition"))
+        }
+    }
+    if spec.policy.max_revisions is .Some(mr) && (mr < 0i64 || mr > 63i64) {
+        return .Some(pack_spec_err("BFC1 requires max_revisions in 0..=63"))
+    }
+    if spec.policy.max_retries is .Some(mt) && (mt < 0i64 || mt > 63i64) {
+        return .Some(pack_spec_err("BFC1 requires max_retries in 0..=63"))
+    }
+    .None
+}
+
+priv fn build_state_deadline_info(spec: WorkflowSpec, state_name: str) -> (u8, u64) {
+    for dl in spec.deadlines {
+        if dl.state == state_name {
+            for ti in 0u64..spec.transitions.len() {
+                let tr = spec.transitions[ti]
+                if tr.from == state_name && tr.action == dl.action {
+                    let after = if dl.after_ms > 0i64 { dl.after_ms.to_u64() } else { 0u64 }
+                    return (ti.to_u8(), after)
+                }
+            }
+        }
+    }
+    (255u8, 0u64)
+}
+
+priv fn encode_tr_flags_and_outbox(
+    tr: WorkflowTransitionSpec,
+    mut pool: Vec<u8>,
+    mut pmap: Map<str, u16>,
+    pool_base: u64,
+    mut overflow: bool,
+) -> (u8, u8, u16) {
+    let f: u8 = 0u8
+    if tr.by_clock { f = f | TF_BY_CLOCK }
+    if tr.bumps_version { f = f | TF_BUMPS_VERSION }
+    if tr.counts_as_revision { f = f | TF_COUNTS_REVISION }
+    if tr.counts_as_retry { f = f | TF_COUNTS_RETRY }
+    if tr.allowed_while_held { f = f | TF_ALLOWED_WHILE_HELD }
+    if tr.requires_money_approval { f = f | TF_REQUIRES_MONEY }
+    if !tr.outbox.is_empty() {
+        let ob = tr.outbox[0u64]
+        f = f | TF_HAS_OUTBOX
+        if ob.live_money_or_comms { f = f | TF_OUTBOX_LIVE }
+        let ch = encode_channel_u8(ob.channel)
+        let toff = intern_pool_str(mut pool, mut pmap, pool_base, ob.topic, mut overflow)
+        return (f, ch, toff)
+    }
+    (f, 0u8, 0u16)
+}
+
+priv fn encode_forbid_mask(tr: WorkflowTransitionSpec, action_idx_map: Map<str, u8>) -> u32 {
+    let mask: u32 = 0u32
+    for prior in tr.forbid_same_actor_as {
+        if prior == "__create__" {
+            mask = mask | (1u32 << 31u32)
+        } else if action_idx_map.lookup(prior) is .Some(aidx) {
+            mask = mask | (1u32 << aidx.to_u32())
+        }
+    }
+    mask
+}
+
+priv fn encode_role_mask(roles: [str], role_idx_map: Map<str, u8>) -> u8 {
+    let mask: u8 = 0u8
+    for r in roles {
+        if role_idx_map.lookup(r) is .Some(ridx) && ridx < 8u8 {
+            mask = mask | (1u8 << ridx)
+        }
+    }
+    mask
+}
+
+priv fn encode_state_mask(names: [str], state_idx_map: Map<str, u8>) -> u16 {
+    let mask: u16 = 0u16
+    for s in names {
+        if state_idx_map.lookup(s) is .Some(si) && si < 16u8 {
+            mask = mask | (1u16 << si.to_u16())
+        }
+    }
+    mask
+}
+
+priv fn encode_transitions_section(
+    spec: WorkflowSpec,
+    state_idx_map: Map<str, u8>,
+    role_idx_map: Map<str, u8>,
+    action_idx_map: Map<str, u8>,
+    mut pool: Vec<u8>,
+    mut pmap: Map<str, u16>,
+    pool_base: u64,
+    mut overflow: bool,
+    mut rec: Vec<u8>,
+) {
+    for tr in spec.transitions {
+        let from_i = state_idx_map.lookup(tr.from) ?? 0u8
+        let to_i = state_idx_map.lookup(tr.to) ?? 0u8
+        let act_i = action_idx_map.lookup(tr.action) ?? 0u8
+        let rmask = encode_role_mask(tr.allowed_roles.view_of(), role_idx_map)
+        let (tflags, och, otoff) = encode_tr_flags_and_outbox(tr, mut pool, mut pmap, pool_base, mut overflow)
+        let lbl = if tr.label.is_empty() { tr.action.replace("_", " ") } else { tr.label.clone() }
+        let loff = intern_pool_str(mut pool, mut pmap, pool_base, lbl, mut overflow)
+        let fmask = encode_forbid_mask(tr, action_idx_map)
+        rec.push(from_i)
+        rec.push(to_i)
+        rec.push(act_i)
+        rec.push(rmask)
+        rec.push(tflags)
+        rec.push(och)
+        push_u16_le(mut rec, loff)
+        push_u16_le(mut rec, otoff)
+        push_u16_le(mut rec, pack_guard_ptr(mut pool, pool_base, tr.guard, spec.formal_metadata, mut overflow))
+        push_u32_le(mut rec, fmask)
+    }
+}
+
+priv fn encode_single_workflow_checked(spec: WorkflowSpec, is_preset: bool) -> Result<Vec<u8>, WorkflowError> {
+    let (action_names, action_idx_map) = move collect_action_names(spec)
+    if validate_pack_spec_limits(spec, action_names.len()) is .Some(err) {
+        return .Err(err)
+    }
+    let state_idx_map: Map<str, u8> = Map.new()
+    for i in 0u64..spec.states.len() {
+        state_idx_map.insert(spec.states[i].clone(), i.to_u8())
+    }
+    let role_idx_map: Map<str, u8> = Map.new()
+    for i in 0u64..spec.roles.len() {
+        role_idx_map.insert(spec.roles[i].clone(), i.to_u8())
+    }
+
+    let sc = spec.states.len()
+    let rc = spec.roles.len()
+    let ac = action_names.len()
+    let tc = spec.transitions.len()
+
+    let states_off = if spec.custom_invariants.is_empty() { 32u64 } else {
+        33u64 + ac + 8u64 * spec.custom_invariants.len()
+    }
+    let roles_off = states_off + sc * 12u64
+    let actions_off = roles_off + rc * 2u64
+    let transitions_off = actions_off + ac * 2u64
+    let pool_base = transitions_off + tc * 16u64
+
+    let pool: Vec<u8> = []
+    let pmap: Map<str, u16> = Map.new()
+    let overflow = false
+
+    let id_off = intern_pool_str(mut pool, mut pmap, pool_base, spec.id, mut overflow)
+    let name_off = intern_pool_str(mut pool, mut pmap, pool_base, spec.name, mut overflow)
+    let summary_off = intern_pool_str(mut pool, mut pmap, pool_base, spec.summary, mut overflow)
+
+    let rec: Vec<u8> = []
+    rec.push((spec.num & 0xFFu64).to_u8())
+    rec.push(encode_category_u8(spec.category))
+    rec.push(encode_maturity_u8(spec.maturity))
+    rec.push(encode_risk_u8(spec.risk_family))
+    rec.push(encode_timeout_u8(spec.policy.on_timeout))
+    push_u16_le(mut rec, encode_policy_flags(spec.policy, is_preset))
+    rec.push(match spec.policy.max_revisions { .Some(m) => m.to_u8(), .None => 255u8 })
+    rec.push(match spec.policy.max_retries { .Some(m) => m.to_u8(), .None => 255u8 })
+    rec.push(state_idx_map.lookup(spec.initial_state) ?? 0u8)
+    rec.push(sc.to_u8())
+    rec.push(rc.to_u8())
+    rec.push(ac.to_u8())
+    rec.push(tc.to_u8())
+    push_u16_le(mut rec, encode_state_mask(spec.terminal_states.view_of(), state_idx_map))
+    push_u16_le(mut rec, encode_state_mask(spec.approval_terminal_states.view_of(), state_idx_map))
+    push_u16_le(mut rec, id_off)
+    push_u16_le(mut rec, name_off)
+    push_u16_le(mut rec, summary_off)
+    push_u16_le(mut rec, states_off.to_u16())
+    push_u16_le(mut rec, roles_off.to_u16())
+    push_u16_le(mut rec, actions_off.to_u16())
+    push_u16_le(mut rec, transitions_off.to_u16())
+
+    pack_invariants(spec, state_idx_map, action_names.view_of(), mut rec, mut pool, pool_base, mut overflow)
+    for s in spec.states {
+        let soff = intern_pool_str(mut pool, mut pmap, pool_base, s, mut overflow)
+        let (dl_tr, dl_ms) = build_state_deadline_info(spec, s)
+        push_u16_le(mut rec, soff)
+        rec.push(dl_tr)
+        rec.push(0u8)
+        push_u64_le(mut rec, dl_ms)
+    }
+    for r in spec.roles {
+        push_u16_le(mut rec, intern_pool_str(mut pool, mut pmap, pool_base, r, mut overflow))
+    }
+    for a in action_names {
+        push_u16_le(mut rec, intern_pool_str(mut pool, mut pmap, pool_base, a, mut overflow))
+    }
+    encode_transitions_section(spec, state_idx_map, role_idx_map, action_idx_map, mut pool, mut pmap, pool_base, mut overflow, mut rec)
+    if overflow || pool_base + pool.len() > 65535u64 {
+        return .Err(pack_spec_err("BFC1 workflow string pool exceeds 65535 bytes"))
+    }
+    for b in pool {
+        rec.push(b)
+    }
+    .Ok(move rec)
+}
+
+pub fn encode_catalog_pack_checked(specs: [WorkflowSpec], is_preset_flags: [bool]) -> Result<Vec<u8>, WorkflowError> {
+    let n = specs.len
+    if n > 65535u64 {
+        return .Err(pack_spec_err("BFC1 catalog exceeds 65535 workflows"))
+    }
+    let records: Vec<Vec<u8>> = []
+    for i in 0u64..n {
+        let preset = if i < is_preset_flags.len { is_preset_flags[i] } else { false }
+        match checked_record(specs[i], preset) {
+            .Ok(r) => records.push(move r),
+            .Err(e) => return .Err(e),
+        }
+    }
+    let out: Vec<u8> = [66u8, 70u8, 67u8, 49u8]
+    for sp in specs { if needs_policy_pack(sp) { out[3u64] = 50u8 } }
+    push_u16_le(mut out, n.to_u16())
+    push_u16_le(mut out, 0u16)
+    push_u32_le(mut out, 0u32)
+    push_u32_le(mut out, 0u32)
+
+    let cursor = 16u64 + n * 4u64
+    for i in 0u64..n {
+        push_u32_le(mut out, cursor.to_u32())
+        cursor = cursor + records[i].len()
+    }
+    for i in 0u64..n {
+        for b in records[i] {
+            out.push(b)
+        }
+    }
+    let total = out.len()
+    let total_u32 = total.to_u32()
+    out[8u64] = (total_u32 & 0xFFu32).to_u8()
+    out[9u64] = ((total_u32 >> 8u32) & 0xFFu32).to_u8()
+    out[10u64] = ((total_u32 >> 16u32) & 0xFFu32).to_u8()
+    out[11u64] = ((total_u32 >> 24u32) & 0xFFu32).to_u8()
+    let sum = fnv1a_32(out.view_of(), 16u64, total)
+    out[12u64] = (sum & 0xFFu32).to_u8()
+    out[13u64] = ((sum >> 8u32) & 0xFFu32).to_u8()
+    out[14u64] = ((sum >> 16u32) & 0xFFu32).to_u8()
+    out[15u64] = ((sum >> 24u32) & 0xFFu32).to_u8()
+    .Ok(move out)
+}
+
+pub fn encode_catalog_pack(specs: [WorkflowSpec], is_preset_flags: [bool]) -> Vec<u8> {
+    match encode_catalog_pack_checked(specs, is_preset_flags) {
+        .Ok(bytes) => bytes,
+        .Err(_) => [],
+    }
+}

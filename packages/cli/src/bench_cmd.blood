@@ -1,0 +1,399 @@
+namespace bloodflows.cli
+
+priv struct BenchRow {
+    name: str,
+    ops: u64,
+    median_ns: u64,
+    min_ns: u64,
+    max_ns: u64,
+    checksum: u64,
+}
+
+priv fn parse_u64_pos(raw: str) -> Option<u64> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let acc = 0u64
+    for i in 0u64..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        acc = acc * 10u64 + (b - 48u8).to_u64()
+    }
+    if acc == 0u64 { .None } else { .Some(acc) }
+}
+
+priv fn bench_catalog_lookup_10k(
+    catalog: bloodflows.blueprints.BlueprintCatalog,
+    ids: [str],
+) -> u64 {
+    let queries: Vec<str> = ["money refund", "approval", "deadline", "streak", "delivery"]
+    let acc = 0u64
+    for i in 0u64..5000u64 {
+        let id = ids[i % ids.len]
+        match try catalog.get_by_id(id) {
+            .Ok(sp) => { acc = acc + sp.states.len() },
+            .Err(_) => (),
+        }
+    }
+    for i in 0u64..5000u64 {
+        let q = queries[i % queries.len()]
+        let hits = catalog.find(q)
+        acc = acc + hits.len()
+    }
+    acc
+}
+
+priv fn bench_compile_all_31(specs: [bloodflows.core.WorkflowSpec], iters: u64) -> u64 {
+    let acc = 0u64
+    for _k in 0u64..iters {
+        for sp in specs {
+            match try bloodflows.core.compile_workflow(sp) {
+                .Ok(c) => { acc = acc + c.transitions_by_pair.len() },
+                .Err(_) => (),
+            }
+        }
+    }
+    acc
+}
+
+priv fn bench_formal_verify_all_31(specs: [bloodflows.core.WorkflowSpec]) -> u64 {
+    let acc = 0u64
+    for sp in specs {
+        let rep = bloodflows.core.formally_verify_workflow(sp, 25000u64)
+        acc = acc + rep.explored_configurations
+    }
+    acc
+}
+
+priv fn run_one_memory_lifecycle(
+    compiled: bloodflows.core.CompiledWorkflow,
+    mut store: bloodflows.core.MemoryWorkflowStore,
+    idx: u64,
+    base_ms: i64,
+) -> u64 {
+    let id = "mem-$idx"
+    let c_req = bloodflows.core.CreateInstanceRequest {
+        id: id.clone(),
+        project_id: "proj-bench",
+        actor_id: "seller_1",
+        actor_role: "seller",
+        idempotency_key: "c-$idx",
+        now_ms: base_ms,
+    }
+    let .Ok(cr) = try bloodflows.core.create_workflow_instance(compiled, mut store, c_req) else {
+        return 0u64
+    }
+    let s_req = bloodflows.core.TransitionRequest {
+        instance_id: id.clone(),
+        project_id: "proj-bench",
+        action: "send",
+        actor_id: "seller_1",
+        actor_role: "seller",
+        idempotency_key: "s-$idx",
+        expected_rev: cr.instance.rev,
+        expected_version: .Some(cr.instance.version),
+        now_ms: base_ms + 10i64,
+    }
+    let .Ok(sent) = try bloodflows.core.transition_workflow(compiled, mut store, s_req) else {
+        return 0u64
+    }
+    let v_req = bloodflows.core.TransitionRequest {
+        instance_id: id.clone(),
+        project_id: "proj-bench",
+        action: "view",
+        actor_id: "buyer_1",
+        actor_role: "customer",
+        idempotency_key: "v-$idx",
+        expected_rev: sent.instance.rev,
+        expected_version: .Some(sent.instance.version),
+        now_ms: base_ms + 20i64,
+    }
+    let .Ok(viewed) = try bloodflows.core.transition_workflow(compiled, mut store, v_req) else {
+        return 0u64
+    }
+    let due = viewed.instance.due_at ?? (base_ms + 1_209_600_020i64)
+    let .Ok(.Some(settled)) = try bloodflows.core.read_and_settle_instance(
+        compiled,
+        mut store,
+        "proj-bench",
+        id,
+        due,
+    ) else {
+        return 0u64
+    }
+    settled.rev.to_u64() + sent.outbox_enqueued.len()
+}
+
+priv fn bench_memory_transitions_1k(compiled: bloodflows.core.CompiledWorkflow) -> u64 {
+    let store = bloodflows.core.MemoryWorkflowStore.new()
+    let base_ms = 1_766_500_000_000i64
+    let acc = 0u64
+    for i in 0u64..1000u64 {
+        acc = acc + run_one_memory_lifecycle(compiled, mut store, i, base_ms)
+    }
+    acc
+}
+
+priv fn run_one_sqlite_pair(
+    compiled: bloodflows.core.CompiledWorkflow,
+    mut store: bloodflows.adapters.SqliteWorkflowStore,
+    idx: u64,
+    base_ms: i64,
+) -> u64 needs { std.sys.Fs, std.sys.Clock } {
+    let id = "sql-$idx"
+    let c_req = bloodflows.core.CreateInstanceRequest {
+        id: id.clone(),
+        project_id: "proj-bench",
+        actor_id: "seller_1",
+        actor_role: "seller",
+        idempotency_key: "sc-$idx",
+        now_ms: base_ms,
+    }
+    let .Ok(cr) = try bloodflows.adapters.sqlite_create_workflow_instance(compiled, mut store, c_req) else {
+        return 0u64
+    }
+    let s_req = bloodflows.core.TransitionRequest {
+        instance_id: id,
+        project_id: "proj-bench",
+        action: "send",
+        actor_id: "seller_1",
+        actor_role: "seller",
+        idempotency_key: "ss-$idx",
+        expected_rev: cr.instance.rev,
+        expected_version: .Some(cr.instance.version),
+        now_ms: base_ms + 10i64,
+    }
+    let .Ok(sent) = try bloodflows.adapters.sqlite_transition_workflow(compiled, mut store, s_req) else {
+        return 0u64
+    }
+    sent.instance.rev.to_u64() + sent.outbox_enqueued.len()
+}
+
+priv fn cleanup_bench_dir(dir: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove_tree(dir)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn bench_sqlite_wal_transitions_200(
+    compiled: bloodflows.core.CompiledWorkflow,
+    sample_idx: u64,
+) -> (u64, u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let tag = std.perf.now_ns()
+    let dir = "/tmp/bf-bench-wal-$tag-$sample_idx"
+    let _ = try { std.sys.Fs.make_dir_all(dir)?; true } catch { std.sys.IoError { .. } => false }
+    defer cleanup_bench_dir(dir)
+    let db_path = std.path.join(dir, "bench.db")
+    let .Ok(store) = move try bloodflows.adapters.SqliteWorkflowStore.open_wal(db_path) else {
+        return (0u64, 0u64)
+    }
+    defer bloodflows.adapters.SqliteWorkflowStore.close(move store)
+    let base_ms = 1_766_500_000_000i64
+    let t0 = std.perf.now_ns()
+    let acc = 0u64
+    for i in 0u64..200u64 {
+        acc = acc + run_one_sqlite_pair(compiled, mut store, i, base_ms)
+    }
+    let elapsed = std.perf.now_ns() - t0
+    (elapsed, acc)
+}
+
+priv fn bench_chaos_verify_all_31_memory(specs: [bloodflows.core.WorkflowSpec]) -> u64 {
+    let acc = 0u64
+    for sp in specs {
+        let rep = bloodflows.adapters.verify_workflow_spec_memory(sp)
+        if rep.ok {
+            acc = acc + rep.classes.len()
+        }
+    }
+    acc
+}
+
+priv fn make_bench_row(name: str, ops: u64, samples: Vec<u64>, checksum: u64) -> BenchRow {
+    let sorted = samples.clone()
+    sorted.sort()
+    let n = sorted.len()
+    let median_ns = if n == 0u64 { 0u64 } else { sorted[n / 2u64] }
+    let min_ns = if n == 0u64 { 0u64 } else { sorted[0u64] }
+    let max_ns = if n == 0u64 { 0u64 } else { sorted[n - 1u64] }
+    BenchRow {
+        name: name.clone(),
+        ops,
+        median_ns,
+        min_ns,
+        max_ns,
+        checksum,
+    }
+}
+
+priv fn format_fixed_3(val_thousandths: u64) -> str {
+    let whole = val_thousandths / 1000u64
+    let frac = val_thousandths % 1000u64
+    if frac < 10u64 {
+        "$whole.00$frac"
+    } else if frac < 100u64 {
+        "$whole.0$frac"
+    } else {
+        "$whole.$frac"
+    }
+}
+
+priv fn format_fixed_1(val_tenths: u64) -> str {
+    let whole = val_tenths / 10u64
+    let frac = val_tenths % 10u64
+    "$whole.$frac"
+}
+
+priv fn render_bench_json(rows: [BenchRow], runs: u64) -> str {
+    let total_ns = 0u64
+    for r in rows {
+        total_ns = total_ns + r.median_ns
+    }
+    let out = "{\"ok\":true,\"runs\":$runs,\"warmup\":1,\"total_median_ms\":${format_fixed_3(total_ns / 1000u64)},\"benchmarks\":["
+    for i in 0u64..rows.len {
+        let r = rows[i]
+        if i > 0u64 { out.push(",") }
+        let us_per_op_tenths = if r.ops == 0u64 { 0u64 } else { (r.median_ns / 100u64) / r.ops }
+        let share_tenths = if total_ns == 0u64 { 0u64 } else { (r.median_ns * 1000u64) / total_ns }
+        out.push("{\"name\":${std.json.encode(r.name)},\"ops\":${r.ops}")
+        out.push(",\"median_ns\":${r.median_ns},\"min_ns\":${r.min_ns},\"max_ns\":${r.max_ns}")
+        out.push(",\"median_ms\":${format_fixed_3(r.median_ns / 1000u64)}")
+        out.push(",\"us_per_op\":${format_fixed_1(us_per_op_tenths)}")
+        out.push(",\"share_pct\":${format_fixed_1(share_tenths)},\"checksum\":${r.checksum}}")
+    }
+    out.push("]}\n")
+    out
+}
+
+priv fn render_bench_text(rows: [BenchRow], runs: u64) -> str {
+    let total_ns = 0u64
+    for r in rows {
+        total_ns = total_ns + r.median_ns
+    }
+    let out = "bloodflows bench (runs=$runs, warmup=1, median latency)\n"
+    out.push("--------------------------------------------------------------------------------\n")
+    for r in rows {
+        let ms_s = format_fixed_3(r.median_ns / 1000u64)
+        let us_total = r.median_ns / 1000u64
+        let us_op_tenths = if r.ops == 0u64 { 0u64 } else { (r.median_ns / 100u64) / r.ops }
+        let share_tenths = if total_ns == 0u64 { 0u64 } else { (r.median_ns * 1000u64) / total_ns }
+        out.push("  ${r.name}: ${ms_s} ms (${us_total} us) | ${format_fixed_1(us_op_tenths)} us/op | share=${format_fixed_1(share_tenths)}% | chk=${r.checksum}\n")
+    }
+    out.push("--------------------------------------------------------------------------------\n")
+    out.push("Total median across 6 workloads: ${format_fixed_3(total_ns / 1000u64)} ms\n")
+    out
+}
+
+priv fn run_all_benchmarks(
+    runs: u64,
+) -> Vec<BenchRow> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let catalog = bloodflows.blueprints.BlueprintCatalog.new()
+    let ids = bloodflows.blueprints.all_workflow_ids()
+    let entries = all_catalog_entries()
+    let specs: Vec<bloodflows.core.WorkflowSpec> = []
+    for e in move entries {
+        specs.push(move e.spec)
+    }
+    let .Ok(q_spec) = try bloodflows.blueprints.get_workflow_spec("quotation") else { return [] }
+    let .Ok(q_compiled) = try bloodflows.core.compile_workflow(q_spec) else { return [] }
+
+    // 1. catalog_lookup_10k
+    let _ = bench_catalog_lookup_10k(catalog, ids.view_of())
+    let s1: Vec<u64> = []
+    let chk1 = 0u64
+    for _r in 0u64..runs {
+        let t0 = std.perf.now_ns()
+        chk1 = bench_catalog_lookup_10k(catalog, ids.view_of())
+        s1.push(std.perf.now_ns() - t0)
+    }
+
+    // 2. compile_all_31 (20x loop per sample; report time per 31-workflow compile)
+    let compile_iters = 20u64
+    let _ = bench_compile_all_31(specs.view_of(), 2u64)
+    let s2: Vec<u64> = []
+    let chk2 = 0u64
+    for _r in 0u64..runs {
+        let t0 = std.perf.now_ns()
+        chk2 = bench_compile_all_31(specs.view_of(), compile_iters)
+        s2.push((std.perf.now_ns() - t0) / compile_iters)
+    }
+
+    // 3. formal_verify_all_31
+    let _ = bench_formal_verify_all_31(specs.view_of())
+    let s3: Vec<u64> = []
+    let chk3 = 0u64
+    for _r in 0u64..runs {
+        let t0 = std.perf.now_ns()
+        chk3 = bench_formal_verify_all_31(specs.view_of())
+        s3.push(std.perf.now_ns() - t0)
+    }
+
+    // 4. memory_transitions_1k
+    let _ = bench_memory_transitions_1k(q_compiled)
+    let s4: Vec<u64> = []
+    let chk4 = 0u64
+    for _r in 0u64..runs {
+        let t0 = std.perf.now_ns()
+        chk4 = bench_memory_transitions_1k(q_compiled)
+        s4.push(std.perf.now_ns() - t0)
+    }
+
+    // 5. sqlite_wal_transitions_200
+    let _ = bench_sqlite_wal_transitions_200(q_compiled, 0u64)
+    let s5: Vec<u64> = []
+    let chk5 = 0u64
+    for r in 0u64..runs {
+        let (elapsed, c) = bench_sqlite_wal_transitions_200(q_compiled, r + 1u64)
+        s5.push(elapsed)
+        chk5 = c
+    }
+
+    // 6. chaos_verify_all_31_memory
+    let _ = bench_chaos_verify_all_31_memory(specs.view_of())
+    let s6: Vec<u64> = []
+    let chk6 = 0u64
+    for _r in 0u64..runs {
+        let t0 = std.perf.now_ns()
+        chk6 = bench_chaos_verify_all_31_memory(specs.view_of())
+        s6.push(std.perf.now_ns() - t0)
+    }
+
+    [
+        make_bench_row("catalog_lookup_10k", 10000u64, s1, chk1),
+        make_bench_row("compile_all_31", 31u64, s2, chk2),
+        make_bench_row("formal_verify_all_31", 31u64, s3, chk3),
+        make_bench_row("memory_transitions_1k", 1000u64, s4, chk4),
+        make_bench_row("sqlite_wal_transitions_200", 200u64, s5, chk5),
+        make_bench_row("chaos_verify_all_31_memory", 31u64, s6, chk6),
+    ]
+}
+
+pub fn cmd_bench(args: [str]) -> CliOutput needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let as_json = false
+    let runs = 7u64
+    let i = 0u64
+    while i < args.len {
+        let a = args[i]
+        if a == "--json" {
+            as_json = true
+            i = i + 1u64
+        } else if a == "--runs" && (i + 1u64) < args.len {
+            let .Some(parsed) = parse_u64_pos(args[i + 1u64]) else {
+                return err_out("Invalid --runs value \"${args[i + 1u64]}\". Expected positive integer.\n")
+            }
+            runs = std.num.min(parsed, 50u64)
+            i = i + 2u64
+        } else {
+            return err_out("Unknown option for 'bench': \"$a\"\n")
+        }
+    }
+    let rows = run_all_benchmarks(runs)
+    if rows.is_empty() {
+        return err_out("Failed initializing benchmark catalog.\n")
+    }
+    if as_json {
+        return ok_out(render_bench_json(rows.view_of(), runs))
+    }
+    ok_out(render_bench_text(rows.view_of(), runs))
+}

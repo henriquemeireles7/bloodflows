@@ -1,0 +1,84 @@
+namespace bloodflows.cli
+
+// Never select metadata, notes, replay blobs, credentials or message bodies.
+priv const LIVE_INSTANCES: str = "SELECT project_id,id,workflow_id,state,rev,version,held_at,due_at,updated_at FROM workflow_instances ORDER BY updated_at DESC,project_id,id LIMIT 100"
+priv const LIVE_OUTBOX: str = "SELECT project_id,instance_id,topic,status,attempts,updated_at FROM workflow_outbox ORDER BY updated_at DESC,project_id,id LIMIT 100"
+priv const LIVE_ATTEMPTS: str = "SELECT project_id,item_id,attempt,at,http_status,latency_ms FROM workflow_outbox_deliveries ORDER BY at DESC,project_id,item_id,attempt LIMIT 100"
+priv const LIVE_INCIDENTS: str = "SELECT project_id,instance_id,kind,opened_at,resolved_at FROM workflow_incidents ORDER BY opened_at DESC,project_id,id LIMIT 100"
+priv const PIN_EVENTS: str = "SELECT seq,action,to_state,actor_id,actor_role,at,by_clock,rev FROM workflow_events WHERE project_id=? AND instance_id=? ORDER BY seq LIMIT 257"
+
+priv fn cell_json(mut w: std.json.Writer, v: bsqlite.OwnedVal) {
+    match v {
+        .Text(bs) => w.str(std.text.from_utf8_lossy(bs.view_of())),
+        .Int(n) => w.i64(n),
+        _ => w.null(),
+    }
+}
+
+priv fn actor_label(mut actors: Map<str, str>, v: bsqlite.OwnedVal) -> str {
+    let identity = cli_ascii_lower(v.as_str() ?? "")
+    if actors.lookup(identity) is .Some(label) { return label.clone() }
+    let label = "actor-${actors.len() + 1u64}"
+    actors.insert(identity, label.clone())
+    label
+}
+
+priv fn table_json(rows: bsqlite.RowSet, names: [str]) -> str {
+    let w = std.json.Writer.with_capacity(rows.len() * 128u64 + 2u64)
+    let actors: Map<str, str> = Map.new()
+    w.begin_array()
+    for row in rows.rows {
+        w.begin_object()
+        for i in 0u64..names.len {
+            if names[i] == "actor" {
+                w.field_str("actor", actor_label(mut actors, row.vals[i]))
+            } else {
+                w.key(names[i])
+                cell_json(mut w, row.vals[i])
+            }
+        }
+        w.end_object()
+    }
+    w.end_array()
+    w.finish()
+}
+
+priv fn pin_bundle(mut db: bsqlite.Database, project: str, id: str) -> bloodkit.http.HttpResponse needs { std.sys.Fs } fails { bsqlite.Error } {
+    let values: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(project), bsqlite.OwnedVal.text(id)]
+    let rows = db.query_params(PIN_EVENTS, values.view_of())?
+    if rows.is_empty() { return bloodkit.http.error_response(404u16, "Unknown instance") }
+    if rows.len() > 256u64 { return bloodkit.http.error_response(413u16, "History exceeds the 256-event sandbox limit") }
+    let events = table_json(rows, ["seq", "action", "state", "actor", "role", "at", "clock", "rev"])
+    let outbox = db.query_params("SELECT topic,status,attempts FROM workflow_outbox WHERE project_id=? AND instance_id=? ORDER BY created_at,id LIMIT 100", values.view_of())?
+    let pinned = table_json(outbox, ["topic", "status", "attempts"])
+    bloodkit.http.json_response(200u16, "{\"events\":$events,\"outbox\":$pinned}")
+}
+
+priv fn table_reply(mut db: bsqlite.Database, sql: str, names: [str]) -> bloodkit.http.HttpResponse needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query(sql)?
+    bloodkit.http.json_response(200u16, table_json(rows, names))
+}
+
+fn read_inspector(path: str, route: str) -> bloodkit.http.HttpResponse needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    inspect_db(mut db, route)?
+}
+
+// The global feeds read through idx_wf_instances_updated, idx_wf_outbox_recent,
+// idx_wf_delivery_recent and idx_wf_incidents_recent: newest 100 rows, no sort.
+fn inspect_db(mut db: bsqlite.Database, route: str) -> bloodkit.http.HttpResponse needs { std.sys.Fs } fails { bsqlite.Error } {
+    match route {
+        "/api/instances" => table_reply(mut db, LIVE_INSTANCES, ["project", "id", "workflow", "state", "rev", "version", "held_at", "due_at", "updated_at"])?,
+        "/api/outbox" => table_reply(mut db, LIVE_OUTBOX, ["project", "id", "topic", "status", "attempts", "updated_at"])?,
+        "/api/deliveries" => table_reply(mut db, LIVE_ATTEMPTS, ["project", "item", "attempt", "at", "status", "latency_ms"])?,
+        "/api/incidents" => table_reply(mut db, LIVE_INCIDENTS, ["project", "id", "kind", "opened_at", "resolved_at"])?,
+        _ => {
+            let parts = route.split("/")
+            if parts.len() != 6u64 || !route.starts_with("/api/instances/") || parts[5u64] != "bundle" {
+                return bloodkit.http.error_response(404u16, "Unknown inspector route")
+            }
+            pin_bundle(mut db, bloodkit.http.url_decode(parts[3u64]), bloodkit.http.url_decode(parts[4u64]))?
+        },
+    }
+}

@@ -1,0 +1,112 @@
+namespace bloodflows.adapters
+
+priv fn history_prefix(
+    mut store: SqliteWorkflowStore, req: bloodflows.core.ForkRequest,
+) -> Vec<bloodflows.core.WorkflowEvent> needs { std.sys.Fs } fails { bloodflows.core.WorkflowError } {
+    let log: Vec<bloodflows.core.WorkflowEvent> = []
+    while log.len().to_i64() < req.from_seq {
+        let remain = req.from_seq - log.len().to_i64()
+        let rows = store.list_events(bloodflows.core.ListEventsQuery {
+            project_id: req.project_id.clone(), instance_id: req.source_id.clone(),
+            after_seq: .Some(log.len().to_i64()), limit: remain.to_u64(),
+        })?
+        if rows.is_empty() || rows[0u64].seq != log.len().to_i64() + 1i64 {
+            fail storage_err("recovery", "Archived or incomplete audit history.")
+        }
+        for row in move rows { log.push(move row) }
+    }
+    log
+}
+
+priv fn clear_test_outbox_for_instance(
+    mut store: SqliteWorkflowStore,
+    project_id: str,
+    instance_id: str,
+) needs { std.sys.Fs } fails { bloodflows.core.WorkflowError } {
+    let params: Vec<bsqlite.OwnedVal> = [bloodkit.sqlite.sql_text(project_id), bloodkit.sqlite.sql_text(instance_id)]
+    let sel = "SELECT rowid, id FROM workflow_outbox WHERE project_id=?1 AND instance_id=?2 AND mode='test' AND status!='delivered'"
+    let .Ok(found) = try store.db.query_params(sel, params.view_of()) else {
+        fail storage_err("rewind", "Cannot clear outstanding test effects.")
+    }
+    if found.rows.is_empty() { return }
+    let del = "DELETE FROM workflow_outbox WHERE rowid=?1 AND project_id=?2 AND id=?3 AND mode='test' AND status!='delivered'"
+    let .Ok(st) = move try store.db.prepare(del) else {
+        fail storage_err("rewind", "Cannot clear outstanding test effects.")
+    }
+    defer bloodkit.sqlite.finish_statement_quiet(move st, mut store.db)
+    for row in found.rows {
+        let rid = bloodkit.sqlite.row_i64(row, 0u64)
+        let item_id = bloodkit.sqlite.row_str(row, 1u64)
+        let ok = try {
+            st.reset(mut store.db)?
+            st.bind(1u32, bloodkit.sqlite.sql_int(rid))?
+            st.bind(2u32, bloodkit.sqlite.sql_text(project_id))?
+            st.bind(3u32, bloodkit.sqlite.sql_text(item_id))?
+            drain_stmt(mut st, mut store.db)?
+            true
+        }
+        if ok.is_err() { fail storage_err("rewind", "Cannot clear outstanding test effects.") }
+    }
+}
+
+priv fn persist_recovery(
+    mut store: SqliteWorkflowStore,
+    req: bloodflows.core.ForkRequest, result: bloodflows.core.ForkResult, hash: str,
+) needs { std.sys.Fs } fails { bloodflows.core.WorkflowError } {
+    if req.source_id == req.new_id {
+        if !store.update_instance_cas(result.instance, req.expected_rev)? { fail storage_err("rewind", "Stale test revision.") }
+        clear_test_outbox_for_instance(mut store, req.project_id, req.source_id)?
+    } else {
+        if !store.insert_instance(result.instance)? {
+            fail bloodflows.core.wf_error(.AlreadyExists, 409u16, "Fork already exists.", "Destination ID is taken.", "Use a fresh destination.")
+        }
+    }
+    store.append_event(result.event)?
+    let idem = bloodflows.core.StoredIdempotency {
+        instance_id: req.new_id.clone(), rev: result.instance.rev, event_seq: result.event.seq,
+        outbox_ids: [], request_hash: hash.clone(),
+    }
+    if !store.save_idempotency_if_absent(req.project_id, req.new_id, req.idempotency_key, idem, req.now_ms)? {
+        fail storage_err("recovery", "Recovery key collision.")
+    }
+}
+
+priv fn recover_in_tx(
+    c: bloodflows.core.CompiledWorkflow, mut store: SqliteWorkflowStore, req: bloodflows.core.ForkRequest,
+) -> bloodflows.core.ForkResult needs { std.sys.Fs } fails { bloodflows.core.WorkflowError } {
+    let key = bloodflows.core.fork_request_hash(c.spec.id, req)
+    if sqlite_try_replay_idem(mut store, c.spec.id, req.project_id, req.new_id, req.idempotency_key, key)? is .Some(prev) {
+        return bloodflows.core.ForkResult { instance: prev.instance, event: prev.event, replayed: true }
+    }
+    let current = sqlite_load_instance_for_wf(c, mut store, req.project_id, req.source_id)?
+    let log = history_prefix(mut store, req)?
+    let result = bloodflows.core.evaluate_fork_from_seq(c, current, log.view_of(), req)?
+    persist_recovery(mut store, req, result, key)?
+    result
+}
+
+priv fn run_recovery(
+    c: bloodflows.core.CompiledWorkflow, mut store: SqliteWorkflowStore, req: bloodflows.core.ForkRequest, rewind: bool,
+) -> bloodflows.core.ForkResult needs { std.sys.Fs, std.sys.Clock } fails { bloodflows.core.WorkflowError } {
+    bloodflows.core.validate_fork_request(req)?
+    if rewind != (req.source_id == req.new_id) {
+        fail bloodflows.core.wf_error(.InvalidInput, 422u16, "Invalid destination.", "Only test rewinds reuse the source ID.", "Check the destination ID.")
+    }
+    store.begin_immediate()?
+    match try recover_in_tx(c, mut store, req) {
+        .Ok(result) => { store.commit()?; result },
+        .Err(e) => { store.rollback(); fail e },
+    }
+}
+
+pub fn fork_workflow_instance(
+    c: bloodflows.core.CompiledWorkflow, mut store: SqliteWorkflowStore, req: bloodflows.core.ForkRequest,
+) -> bloodflows.core.ForkResult needs { std.sys.Fs, std.sys.Clock } fails { bloodflows.core.WorkflowError } {
+    run_recovery(c, mut store, req, false)?
+}
+
+pub fn rewind_test_instance(
+    c: bloodflows.core.CompiledWorkflow, mut store: SqliteWorkflowStore, req: bloodflows.core.ForkRequest,
+) -> bloodflows.core.ForkResult needs { std.sys.Fs, std.sys.Clock } fails { bloodflows.core.WorkflowError } {
+    run_recovery(c, mut store, req, true)?
+}

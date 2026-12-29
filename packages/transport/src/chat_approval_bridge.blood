@@ -1,0 +1,123 @@
+namespace bloodflows.transport
+
+@derive(std.Json)
+priv struct SlackIdentity { id: str }
+
+@derive(std.Json)
+priv struct SlackAction { action_id: str, value: str }
+
+@derive(std.Json)
+priv struct SlackClick {
+    user: SlackIdentity,
+    team: SlackIdentity,
+    actions: Vec<SlackAction>,
+}
+
+pub struct ApprovalContext {
+    pub project_id: str,
+    pub team_id: str,
+    pub slack_secret: str,
+    pub waitpoint_secret: str,
+}
+
+priv fn slack_click(req: bloodkit.http.HttpRequest, ctx: ApprovalContext, now_ms: i64) -> SlackClick fails { bloodflows.core.WorkflowError } {
+    if req.method != "POST" || req.body.len() > 262144u64 { fail bloodflows.core.signature_error() }
+    let timestamp = bloodkit.http.get_header(req,"X-Slack-Request-Timestamp")
+    let sig = bloodkit.http.get_header(req,"X-Slack-Signature")
+    if !bloodflows.core.verify_slack_signature(req.body,timestamp,sig,ctx.slack_secret,now_ms/1000i64) { fail bloodflows.core.signature_error() }
+    let form = bloodkit.http.parse_form_urlencoded(req.body)
+    if form.len() != 1u64 { fail bloodflows.core.signature_error() }
+    let (name,payload) = form[0u64]
+    if name != "payload" { fail bloodflows.core.signature_error() }
+    let .Ok(click) = try std.json.decode<SlackClick>(payload) else { fail bloodflows.core.signature_error() }
+    if click.team.id != ctx.team_id || click.actions.len() != 1u64 { fail bloodflows.core.signature_error() }
+    click
+}
+
+// Verify before acknowledging. The caller can queue the original signed
+// request privately and verify again when processing it. No URL from the
+// inbound body is used as an outbound destination.
+pub fn verify_approval_click(req: bloodkit.http.HttpRequest, ctx: ApprovalContext, now_ms: i64) -> bloodflows.adapters.WaitpointPost fails { bloodflows.core.WorkflowError } {
+    let click = slack_click(req,ctx,now_ms)?
+    approval_grant(click,ctx,now_ms)?
+}
+
+priv fn approval_grant(click: SlackClick, ctx: ApprovalContext, now_ms: i64) -> bloodflows.adapters.WaitpointPost fails { bloodflows.core.WorkflowError } {
+    let a = click.actions[0u64]
+    let grant = bloodflows.core.verify_waitpoint(a.value,ctx.waitpoint_secret,ctx.project_id,now_ms)?
+    if grant.action != "approve" || a.action_id != "bf_approve" || grant.actor_id != click.user.id || !grant.require_human_confirm { fail bloodflows.core.signature_error() }
+    bloodflows.adapters.WaitpointPost {
+        method:"POST",project_id:ctx.project_id.clone(),token:a.value.clone(),now_ms,confirmed:true,
+    }
+}
+
+pub fn process_chat_approval_callback(c: bloodflows.core.CompiledWorkflow, mut store: bloodflows.adapters.SqliteWorkflowStore, req: bloodkit.http.HttpRequest, ctx: ApprovalContext, now_ms: i64) -> bloodkit.http.HttpResponse needs { std.sys.Fs, std.sys.Clock } {
+    let .Ok(post) = try verify_approval_click(req,ctx,now_ms) else { return bloodkit.http.text_response(401u16,"Unauthorized") }
+    match try bloodflows.adapters.post_waitpoint(c,mut store,post,ctx.waitpoint_secret) {
+        .Err(e) => {
+            let code = bloodflows.core.error_code_key(e.code)
+            bloodkit.http.json_response(200u16,"{\"response_type\":\"ephemeral\",\"replace_original\":false,\"text\":\"$code\"}")
+        },
+        .Ok(res) => {
+            if res.replayed { return bloodkit.http.text_response(200u16,"") }
+            let state = std.json.encode(res.event.to_state)
+            bloodkit.http.json_response(200u16,"{\"replace_original\":true,\"text\":$state}")
+        },
+    }
+}
+
+pub fn waitpoint_http(c: bloodflows.core.CompiledWorkflow, mut store: bloodflows.adapters.SqliteWorkflowStore, req: bloodkit.http.HttpRequest, project: str, key: str, now_ms: i64) -> bloodkit.http.HttpResponse needs { std.sys.Fs, std.sys.Clock } {
+    if req.method != "POST" { return bloodkit.http.text_response(405u16,"POST required") }
+    if req.body.len() > 4096u64 { return bloodkit.http.text_response(413u16,"Request too large") }
+    let form = bloodkit.http.parse_form_urlencoded(req.body)
+    let token = ""
+    let confirmed = false
+    for (name,value) in form {
+        if name == "grant" { token = value.clone() }
+        if name == "confirm" { confirmed = value == "yes" }
+    }
+    let post = bloodflows.adapters.WaitpointPost { method:"POST", project_id:project.clone(),token,confirmed,now_ms }
+    match try bloodflows.adapters.post_waitpoint(c,mut store,post,key) {
+        .Err(e) => bloodkit.http.text_response(e.status,bloodflows.core.error_code_key(e.code)),
+        .Ok(res) => bloodkit.http.json_response(200u16,"{\"seq\":${res.event.seq}}"),
+    }
+}
+
+@derive(std.Json)
+priv struct ResponseTarget { response_url: str }
+
+pub struct ApprovalAck {
+    pub immediate_ack: bloodkit.http.HttpResponse,
+    pub response_url: str,
+}
+
+// Persist the signed request in the host's private queue before writing
+// this acknowledgement. Never store the capability URL in workflow events.
+pub fn prepare_chat_approval(req: bloodkit.http.HttpRequest, ctx: ApprovalContext, now_ms: i64) -> ApprovalAck fails { bloodflows.core.WorkflowError } {
+    let _ = verify_approval_click(req,ctx,now_ms)?
+    let form = bloodkit.http.parse_form_urlencoded(req.body)
+    let (_,payload) = form[0u64]
+    let .Ok(target) = try std.json.decode<ResponseTarget>(payload) else { fail bloodflows.core.signature_error() }
+    let url = target.response_url
+    if !valid_response_url(url) { fail bloodflows.core.signature_error() }
+    ApprovalAck { immediate_ack:bloodkit.http.text_response(200u16,""),response_url:url.clone() }
+}
+
+priv fn valid_response_url(url: str) -> bool {
+    url.starts_with("https://hooks.slack.com/actions/") && url.len() <= 2048u64 && !url.contains("\\") && !url.contains("\r") && !url.contains("\n")
+}
+
+// The worker passes the result from process_chat_approval_callback.
+// A replay has an empty body and is never posted a second time.
+pub fn deliver_chat_response(ack: ApprovalAck, update: bloodkit.http.HttpResponse) -> u16 needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs } fails { bloodflows.core.WorkflowError } {
+    if !valid_response_url(ack.response_url) || update.status != 200u16 { fail bloodflows.core.signature_error() }
+    if update.body.is_empty() { return 200u16 }
+    let opts = bloodkit.http.ClientOptions {
+        timeout_ms:2500i64,max_response_bytes:8192u64,follow_redirects:false,
+        headers:[bloodkit.http.HttpHeader { name:"Content-Type",value:"application/json" }],
+    }
+    match bloodkit.http.http_request_safe("POST",ack.response_url,update.body,opts) {
+        .Ok(res) => res.status,
+        .Err(_) => fail bloodflows.core.wait_conflict(),
+    }
+}

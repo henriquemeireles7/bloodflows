@@ -1,0 +1,145 @@
+namespace bloodflows.cli
+
+@derive(std.Json)
+priv struct SimulationInput {
+    action: str,
+    actor: str,
+    role: str,
+    now_ms: i64,
+    money_approved: bool = false,
+}
+
+@derive(std.Json)
+priv struct ToolArguments {
+    id: str = "",
+    query: str = "",
+    steps: Vec<SimulationInput> = [],
+}
+
+// Tool names in workflow_server order. A test keeps both lists equal.
+fn mcp_tool_names() -> Vec<str> {
+    ["list_blueprints", "find_blueprints", "get_blueprint_spec", "formal_verify_spec", "simulate_trace", "scaffold_preview"]
+}
+
+// Plain `bloodflows mcp` starts the server in main. Everything else lands here.
+fn cmd_mcp(args: [str]) -> CliOutput {
+    if args.len == 0u64 || (args.len == 1u64 && (args[0u64] == "--help" || args[0u64] == "-h")) {
+        let out = "Usage: bloodflows mcp\n\nRead-only JSON-RPC 2.0 server over stdio, one request per line.\nIt never writes files or delivers effects.\n\nTools:\n"
+        for name in mcp_tool_names() {
+            out.push("  $name\n")
+        }
+        return ok_out(out)
+    }
+    err_out("mcp takes no options. Run 'bloodflows mcp' to serve JSON-RPC over stdio, or 'bloodflows mcp --help' for its tools.\n")
+}
+
+fn workflow_server() -> bloodkit.mcp.McpServer {
+    let by_id = "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"}},\"required\":[\"id\"]}"
+    let search = "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"}},\"required\":[\"query\"]}"
+    let trace = "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"},\"steps\":{\"type\":\"array\",\"maxItems\":128,\"items\":{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\"},\"actor\":{\"type\":\"string\"},\"role\":{\"type\":\"string\"},\"now_ms\":{\"type\":\"integer\"},\"money_approved\":{\"type\":\"boolean\"}},\"required\":[\"action\",\"actor\",\"role\",\"now_ms\"]}}},\"required\":[\"id\",\"steps\"]}"
+    bloodkit.mcp.new_mcp_server(bloodkit.mcp.McpServerInfo { name: "bloodflows" }, [
+        bloodkit.mcp.McpTool { name: "list_blueprints", description: "List available workflows" },
+        bloodkit.mcp.McpTool { name: "find_blueprints", description: "Search the workflow catalogue", input_schema_json: search },
+        bloodkit.mcp.McpTool { name: "get_blueprint_spec", description: "Inspect states, actions, roles, deadlines and policy", input_schema_json: by_id.clone() },
+        bloodkit.mcp.McpTool { name: "formal_verify_spec", description: "Check a catalogue workflow with bounded BFS", input_schema_json: by_id.clone() },
+        bloodkit.mcp.McpTool { name: "simulate_trace", description: "Run steps in a fresh test store starting at 0 ms. No effects delivered.", input_schema_json: trace },
+        bloodkit.mcp.McpTool { name: "scaffold_preview", description: "Preview the generated Mode B file without writing it", input_schema_json: by_id },
+    ])
+}
+
+priv fn simulate(entry: CatalogEntry, steps: [SimulationInput]) -> str fails { bloodflows.core.WorkflowError } {
+    let compiled = bloodflows.core.compile_workflow(entry.spec)?
+    let store = bloodflows.core.MemoryWorkflowStore.new()
+    let init = bloodflows.core.CreateInstanceRequest {
+        id: "preview", project_id: "sandbox", actor_id: "creator", actor_role: entry.spec.roles[0u64].clone(),
+        idempotency_key: "create", now_ms: 0i64, is_test_mode: true,
+    }
+    let current = bloodflows.core.create_workflow_instance(compiled, mut store, init)?
+    let states: Vec<str> = [current.instance.state.clone()]
+    for i in 0u64..steps.len {
+        let step = steps[i]
+        let req = bloodflows.core.TransitionRequest {
+            instance_id: "preview", project_id: "sandbox", actor_id: step.actor.clone(), actor_role: step.role.clone(),
+            action: step.action.clone(), expected_rev: current.instance.rev, expected_version: .Some(current.instance.version),
+            idempotency_key: "step-$i", now_ms: step.now_ms, money_approved: step.money_approved,
+        }
+        current = bloodflows.core.transition_workflow(compiled, mut store, req)?
+        states.push(current.instance.state.clone())
+    }
+    std.json.encode(states)
+}
+
+priv fn inspect_spec(entry: CatalogEntry) -> str {
+    let spec = entry.spec
+    let w = std.json.Writer.with_capacity(2048u64)
+    w.begin_object()
+    w.field_str("id", entry.canonical_id)
+    w.field_str("initial_state", spec.initial_state)
+    w.field_bool("money_gated", spec.policy.money_gated)
+    w.key("states")
+    w.begin_array()
+    for state in spec.states { w.str(state) }
+    w.end_array()
+    w.key("roles")
+    w.begin_array()
+    for role in spec.roles { w.str(role) }
+    w.end_array()
+    w.key("transitions")
+    w.begin_array()
+    for tr in spec.transitions {
+        w.begin_object()
+        w.field_str("from", tr.from)
+        w.field_str("action", tr.action)
+        w.field_str("to", tr.to)
+        w.field_bool("by_clock", tr.by_clock)
+        w.field_bool("requires_money_approval", tr.requires_money_approval)
+        w.key("allowed_roles")
+        w.begin_array()
+        for role in tr.allowed_roles { w.str(role) }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+    w.field_str("source", render_workflow_file("flows", entry))
+    w.end_object()
+    w.finish()
+}
+
+priv fn tool_result(output: CliOutput) -> bloodkit.mcp.McpResponse {
+    if output.exit_code != 0u8 { return bloodkit.mcp.mcp_tool_err(output.stderr) }
+    bloodkit.mcp.mcp_ok(output.stdout)
+}
+
+fn spec_cache() -> Map<str, str> {
+    let specs: Map<str, str> = Map.new()
+    for entry in all_catalog_entries() {
+        specs.insert(entry.canonical_id.clone(), inspect_spec(entry))
+    }
+    specs
+}
+
+fn dispatch_workflow_tool(catalog: bloodflows.blueprints.BlueprintCatalog, specs: Map<str, str>, name: str, raw: str) -> bloodkit.mcp.McpResponse {
+    if name == "list_blueprints" { return tool_result(cmd_list(["--json"])) }
+    let .Ok(args) = try std.json.decode<ToolArguments>(raw) else { return bloodkit.mcp.mcp_tool_err("Invalid tool arguments") }
+    if name == "find_blueprints" {
+        if args.query.trim().is_empty() { return bloodkit.mcp.mcp_tool_err("Expected query") }
+        return tool_result(render_matches(args.query, catalog.find(args.query), true))
+    }
+    if name == "get_blueprint_spec" {
+        if specs.lookup(args.id) is .Some(spec) { return bloodkit.mcp.mcp_ok(spec) }
+    }
+    let .Some(entry) = resolve_catalog_entry(args.id) else { return bloodkit.mcp.mcp_tool_err("Unknown blueprint") }
+    match name {
+        "get_blueprint_spec" => bloodkit.mcp.mcp_ok(inspect_spec(entry)),
+        "formal_verify_spec" => tool_result(cmd_formal([entry.canonical_id.clone(), "--json"])),
+        "scaffold_preview" => bloodkit.mcp.mcp_ok(render_workflow_file("flows", entry)),
+        "simulate_trace" => {
+            if args.steps.len() > 128u64 { return bloodkit.mcp.mcp_tool_err("Trace limit is 128 steps") }
+            match try simulate(entry, args.steps.view_of()) {
+                .Ok(states) => bloodkit.mcp.mcp_ok(states),
+                .Err(e) => bloodkit.mcp.mcp_tool_err(bloodflows.core.error_code_key(e.code)),
+            }
+        },
+        _ => bloodkit.mcp.mcp_tool_err("Unknown tool"),
+    }
+}

@@ -1,0 +1,125 @@
+namespace bloodflows.adapters
+
+/// Prebuilt 90-day test. The store is private to the scenario, has no
+/// delivery callback, and every effect must carry the test-mode marker.
+pub struct BillingTestClock {
+    pub subscription: bloodflows.core.CompiledWorkflow,
+    pub payment: bloodflows.core.CompiledWorkflow,
+    pub refund: bloodflows.core.CompiledWorkflow,
+    pub dispute: bloodflows.core.CompiledWorkflow,
+}
+
+pub struct BillingOutcome {
+    pub elapsed_ms: i64,
+    pub retries: i64,
+    pub test_effects: u64,
+    pub events: Vec<bloodflows.core.WorkflowEvent>,
+}
+
+priv const BILLING_PROJECT: str = "billing-simulation"
+priv const BILLING_DAY: i64 = 86400000i64
+priv const BILLING_START: i64 = 1700000000000i64
+
+priv struct BillingRun {
+    clock: bloodflows.core.TestClockDriver,
+    store: bloodflows.core.MemoryWorkflowStore,
+}
+
+priv fn billing_failure() -> bloodflows.core.WorkflowError {
+    bloodflows.core.wf_error(.InvalidSpec, 422u16, "Unexpected billing scenario state.", "The supplied graph differs from the billing scenario.", "Supply the subscription, payment, refund and dispute_chargeback blueprints.")
+}
+
+priv fn advance_billing(mut run: BillingRun, specs: [bloodflows.core.CompiledWorkflow], day: i64) fails { bloodflows.core.WorkflowError } {
+    let _ = run.clock.advance_to(mut run.store, specs, BILLING_PROJECT, BILLING_START + day * BILLING_DAY)?
+}
+
+priv fn start_billing(mut run: BillingRun, c: bloodflows.core.CompiledWorkflow, role: str) fails { bloodflows.core.WorkflowError } {
+    let meta: Map<str, str> = Map.new()
+    meta.insert("subscription_ref", "subscription")
+    let _ = bloodflows.core.create_workflow_instance(c, mut run.store, bloodflows.core.CreateInstanceRequest {
+        id: c.spec.id.clone(), project_id: BILLING_PROJECT, actor_id: "fixture-origin", actor_role: role.clone(),
+        idempotency_key: "open", now_ms: run.clock.now_ms, is_test_mode: true, metadata: meta,
+    })?
+}
+
+priv fn billing_row(run: BillingRun, c: bloodflows.core.CompiledWorkflow) -> bloodflows.core.WorkflowInstance fails { bloodflows.core.WorkflowError } {
+    let .Some(row) = run.store.get_instance(BILLING_PROJECT, c.spec.id) else { fail billing_failure() }
+    if !row.is_test_mode || row.metadata.lookup("subscription_ref") != .Some("subscription") { fail billing_failure() }
+    row
+}
+
+priv fn billing_step(mut run: BillingRun, c: bloodflows.core.CompiledWorkflow, action: str, role: str) fails { bloodflows.core.WorkflowError } {
+    let row = billing_row(run, c)?
+    let _ = bloodflows.core.transition_workflow(c, mut run.store, bloodflows.core.TransitionRequest {
+        instance_id: row.id.clone(), project_id: BILLING_PROJECT, actor_id: "fixture-$role", actor_role: role.clone(),
+        action: action.clone(), idempotency_key: "fixture-${row.rev}", now_ms: run.clock.now_ms,
+        expected_rev: row.rev, expected_version: .Some(row.version), money_approved: role == "finance",
+    })?
+}
+
+priv fn billing_hold(mut run: BillingRun, c: bloodflows.core.CompiledWorkflow, hold: bool) fails { bloodflows.core.WorkflowError } {
+    let row = billing_row(run, c)?
+    let _ = bloodflows.core.set_workflow_hold(c, mut run.store, bloodflows.core.HoldRequest {
+        instance_id: row.id.clone(), project_id: BILLING_PROJECT, actor_id: "fixture-finance", actor_role: "finance",
+        expected_rev: row.rev, hold, now_ms: run.clock.now_ms, idempotency_key: "hold-${row.rev}",
+    })?
+}
+
+priv fn billing_renewal(mut run: BillingRun, b: BillingTestClock, specs: [bloodflows.core.CompiledWorkflow]) fails { bloodflows.core.WorkflowError } {
+    start_billing(mut run, b.subscription, "customer")?
+    advance_billing(mut run, specs, 3i64)?
+    billing_step(mut run, b.subscription, "activate", "finance")?
+    advance_billing(mut run, specs, 33i64)?
+    start_billing(mut run, b.payment, "system")?
+    billing_step(mut run, b.payment, "fail", "system")?
+    billing_step(mut run, b.subscription, "mark_past_due", "system")?
+    for day in 34i64..37i64 {
+        advance_billing(mut run, specs, day)?
+        billing_step(mut run, b.payment, "schedule_retry", "system")?
+        if day < 36i64 { billing_step(mut run, b.payment, "fail", "system")? }
+    }
+    advance_billing(mut run, specs, 37i64)?
+    billing_hold(mut run, b.subscription, true)?
+    billing_hold(mut run, b.payment, true)?
+}
+
+priv fn billing_dispute(mut run: BillingRun, b: BillingTestClock, specs: [bloodflows.core.CompiledWorkflow]) fails { bloodflows.core.WorkflowError } {
+    start_billing(mut run, b.refund, "customer")?
+    billing_step(mut run, b.refund, "check_eligibility", "support")?
+    start_billing(mut run, b.dispute, "finance")?
+    billing_step(mut run, b.dispute, "request_evidence", "system")?
+    advance_billing(mut run, specs, 38i64)?
+    billing_step(mut run, b.dispute, "submit_evidence", "finance")?
+    billing_step(mut run, b.dispute, "enter_review", "system")?
+    advance_billing(mut run, specs, 81i64)?
+    billing_step(mut run, b.dispute, "mark_won", "finance")?
+    billing_step(mut run, b.refund, "deny", "support")?
+    billing_hold(mut run, b.payment, false)?
+    billing_hold(mut run, b.subscription, false)?
+    billing_step(mut run, b.payment, "recover", "finance")?
+    billing_step(mut run, b.subscription, "recover", "system")?
+    advance_billing(mut run, specs, 90i64)?
+}
+
+pub fn BillingTestClock.run_90_days(b: BillingTestClock) -> BillingOutcome fails { bloodflows.core.WorkflowError } {
+    let specs: Vec<bloodflows.core.CompiledWorkflow> = [b.subscription.clone(), b.payment.clone(), b.refund.clone(), b.dispute.clone()]
+    let run = BillingRun {
+        clock: bloodflows.core.TestClockDriver { now_ms: BILLING_START },
+        store: bloodflows.core.MemoryWorkflowStore.new(),
+    }
+    billing_renewal(mut run, b, specs.view_of())?
+    billing_dispute(mut run, b, specs.view_of())?
+    let expected: Vec<str> = ["active", "recovered", "denied", "won"]
+    let events: Vec<bloodflows.core.WorkflowEvent> = []
+    for i in 0u64..specs.len() {
+        let row = billing_row(run, specs[i])?
+        if row.state != expected[i] || row.held_at.is_some() { fail billing_failure() }
+        let history = run.store.list_events(bloodflows.core.ListEventsQuery { project_id: BILLING_PROJECT, instance_id: row.id.clone() })
+        if !replay_matches(specs[i], row, history.view_of()) { fail billing_failure() }
+        for event in move history { events.push(move event) }
+    }
+    let effects = run.store.list_due_outbox(BILLING_PROJECT, run.clock.now_ms, 500u64)
+    for effect in effects { if !effect.is_test_mode { fail billing_failure() } }
+    let payment = billing_row(run, b.payment)?
+    BillingOutcome { elapsed_ms: run.clock.now_ms - BILLING_START, retries: payment.retries_used, test_effects: effects.len(), events }
+}

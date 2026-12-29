@@ -1,0 +1,44 @@
+namespace bloodflows.adapters
+
+priv fn migrate_rows(
+    mut store: SqliteWorkflowStore,
+    target: bloodflows.core.CompiledWorkflow,
+    project_id: str,
+    plan: bloodflows.core.SpecMigrationPlan,
+    now_ms: i64,
+    limit: u64,
+) -> u64 needs { std.sys.Fs } fails { bloodflows.core.WorkflowError } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        bloodkit.sqlite.sql_text(project_id), bloodkit.sqlite.sql_text(target.spec.id),
+        bloodkit.sqlite.sql_int(plan.from_version.to_i64()),
+        bloodkit.sqlite.sql_int(clamp_adapter_limit(limit, 50u64, 500u64).to_i64()),
+    ]
+    let page: Vec<bloodflows.core.WorkflowInstance> = []
+    run_list_instances_sql(mut store, "$SQL_SELECT_INSTANCE_COLS WHERE project_id=?1 AND workflow_id=?2 AND spec_version=?3 ORDER BY id LIMIT ?4", params.view_of(), mut page)?
+    for current in page {
+        let step = bloodflows.core.evaluate_migration(current, target, plan, now_ms)?
+        if !store.update_instance_cas(step.instance, current.rev)? { fail storage_err("migration", "Concurrent workflow change.") }
+        store.append_event(step.event)?
+    }
+    page.len()
+}
+
+/// Migrates up to 500 rows in one atomic batch. Already upgraded rows are
+/// skipped by spec_version so repeating a completed migration is a no-op.
+pub fn migrate_instances_batch(
+    mut store: SqliteWorkflowStore,
+    old: bloodflows.core.CompiledWorkflow,
+    target: bloodflows.core.CompiledWorkflow,
+    project_id: str,
+    plan: bloodflows.core.SpecMigrationPlan,
+    now_ms: i64,
+    limit: u64,
+) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { bloodflows.core.WorkflowError } {
+    bloodflows.core.assert_valid_project_id(project_id)?
+    bloodflows.core.verify_migration_plan(old.spec, target.spec, plan)?
+    store.begin_immediate()?
+    match try migrate_rows(mut store, target, project_id, plan, now_ms, limit) {
+        .Ok(n) => { store.commit()?; n },
+        .Err(e) => { store.rollback(); fail e },
+    }
+}

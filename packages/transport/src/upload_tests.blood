@@ -1,0 +1,27 @@
+namespace bloodflows.transport
+
+test "uploaded file waits for worker validation before becoming ready" {
+    provide { std.sys.Host } {
+        let .Ok(c) = try bloodflows.core.compile_workflow(bloodflows.blueprints.file_processing_workflow()) else { assert false; return }
+        let .Ok(s) = move try bloodflows.adapters.SqliteWorkflowStore.open_memory() else { assert false; return }
+        defer bloodflows.adapters.SqliteWorkflowStore.close(move s)
+        assert (try bloodflows.adapters.install_workflow_bridge(mut s)) is .Ok(_)
+        let req = bloodflows.core.CreateInstanceRequest { project_id:"acme",id:"file",actor_id:"u",actor_role:"uploader",now_ms:1000i64,idempotency_key:"init",is_test_mode:true }
+        assert (try bloodflows.adapters.sqlite_create_workflow_instance(c,mut s,req)) is .Ok(_)
+        let upload = bloodflows.core.TransitionRequest { project_id:"acme",instance_id:"file",actor_id:"u",actor_role:"uploader",now_ms:1100i64,idempotency_key:"send",expected_rev:1i64,action:"mark_uploaded" }
+        let reg = bloodflows.adapters.WaitRegistration { project_id:"acme",instance_id:"file",handle:"file:1",now_ms:1100i64,
+            spec:bloodflows.core.AwakeableSpec { name:"virus_scan",on_resolve_action:"validate",on_reject_action:"quarantine",timeout_ms:500i64 } }
+        assert (try bloodflows.adapters.sqlite_transition_and_wait(c,mut s,upload,reg)) is .Ok(_)
+        let reply = bloodflows.adapters.WaitResponse { project_id:"acme",handle:"file:1",actor_id:"scanner",actor_role:"worker",now_ms:1600i64 }
+        assert (try bloodflows.adapters.sqlite_resolve_awakeable(c,mut s,reply)) is .Err(_)
+        reply.now_ms = 1599i64
+        reply.patch.insert("clean","true")
+        assert (try bloodflows.adapters.sqlite_resolve_awakeable(c,mut s,reply)) is .Ok(_)
+        let .Ok(rep) = try bloodflows.adapters.sqlite_resolve_awakeable(c,mut s,reply) else { assert false; return }
+        assert rep.replayed
+        let runner = bloodflows.adapters.KeyedEntityRunner { project_id:"acme",instance_id:"file" }
+        let done = bloodflows.core.TransitionRequest { project_id:"acme",instance_id:"file",actor_id:"scanner",actor_role:"worker",now_ms:1700i64,idempotency_key:"ready",expected_rev:3i64,action:"mark_ready" }
+        let .Ok(res) = try runner.run(c,mut s,done) else { assert false; return }
+        assert res.instance.state == "ready"
+    }
+}

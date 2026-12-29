@@ -1,0 +1,537 @@
+namespace bloodflows.core
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Error Buffer, Input Validators, PII/Secret Scanner & Req Hashes
+// ---------------------------------------------------------------------------
+
+pub fn arena_set_error(mut arena: [u8], code: u32, http_status: u32, msg: str) -> u32 {
+    if arena.len >= ARENA_SIZE {
+        wr32(mut arena, HDR_LAST_ERROR_CODE, code)
+        wr32(mut arena, HDR_LAST_HTTP_STATUS, http_status)
+        let n = utf8_safe_cap_str(msg, ERR_BUF_BYTES - 2u64)
+        wr16(mut arena, ERR_BUF_OFF, n.to_u16())
+        for i in 0u64..n {
+            wr(mut arena, ERR_BUF_OFF + 2u64 + i, msg.byte(i))
+        }
+    }
+    code
+}
+
+pub fn arena_clear_error(mut arena: [u8]) {
+    if arena.len >= ARENA_SIZE {
+        wr32(mut arena, HDR_LAST_ERROR_CODE, ERR_OK)
+        wr32(mut arena, HDR_LAST_HTTP_STATUS, 200u32)
+        wr16(mut arena, ERR_BUF_OFF, 0u16)
+    }
+}
+
+pub fn arena_has_magic(arena: [u8]) -> bool {
+    arena.len >= ARENA_SIZE
+        && arena[0u64] == 66u8
+        && arena[1u64] == 70u8
+        && arena[2u64] == 65u8
+        && arena[3u64] == 49u8
+}
+
+priv fn b_is_lower(b: u8) -> bool {
+    b >= 97u8 && b <= 122u8
+}
+
+priv fn b_is_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn b_is_alpha(b: u8) -> bool {
+    b_is_lower(b) || (b >= 65u8 && b <= 90u8)
+}
+
+priv fn b_is_alnum(b: u8) -> bool {
+    b_is_alpha(b) || b_is_digit(b)
+}
+
+priv fn b_is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+pub fn trim_slice_bounds(b: [u8]) -> (u64, u64) {
+    let s = 0u64
+    let e = b.len
+    while s < e && b_is_ws(b[s]) {
+        s = s + 1u64
+    }
+    while e > s && b_is_ws(b[e - 1u64]) {
+        e = e - 1u64
+    }
+    (s, e - s)
+}
+
+pub fn arena_valid_project_id(b: [u8]) -> bool {
+    if b.len == 0u64 || b.len > 63u64 {
+        return false
+    }
+    let first = b[0u64]
+    if !b_is_lower(first) && !b_is_digit(first) {
+        return false
+    }
+    for i in 1u64..b.len {
+        let c = b[i]
+        if !b_is_lower(c) && !b_is_digit(c) && c != 45u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn b_is_safe_id_tail(b: u8) -> bool {
+    if b_is_alnum(b) {
+        return true
+    }
+    b == 46u8 || b == 95u8 || b == 58u8 || b == 64u8 || b == 47u8 || b == 45u8
+}
+
+pub fn arena_valid_identifier(b: [u8], max_len: u64) -> bool {
+    if b.len == 0u64 || b.len > max_len || !b_is_alnum(b[0u64]) {
+        return false
+    }
+    for i in 1u64..b.len {
+        if !b_is_safe_id_tail(b[i]) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn arena_is_hold_role(role: [u8]) -> bool {
+    slice_eq_str(role, 0u64, role.len, "system")
+        || slice_eq_str(role, 0u64, role.len, "finance")
+        || slice_eq_str(role, 0u64, role.len, "founder")
+        || slice_eq_str(role, 0u64, role.len, "admin")
+        || slice_eq_str(role, 0u64, role.len, "owner")
+        || slice_eq_str(role, 0u64, role.len, "operator")
+}
+
+priv fn utf8_is_cont(b: u8) -> bool {
+    (b & 0xC0u8) == 0x80u8
+}
+
+priv fn utf8_valid_3(b: [u8], i: u64, c: u8) -> u64 {
+    if i + 2u64 >= b.len { return 0u64 }
+    let c1 = b[i + 1u64]
+    if !utf8_is_cont(c1) || !utf8_is_cont(b[i + 2u64]) { return 0u64 }
+    if (c == 0xE0u8 && c1 < 0xA0u8) || (c == 0xEDu8 && c1 >= 0xA0u8) { return 0u64 }
+    3u64
+}
+
+priv fn utf8_valid_4(b: [u8], i: u64, c: u8) -> u64 {
+    if i + 3u64 >= b.len { return 0u64 }
+    let c1 = b[i + 1u64]
+    if !utf8_is_cont(c1) || !utf8_is_cont(b[i + 2u64]) || !utf8_is_cont(b[i + 3u64]) { return 0u64 }
+    if (c == 0xF0u8 && c1 < 0x90u8) || (c == 0xF4u8 && c1 >= 0x90u8) { return 0u64 }
+    4u64
+}
+
+priv fn utf8_step_multibyte(b: [u8], i: u64) -> u64 {
+    let c = b[i]
+    if c >= 0xC2u8 && c <= 0xDFu8 {
+        return if i + 1u64 < b.len && utf8_is_cont(b[i + 1u64]) { 2u64 } else { 0u64 }
+    }
+    if c >= 0xE0u8 && c <= 0xEFu8 {
+        return utf8_valid_3(b, i, c)
+    }
+    if c >= 0xF0u8 && c <= 0xF4u8 {
+        return utf8_valid_4(b, i, c)
+    }
+    0u64
+}
+
+pub fn arena_is_valid_utf8(b: [u8]) -> bool {
+    let i = 0u64
+    while i < b.len {
+        if b[i] < 0x80u8 {
+            i = i + 1u64
+        } else {
+            let step = utf8_step_multibyte(b, i)
+            if step == 0u64 {
+                return false
+            }
+            i = i + step
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc PII & Secret Scanner (Full Parity With validate.blood)
+// ---------------------------------------------------------------------------
+
+priv fn bytes_contains_exact(hay: [u8], needle: str) -> bool {
+    let nlen = needle.len()
+    if nlen == 0u64 || hay.len < nlen {
+        return false
+    }
+    let lim = hay.len - nlen + 1u64
+    let f = needle.byte(0u64)
+    for i in 0u64..lim {
+        if hay[i] == f && slice_eq_str(hay, i, nlen, needle) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn bytes_contains_ci(hay: [u8], needle_lower: str) -> bool {
+    let nlen = needle_lower.len()
+    if nlen == 0u64 || hay.len < nlen {
+        return false
+    }
+    let lim = hay.len - nlen + 1u64
+    let f = needle_lower.byte(0u64)
+    for i in 0u64..lim {
+        if ascii_lower_byte(hay[i]) == f && slice_eq_str_ci(hay, i, nlen, needle_lower) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_jwt_body_byte(c: u8) -> bool {
+    b_is_alnum(c) || c == 95u8 || c == 45u8
+}
+
+priv fn bytes_has_jwt(b: [u8]) -> bool {
+    let n = b.len
+    if n < 5u64 {
+        return false
+    }
+    let lim = n - 3u64
+    let end = n - 1u64
+    let i = 0u64
+    while i < lim {
+        let jpos = std.bytes.find_byte(b, i + 2u64, end, 74u8)
+        if jpos >= end {
+            return false
+        }
+        if b[jpos - 2u64] == 101u8 && b[jpos - 1u64] == 121u8 {
+            let j = jpos + 1u64
+            while j < n {
+                let c = b[j]
+                if c == 46u8 {
+                    return true
+                }
+                if !is_jwt_body_byte(c) {
+                    break
+                }
+                j = j + 1u64
+            }
+            i = j + 1u64
+        } else {
+            i = jpos + 1u64
+        }
+    }
+    false
+}
+
+priv fn bytes_has_token_marker_a(b: [u8]) -> bool {
+    bytes_contains_ci(b, "sk_live_")
+        || bytes_contains_ci(b, "sk_test_")
+        || bytes_contains_ci(b, "rk_live_")
+        || bytes_contains_ci(b, "rk_test_")
+        || bytes_contains_ci(b, "ghp_")
+        || bytes_contains_ci(b, "gho_")
+        || bytes_contains_ci(b, "ghu_")
+        || bytes_contains_ci(b, "ghs_")
+        || bytes_contains_ci(b, "ghr_")
+}
+
+priv fn bytes_has_kv_label(b: [u8], label_lower: str) -> bool {
+    let llen = label_lower.len()
+    if b.len <= llen {
+        return false
+    }
+    let lim = b.len - llen
+    let f = label_lower.byte(0u64)
+    for i in 0u64..lim {
+        if ascii_lower_byte(b[i]) == f && slice_eq_str_ci(b, i, llen, label_lower) {
+            let p = i + llen
+            while p < b.len && (b[p] == 32u8 || b[p] == 9u8) {
+                p = p + 1u64
+            }
+            if p < b.len && (b[p] == 61u8 || b[p] == 58u8) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn bytes_has_kv_marker(b: [u8]) -> bool {
+    bytes_has_kv_label(b, "password")
+        || bytes_has_kv_label(b, "passwd")
+        || bytes_has_kv_label(b, "secret")
+        || bytes_has_kv_label(b, "api_key")
+        || bytes_has_kv_label(b, "api-key")
+        || bytes_has_kv_label(b, "token")
+}
+
+priv fn bytes_is_ssn_at(b: [u8], i: u64) -> bool {
+    if i + 11u64 > b.len {
+        return false
+    }
+    if i > 0u64 && b_is_digit(b[i - 1u64]) {
+        return false
+    }
+    if i + 11u64 < b.len && b_is_digit(b[i + 11u64]) {
+        return false
+    }
+    if b[i + 3u64] != 45u8 || b[i + 6u64] != 45u8 {
+        return false
+    }
+    b_is_digit(b[i])
+        && b_is_digit(b[i + 1u64])
+        && b_is_digit(b[i + 2u64])
+        && b_is_digit(b[i + 4u64])
+        && b_is_digit(b[i + 5u64])
+        && b_is_digit(b[i + 7u64])
+        && b_is_digit(b[i + 8u64])
+        && b_is_digit(b[i + 9u64])
+        && b_is_digit(b[i + 10u64])
+}
+
+priv fn bytes_has_ssn(b: [u8]) -> bool {
+    if b.len < 11u64 {
+        return false
+    }
+    for i in 0u64..=(b.len - 11u64) {
+        if bytes_is_ssn_at(b, i) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn bytes_is_4_digits(b: [u8], i: u64) -> bool {
+    b_is_digit(b[i]) && b_is_digit(b[i + 1u64]) && b_is_digit(b[i + 2u64]) && b_is_digit(b[i + 3u64])
+}
+
+priv fn bytes_is_grouped_card_at(b: [u8], i: u64) -> bool {
+    if i + 19u64 > b.len {
+        return false
+    }
+    if i > 0u64 && b_is_digit(b[i - 1u64]) {
+        return false
+    }
+    if i + 19u64 < b.len && b_is_digit(b[i + 19u64]) {
+        return false
+    }
+    let sep = b[i + 4u64]
+    if (sep != 45u8 && sep != 32u8) || b[i + 9u64] != sep || b[i + 14u64] != sep {
+        return false
+    }
+    bytes_is_4_digits(b, i)
+        && bytes_is_4_digits(b, i + 5u64)
+        && bytes_is_4_digits(b, i + 10u64)
+        && bytes_is_4_digits(b, i + 15u64)
+}
+
+priv fn bytes_has_card(b: [u8]) -> bool {
+    let run = 0u64
+    for i in 0u64..b.len {
+        if b_is_digit(b[i]) {
+            run = run + 1u64
+            if run >= 16u64 {
+                return true
+            }
+        } else {
+            run = 0u64
+        }
+    }
+    if b.len < 19u64 {
+        return false
+    }
+    for i in 0u64..=(b.len - 19u64) {
+        if bytes_is_grouped_card_at(b, i) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn bytes_has_email_domain(b: [u8], start: u64) -> bool {
+    let seg_len = 0u64
+    let dots = 0u64
+    let last_alpha = true
+    let i = start
+    while i < b.len {
+        let c = b[i]
+        if c == 46u8 {
+            if seg_len == 0u64 {
+                return false
+            }
+            dots = dots + 1u64
+            seg_len = 0u64
+            last_alpha = true
+        } else if b_is_alnum(c) || c == 45u8 {
+            seg_len = seg_len + 1u64
+            if !b_is_alpha(c) {
+                last_alpha = false
+            }
+        } else {
+            break
+        }
+        i = i + 1u64
+    }
+    dots >= 1u64 && seg_len >= 2u64 && last_alpha
+}
+
+priv fn bytes_has_email(b: [u8]) -> bool {
+    if b.len < 5u64 {
+        return false
+    }
+    for i in 1u64..(b.len - 3u64) {
+        if b[i] == 64u8 {
+            let prev = b[i - 1u64]
+            let ok_local = b_is_alnum(prev) || prev == 46u8 || prev == 95u8 || prev == 43u8 || prev == 45u8
+            if ok_local && bytes_has_email_domain(b, i + 1u64) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn bytes_scan_pii_features(b: [u8]) -> (u32, u64) {
+    let f: u32 = 0u32
+    let digits: u64 = 0u64
+    for i in 0u64..b.len {
+        let c = b[i]
+        if c == 65u8 { f = f | 1u32 }
+        else if c == 101u8 { f = f | 2u32 }
+        else if c == 46u8 { f = f | 4u32 }
+        else if c == 64u8 { f = f | 8u32 }
+        else if c == 58u8 || c == 61u8 { f = f | 16u32 }
+        else if c == 95u8 { f = f | 32u32 }
+        else if c == 45u8 { f = f | 64u32 }
+        else if c == 32u8 { f = f | 128u32 }
+        else if c == 98u8 || c == 66u8 { f = f | 256u32 }
+        else if c >= 48u8 && c <= 57u8 { digits = digits + 1u64 }
+    }
+    (f, digits)
+}
+
+priv fn bytes_has_dash_token(b: [u8]) -> bool {
+    bytes_contains_ci(b, "-----begin")
+        || bytes_contains_ci(b, "sk-proj-")
+        || bytes_contains_ci(b, "sk-ant-")
+        || bytes_contains_ci(b, "xoxb-")
+        || bytes_contains_ci(b, "xoxp-")
+        || bytes_contains_ci(b, "xoxa-")
+}
+
+priv fn bytes_has_under_token_b(b: [u8]) -> bool {
+    bytes_contains_ci(b, "whsec_")
+        || bytes_contains_ci(b, "github_pat_")
+        || bytes_contains_ci(b, "private_key")
+}
+
+pub fn arena_contains_pii_or_secret(b: [u8]) -> bool {
+    if b.len == 0u64 {
+        return false
+    }
+    let (f, digits) = bytes_scan_pii_features(b)
+    if (f & 1u32) != 0u32 {
+        if bytes_contains_exact(b, "AKIA") || bytes_contains_exact(b, "ASIA") || bytes_contains_exact(b, "AIza") {
+            return true
+        }
+    }
+    if (f & 6u32) == 6u32 && bytes_has_jwt(b) {
+        return true
+    }
+    if (f & 32u32) != 0u32 && (bytes_has_token_marker_a(b) || bytes_has_under_token_b(b)) {
+        return true
+    }
+    if (f & 64u32) != 0u32 && bytes_has_dash_token(b) {
+        return true
+    }
+    if (f & 384u32) == 384u32 && bytes_contains_ci(b, "bearer ") {
+        return true
+    }
+    if (f & 16u32) != 0u32 && bytes_has_kv_marker(b) {
+        return true
+    }
+    if digits >= 9u64 && (f & 64u32) != 0u32 && bytes_has_ssn(b) {
+        return true
+    }
+    if digits >= 16u64 && bytes_has_card(b) {
+        return true
+    }
+    (f & 8u32) != 0u32 && bytes_has_email(b)
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Canonical FNV-1a 64-bit Request Hashes (Length-Prefixed)
+// ---------------------------------------------------------------------------
+
+priv fn hash_lp_range(h: u64, buf: [u8], off: u64, len: u64) -> u64 {
+    let cur = fnv1a_64_u64(h, len)
+    cur = fnv1a_64_slice(cur, buf, off, len)
+    fnv1a_64_byte(cur, 59u8)
+}
+
+pub fn arena_create_req_hash(
+    wf_idx: u32,
+    project_id: [u8],
+    instance_id: [u8],
+    actor_id: [u8],
+    role_idx: u32,
+    test_mode: u32,
+    note: [u8],
+    note_off: u64,
+    note_len: u64,
+) -> u64 {
+    let h = fnv1a_64_byte(14695981039346656037u64, 99u8)
+    h = fnv1a_64_u64(h, wf_idx.to_u64())
+    h = hash_lp_range(h, project_id, 0u64, project_id.len)
+    h = hash_lp_range(h, instance_id, 0u64, instance_id.len)
+    h = hash_lp_range(h, actor_id, 0u64, actor_id.len)
+    h = fnv1a_64_u64(h, role_idx.to_u64())
+    h = fnv1a_64_byte(h, if test_mode != 0u32 { 49u8 } else { 48u8 })
+    hash_lp_range(h, note, note_off, note_len)
+}
+
+pub fn arena_step_req_hash(
+    wf_idx: u32,
+    action_idx: u32,
+    actor_id: [u8],
+    role_idx: u32,
+    money_approved: u32,
+    expected_version: u32,
+    note: [u8],
+    note_off: u64,
+    note_len: u64,
+) -> u64 {
+    let h = fnv1a_64_byte(14695981039346656037u64, 116u8)
+    h = fnv1a_64_u64(h, wf_idx.to_u64())
+    h = fnv1a_64_u64(h, action_idx.to_u64())
+    h = hash_lp_range(h, actor_id, 0u64, actor_id.len)
+    h = fnv1a_64_u64(h, role_idx.to_u64())
+    h = fnv1a_64_byte(h, if money_approved != 0u32 { 49u8 } else { 48u8 })
+    h = fnv1a_64_u64(h, expected_version.to_u64())
+    hash_lp_range(h, note, note_off, note_len)
+}
+
+pub fn arena_hold_req_hash(
+    wf_idx: u32,
+    hold: u32,
+    actor_id: [u8],
+    actor_role: [u8],
+    reason: [u8],
+    reason_off: u64,
+    reason_len: u64,
+) -> u64 {
+    let h = fnv1a_64_byte(14695981039346656037u64, 104u8)
+    h = fnv1a_64_u64(h, wf_idx.to_u64())
+    h = fnv1a_64_byte(h, if hold != 0u32 { 49u8 } else { 48u8 })
+    h = hash_lp_range(h, actor_id, 0u64, actor_id.len)
+    h = hash_lp_range(h, actor_role, 0u64, actor_role.len)
+    hash_lp_range(h, reason, reason_off, reason_len)
+}

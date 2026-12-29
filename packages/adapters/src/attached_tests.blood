@@ -1,0 +1,175 @@
+namespace bloodflows.adapters
+
+priv fn storage_create(id: str) -> bloodflows.core.CreateInstanceRequest {
+    bloodflows.core.CreateInstanceRequest {
+        id: id.clone(), project_id: "storage-test", actor_id: "creator", actor_role: "creator",
+        idempotency_key: "create", now_ms: 10i64,
+    }
+}
+
+priv fn storage_submit(id: str) -> bloodflows.core.TransitionRequest {
+    bloodflows.core.TransitionRequest {
+        instance_id: id.clone(), project_id: "storage-test", actor_id: "creator", actor_role: "creator",
+        action: "submit", expected_rev: 1i64, expected_version: .Some(1i64),
+        idempotency_key: "submit", now_ms: 11i64,
+    }
+}
+
+test "host WAL transaction rolls back domain writes, event, outbox, idempotency and revision together" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bf-joined")?
+        let path = std.path.join(dir.path(), "domain.db")
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = bloodkit.sqlite.open_wal_db(path)?
+        if (try db.exec("PRAGMA user_version=91; CREATE TABLE orders(id TEXT PRIMARY KEY, total_cents INTEGER, status TEXT)")).is_err() {
+            bsqlite.Database.close(move db)
+            assert false
+            return
+        }
+        let .Ok(store) = move try SqliteWorkflowStore.from_connection(move db) else { assert false; return }
+        defer SqliteWorkflowStore.close(move store)
+        let .Ok(c) = try bloodflows.core.compile_workflow(test_money_approval_spec()) else { assert false; return }
+        let create = storage_create("one")
+        let tr = storage_submit("one")
+        assert (try sqlite_create_in_tx_attached(c, mut store, create)).is_err()
+        let _ = store.db.exec("BEGIN IMMEDIATE")?
+        assert (try sqlite_create_in_tx_attached(c, mut store, create)).is_ok()
+        let _ = store.db.exec("COMMIT")?
+        let _ = store.db.exec("BEGIN IMMEDIATE")?
+        let _ = store.db.exec("INSERT INTO orders VALUES('one', 42, 'pending')")?
+        assert (try sqlite_transition_in_tx_attached(c, mut store, tr)).is_ok()
+        assert (try store.db.exec("INSERT INTO orders VALUES('one', 50, 'duplicate')")).is_err()
+        let _ = store.db.exec("ROLLBACK")?
+        assert store.db.query("SELECT id FROM orders")?.rows.is_empty()
+        assert store.db.query("SELECT id FROM workflow_outbox")?.rows.is_empty()
+        assert store.db.query("SELECT seq FROM workflow_events")?.rows.len() == 1u64
+        assert store.db.query("SELECT rev FROM workflow_idempotency")?.rows.len() == 1u64
+        assert bloodkit.sqlite.row_i64(store.db.query("SELECT rev FROM v_workflow_money_pending")?.rows[0u64], 0u64) == 1i64
+        assert bloodkit.sqlite.row_i64(store.db.query("PRAGMA user_version")?.rows[0u64], 0u64) == 91i64
+        assert (try sqlite_transition_workflow(c, mut store, tr)).is_ok()
+        assert store.db.query("SELECT id FROM v_workflow_active")?.rows.len() == 1u64
+        assert store.db.query("SELECT id FROM v_workflow_sla_overdue")?.rows.len() == 1u64
+    }
+}
+
+test "50 pinned instances migrate once and replay through deadline" {
+    provide { std.sys.Host } {
+        let .Ok(store) = move try SqliteWorkflowStore.open_memory() else { assert false; return }
+        defer SqliteWorkflowStore.close(move store)
+        let old = test_money_approval_spec()
+        let next = old.clone()
+        next.spec_version = 2u32
+        next.states[1u64] = "reviewing"
+        for i in 0u64..next.transitions.len() {
+            if next.transitions[i].from == "in_review" { next.transitions[i].from = "reviewing" }
+            if next.transitions[i].to == "in_review" { next.transitions[i].to = "reviewing" }
+        }
+        next.deadlines[0u64].state = "reviewing"
+        let .Ok(a) = try bloodflows.core.compile_workflow(old) else { assert false; return }
+        let .Ok(b) = try bloodflows.core.compile_workflow(next) else { assert false; return }
+        let plan = bloodflows.core.SpecMigrationPlan { from_version: 1u32, to_version: 2u32 }
+        plan.state_map.insert("in_review", "reviewing")
+        for i in 0u64..50u64 {
+            assert (try sqlite_create_workflow_instance(a, mut store, storage_create("wf$i"))).is_ok()
+            assert (try sqlite_transition_workflow(a, mut store, storage_submit("wf$i"))).is_ok()
+        }
+        let .Ok(n) = try migrate_instances_batch(mut store, a, b, "storage-test", plan, 12i64, 50u64) else { assert false; return }
+        assert n == 50u64
+        assert (try migrate_instances_batch(mut store, a, b, "storage-test", plan, 12i64, 50u64)) is .Ok(0u64)
+        for i in 0u64..50u64 {
+            assert (try sqlite_read_and_settle_instance(a, mut store, "storage-test", "wf$i", 5012i64)).is_err()
+            let .Ok(.Some(live)) = try sqlite_read_and_settle_instance(b, mut store, "storage-test", "wf$i", 5012i64) else { assert false; return }
+            assert live.state == "expired" && live.spec_version == 2u32
+            let .Ok(log) = try store.list_events(bloodflows.core.ListEventsQuery { project_id: "storage-test", instance_id: "wf$i" }) else { assert false; return }
+            let .Ok(past) = try bloodflows.core.replay_instance_from_events(b, log.view_of(), .None) else { assert false; return }
+            assert past.state == live.state && past.rev == live.rev && past.version == live.version
+            assert past.actors_by_action.lookup("submit") == .Some("creator")
+        }
+    }
+}
+
+test "workflow_schema fast path stays read-only under WAL lock and preserves partial/future parity" {
+    provide { std.sys.Host } {
+        let migs = workflow_migrations()
+        assert WORKFLOW_SCHEMA_LATEST == migs[migs.len() - 1u64].version
+
+        let dir = std.r#test.TempDir.with_prefix("bf-schema-fast")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let fresh_path = std.path.join(dir.path(), "fresh.db")
+        let partial_path = std.path.join(dir.path(), "partial.db")
+        let future_path = std.path.join(dir.path(), "future.db")
+
+        // 1. Fresh WAL DB initialized to latest version.
+        let want_fp = ""
+        {
+            let .Ok(store) = move try SqliteWorkflowStore.open_wal(fresh_path.clone()) else { assert false; return }
+            defer SqliteWorkflowStore.close(move store)
+            let _ = store.db.exec("PRAGMA user_version = 77")?
+            want_fp = schema_fingerprint(mut store)
+        }
+
+        // 2. Warm open_wal & from_connection succeed lock-free while another handle holds BEGIN IMMEDIATE.
+        {
+            let holder = bsqlite.Database.open_rw(fresh_path.clone())?
+            defer bsqlite.Database.close(move holder)
+            let _ = holder.exec("BEGIN IMMEDIATE")?
+            {
+                let .Ok(warm) = move try SqliteWorkflowStore.open_wal(fresh_path.clone()) else { assert false; return }
+                defer SqliteWorkflowStore.close(move warm)
+                assert warm.stats.retries == 0u64
+                assert bloodkit.sqlite.row_i64(warm.db.query("PRAGMA user_version")?.rows[0u64], 0u64) == 77i64
+                assert schema_fingerprint(mut warm) == want_fp
+            }
+            {
+                let raw = bsqlite.Database.open_rw(fresh_path.clone())?
+                raw.set_busy_timeout(std.time.millis(0i64))
+                if (try raw.exec("PRAGMA foreign_keys=ON; PRAGMA synchronous=NORMAL")).is_err() {
+                    bsqlite.Database.close(move raw)
+                    assert false
+                    return
+                }
+                let .Ok(attached) = move try SqliteWorkflowStore.from_connection(move raw) else { assert false; return }
+                defer SqliteWorkflowStore.close(move attached)
+                // Prove the writer lock is genuinely active on holder.
+                assert (try attached.db.exec("CREATE TABLE IF NOT EXISTS __lock_probe(x INTEGER)")).is_err()
+            }
+            let _ = holder.exec("ROLLBACK")?
+        }
+
+        // 3. Partial migration (v1..v20) recovers cleanly to identical schema.
+        {
+            {
+                let db = bloodkit.sqlite.open_wal_db(partial_path.clone())?
+                defer bsqlite.Database.close(move db)
+                let _ = db.exec("CREATE TABLE workflow_schema (version INTEGER PRIMARY KEY)")?
+                for m in migs {
+                    if m.version <= 20i64 {
+                        let _ = db.exec(m.sql)?
+                    }
+                }
+                let _ = db.exec("INSERT INTO workflow_schema(version) VALUES (20)")?
+            }
+            let .Ok(upgraded) = move try SqliteWorkflowStore.open_wal(partial_path) else { assert false; return }
+            defer SqliteWorkflowStore.close(move upgraded)
+            let rs = upgraded.db.query("SELECT version FROM workflow_schema ORDER BY version DESC LIMIT 1")?
+            assert bloodkit.sqlite.row_i64(rs.rows[0u64], 0u64) == WORKFLOW_SCHEMA_LATEST
+            assert upgraded.db.query("SELECT id FROM workflow_schedules")?.rows.is_empty()
+        }
+
+        // 4. Future schema version (current > latest) fails closed.
+        {
+            {
+                let .Ok(s) = move try SqliteWorkflowStore.open_wal(future_path.clone()) else { assert false; return }
+                defer SqliteWorkflowStore.close(move s)
+                let _ = s.db.exec("INSERT INTO workflow_schema(version) VALUES (999)")?
+            }
+            match move try SqliteWorkflowStore.open_wal(future_path) {
+                .Ok(bad) => {
+                    SqliteWorkflowStore.close(move bad)
+                    assert false
+                },
+                .Err(_) => (),
+            }
+        }
+    }
+}

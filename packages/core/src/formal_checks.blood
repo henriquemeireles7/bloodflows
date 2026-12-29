@@ -1,0 +1,407 @@
+namespace bloodflows.core
+
+priv fn check_terminal_liveness(
+    spec: WorkflowSpec,
+    graph: DenseGraph,
+    ex: ExplorationState,
+) -> FormalTheoremResult {
+    let n = ex.queue.len()
+    let can_reach = Vec.filled(n, false)
+    let back_queue: Vec<u64> = []
+    for i in 0u64..n {
+        if graph.is_terminal[ex.queue[i].state_idx] {
+            can_reach[i] = true
+            back_queue.push(i)
+        }
+    }
+    let bh = 0u64
+    while bh < back_queue.len() {
+        let cur_dense = back_queue[bh]
+        bh = bh + 1u64
+        let e = ex.rev_head[cur_dense]
+        while e >= 0i64 {
+            let e_idx = e.to_u64()
+            let pd = ex.rev_src[e_idx]
+            if !can_reach[pd] {
+                can_reach[pd] = true
+                back_queue.push(pd)
+            }
+            e = ex.rev_next[e_idx]
+        }
+    }
+    for i in 0u64..n {
+        if !can_reach[i] {
+            let node = ex.queue[i]
+            let st = spec.states[node.state_idx]
+            let ce = FormalCounterexample {
+                theorem: .TerminalReachabilityLiveness,
+                summary: "Configuration ($st|rev=${node.revisions_used}|ret=${node.retries_used}) cannot reach any terminal state.",
+                trace: rebuild_trace_dense(spec, i, ex.parent_dense.view_of(), ex.parent_edge.view_of()),
+            }
+            return FormalTheoremResult {
+                theorem: .TerminalReachabilityLiveness,
+                passed: false,
+                detail: ce.summary.clone(),
+                counterexample: .Some(ce),
+            }
+        }
+    }
+    FormalTheoremResult {
+        theorem: .TerminalReachabilityLiveness,
+        passed: true,
+        detail: "Every reachable configuration ($n/$n) can reach a terminal state.",
+        counterexample: .None,
+    }
+}
+
+priv fn rebuild_sod_trace(
+    spec: WorkflowSpec,
+    target_idx: u64,
+    last_tr_idx: u64,
+    parent_state: [i64],
+    parent_tr: [i64],
+) -> Vec<str> {
+    let steps: Vec<str> = []
+    let last_tr = spec.transitions[last_tr_idx]
+    steps.push("${last_tr.action}->${last_tr.to}")
+    let cur = target_idx.to_i64()
+    let guard = 0u64
+    while cur >= 0i64 && guard < 1024u64 {
+        guard = guard + 1u64
+        let idx = cur.to_u64()
+        let tidx = parent_tr[idx]
+        if tidx < 0i64 {
+            break
+        }
+        let tr = spec.transitions[tidx.to_u64()]
+        steps.push("${tr.action}->${tr.to}")
+        cur = parent_state[idx]
+    }
+    steps.push("INIT:${spec.initial_state}")
+    steps.reverse()
+    steps
+}
+
+priv fn find_unguarded_approval_path(
+    spec: WorkflowSpec,
+    graph: DenseGraph,
+) -> Option<FormalCounterexample> {
+    let n_states = spec.states.len()
+    let init_idx = graph.state_to_idx.lookup(spec.initial_state) ?? 0u64
+    let seen = Vec.filled(n_states, false)
+    let parent_state = Vec.filled(n_states, -1i64)
+    let parent_tr = Vec.filled(n_states, -1i64)
+    seen[init_idx] = true
+    let q: Vec<u64> = [init_idx]
+    let head = 0u64
+    while head < q.len() {
+        let cur_idx = q[head]
+        head = head + 1u64
+        for tr_idx in graph.edges_by_state[cur_idx] {
+            let tr = spec.transitions[tr_idx]
+            if tr.by_clock || !tr.forbid_same_actor_as.is_empty() {
+                continue
+            }
+            let to_idx = graph.tr_to_idx[tr_idx]
+            if graph.is_approval_terminal[to_idx] {
+                let trace = rebuild_sod_trace(spec, cur_idx, tr_idx, parent_state.view_of(), parent_tr.view_of())
+                return .Some(FormalCounterexample {
+                    theorem: .SeparationOfDutiesSafety,
+                    summary: "allow_self_approval=false bypassed: path reaches \"${tr.to}\" without a forbid_same_actor_as gate.",
+                    trace,
+                })
+            }
+            if !seen[to_idx] {
+                seen[to_idx] = true
+                parent_state[to_idx] = cur_idx.to_i64()
+                parent_tr[to_idx] = tr_idx.to_i64()
+                q.push(to_idx)
+            }
+        }
+    }
+    .None
+}
+
+priv fn check_separation_of_duties(
+    spec: WorkflowSpec,
+    graph: DenseGraph,
+) -> FormalTheoremResult {
+    let action_names: Set<str> = Set.new()
+    action_names.insert("__create__")
+    for tr in spec.transitions {
+        action_names.insert(tr.action.clone())
+    }
+    for tr in spec.transitions {
+        for prior in tr.forbid_same_actor_as {
+            if !action_names.contains(prior) {
+                let ce = FormalCounterexample {
+                    theorem: .SeparationOfDutiesSafety,
+                    summary: "Transition \"${tr.from}->${tr.action}\" forbids unknown action \"$prior\".",
+                    trace: [tr.from.clone(), tr.action.clone(), prior.clone()],
+                }
+                return FormalTheoremResult {
+                    theorem: .SeparationOfDutiesSafety,
+                    passed: false,
+                    detail: ce.summary.clone(),
+                    counterexample: .Some(ce),
+                }
+            }
+        }
+    }
+    if !spec.policy.allow_self_approval && !spec.approval_terminal_states.is_empty() {
+        if find_unguarded_approval_path(spec, graph) is .Some(ce) {
+            return FormalTheoremResult {
+                theorem: .SeparationOfDutiesSafety,
+                passed: false,
+                detail: ce.summary.clone(),
+                counterexample: .Some(ce),
+            }
+        }
+    }
+    if spec.policy.require_second_person_appeal {
+        for tr in spec.transitions {
+            if !tr.by_clock && (tr.from == "appeal" || tr.from == "appealed") && tr.forbid_same_actor_as.is_empty() {
+                let ce = FormalCounterexample {
+                    theorem: .SeparationOfDutiesSafety,
+                    summary: "Appeal transition \"${tr.from}->${tr.action}\" lacks forbid_same_actor_as guard.",
+                    trace: [tr.from.clone(), tr.action.clone(), tr.to.clone()],
+                }
+                return FormalTheoremResult {
+                    theorem: .SeparationOfDutiesSafety,
+                    passed: false,
+                    detail: ce.summary.clone(),
+                    counterexample: .Some(ce),
+                }
+            }
+        }
+    }
+    FormalTheoremResult {
+        theorem: .SeparationOfDutiesSafety,
+        passed: true,
+        detail: "All separation-of-duties guards verified against action graph.",
+        counterexample: .None,
+    }
+}
+
+priv fn dfs_find_cycle(
+    spec: WorkflowSpec,
+    graph: DenseGraph,
+    state_idx: u64,
+    mut color: Vec<u8>,
+    mut stack: Vec<u64>,
+) -> Option<FormalCounterexample> {
+    color[state_idx] = 1u8
+    stack.push(state_idx)
+    for tr_idx in graph.edges_by_state[state_idx] {
+        let tr = spec.transitions[tr_idx]
+        if tr.counts_as_revision || tr.counts_as_retry {
+            continue
+        }
+        let to_idx = graph.tr_to_idx[tr_idx]
+        let c = color[to_idx]
+        if c == 1u8 {
+            let trace: Vec<str> = []
+            for si in stack {
+                trace.push(spec.states[si].clone())
+            }
+            trace.push(tr.to.clone())
+            return .Some(FormalCounterexample {
+                theorem: .CycleBoundedness,
+                summary: "Unguarded cycle detected involving \"${tr.to}\".",
+                trace,
+            })
+        }
+        if c == 0u8 {
+            if dfs_find_cycle(spec, graph, to_idx, mut color, mut stack) is .Some(ce) {
+                return .Some(ce)
+            }
+        }
+    }
+    let _ = try stack.pop()
+    color[state_idx] = 2u8
+    .None
+}
+
+priv fn check_cycle_boundedness(
+    spec: WorkflowSpec,
+    graph: DenseGraph,
+) -> FormalTheoremResult {
+    if spec.policy.allow_cycles {
+        return FormalTheoremResult {
+            theorem: .CycleBoundedness,
+            passed: true,
+            detail: "Explicitly cyclic workflow (bounded by terminal escape path).",
+            counterexample: .None,
+        }
+    }
+    let n_states = spec.states.len()
+    let color = Vec.filled(n_states, 0u8)
+    let stack: Vec<u64> = []
+    for i in 0u64..n_states {
+        if color[i] == 0u8 {
+            if dfs_find_cycle(spec, graph, i, mut color, mut stack) is .Some(ce) {
+                return FormalTheoremResult {
+                    theorem: .CycleBoundedness,
+                    passed: false,
+                    detail: ce.summary.clone(),
+                    counterexample: .Some(ce),
+                }
+            }
+        }
+    }
+    FormalTheoremResult {
+        theorem: .CycleBoundedness,
+        passed: true,
+        detail: "All cycles strictly bounded by revision/retry counters.",
+        counterexample: .None,
+    }
+}
+
+priv fn build_policy_theorem(issues: [PolicyValidationIssue]) -> FormalTheoremResult {
+    if issues.len == 0u64 {
+        return FormalTheoremResult {
+            theorem: .PolicyConsistency,
+            passed: true,
+            detail: "Zero spec or policy contradictions.",
+            counterexample: .None,
+        }
+    }
+    let first = issues[0u64]
+    let ce = FormalCounterexample {
+        theorem: .PolicyConsistency,
+        summary: first.violation.clone(),
+        trace: [first.code.clone()],
+    }
+    FormalTheoremResult {
+        theorem: .PolicyConsistency,
+        passed: false,
+        detail: first.violation.clone(),
+        counterexample: .Some(ce),
+    }
+}
+
+priv fn build_reachability_theorem(
+    spec: WorkflowSpec,
+    unreachable: [str],
+) -> FormalTheoremResult {
+    if unreachable.len == 0u64 {
+        return FormalTheoremResult {
+            theorem: .ReachabilityCompleteness,
+            passed: true,
+            detail: "All ${spec.states.len()}/${spec.states.len()} declared states are reachable.",
+            counterexample: .None,
+        }
+    }
+    let first = unreachable[0u64]
+    FormalTheoremResult {
+        theorem: .ReachabilityCompleteness,
+        passed: false,
+        detail: "Unreachable state: \"$first\".",
+        counterexample: .Some(FormalCounterexample {
+            theorem: .ReachabilityCompleteness,
+            summary: "State \"$first\" cannot be reached.",
+            trace: [spec.initial_state.clone()],
+        }),
+    }
+}
+
+priv fn build_optional_ce_theorem(
+    theorem: FormalTheoremId,
+    ce: Option<FormalCounterexample>,
+    pass_detail: str,
+) -> FormalTheoremResult {
+    match ce {
+        .Some(found) => FormalTheoremResult {
+            theorem,
+            passed: false,
+            detail: found.summary.clone(),
+            counterexample: .Some(found.clone()),
+        },
+        .None => FormalTheoremResult {
+            theorem,
+            passed: true,
+            detail: pass_detail.clone(),
+            counterexample: .None,
+        },
+    }
+}
+
+priv fn sanitize_tla_ident(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if is_ascii_alnum(b) || b == 95u8 {
+            out.push_byte(b)
+        } else {
+            out.push_byte(95u8)
+        }
+    }
+    (try out.to_str()).ok() ?? "step"
+}
+
+priv fn quote_csv(items: [str]) -> str {
+    let out = ""
+    for i in 0u64..items.len {
+        if i > 0u64 {
+            out.push(", ")
+        }
+        out.push("\"")
+        out.push(items[i])
+        out.push("\"")
+    }
+    out
+}
+
+pub fn export_tla_plus_spec(spec: WorkflowSpec) -> str {
+    let max_rev = spec.policy.max_revisions ?? 10i64
+    let max_ret = spec.policy.max_retries ?? 10i64
+    let out = "---- MODULE Workflow_${sanitize_tla_ident(spec.id)} ----\n"
+    out.push("EXTENDS Naturals\n")
+    out.push("VARIABLES state, rev, revisions, retries, held\n\n")
+    out.push("States == { ${quote_csv(spec.states.view_of())} }\n")
+    out.push("Terminals == { ${quote_csv(spec.terminal_states.view_of())} }\n\n")
+    out.push("TypeOK ==\n")
+    out.push("  /\\ state \\in States\n")
+    out.push("  /\\ rev \\in Nat\n")
+    out.push("  /\\ revisions \\in 0..$max_rev\n")
+    out.push("  /\\ retries \\in 0..$max_ret\n")
+    out.push("  /\\ held \\in BOOLEAN\n\n")
+    out.push("Init ==\n")
+    out.push("  /\\ state = \"${spec.initial_state}\"\n")
+    out.push("  /\\ rev = 1\n")
+    out.push("  /\\ revisions = 0\n")
+    out.push("  /\\ retries = 0\n")
+    out.push("  /\\ held = FALSE\n\n")
+    let step_names: Vec<str> = []
+    for i in 0u64..spec.transitions.len() {
+        let tr = spec.transitions[i]
+        let sname = sanitize_tla_ident("Step_${i}_${tr.from}_${tr.action}")
+        step_names.push(sname.clone())
+        out.push("$sname ==\n")
+        out.push("  /\\ state = \"${tr.from}\"\n")
+        if spec.policy.freeze_on_payment_hold && !tr.allowed_while_held {
+            out.push("  /\\ held = FALSE\n")
+        }
+        if tr.counts_as_revision && spec.policy.max_revisions is .Some(mr) {
+            out.push("  /\\ revisions < $mr\n")
+        }
+        if tr.counts_as_retry && spec.policy.max_retries is .Some(mt) {
+            out.push("  /\\ retries < $mt\n")
+        }
+        out.push("  /\\ state' = \"${tr.to}\"\n")
+        out.push("  /\\ rev' = rev + 1\n")
+        let rev_expr = if tr.counts_as_revision { "revisions + 1" } else { "revisions" }
+        let ret_expr = if tr.counts_as_retry { "retries + 1" } else { "retries" }
+        out.push("  /\\ revisions' = $rev_expr\n")
+        out.push("  /\\ retries' = $ret_expr\n")
+        out.push("  /\\ held' = held\n\n")
+    }
+    out.push("Next ==\n")
+    for sname in step_names {
+        out.push("  \\/ $sname\n")
+    }
+    out.push("\nTerminalAbsorbing == state \\in Terminals => state' = state\n")
+    out.push("Spec == Init /\\ [][Next]_<<state, rev, revisions, retries, held>>\n")
+    out.push("====")
+    out
+}

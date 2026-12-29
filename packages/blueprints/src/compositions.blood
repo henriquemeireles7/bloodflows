@@ -1,0 +1,52 @@
+namespace bloodflows.blueprints
+
+// Coordinators track completion only. They never authorize a payment.
+pub fn batch_coordinator() -> bloodflows.core.WorkflowSpec {
+    bloodflows.core.WorkflowSpec {
+        num: 0u64, id:"batch_coordinator",name:"Batch coordinator",category:.DecisionsDelivery,
+        maturity:.Blueprint,risk_family:.Realtime,summary:"Wait for a complete set of independent outcomes.",
+        states:["draft","waiting","batch_ready","needs_recovery"],initial_state:"draft",
+        terminal_states:["batch_ready","needs_recovery"],roles:["operator","system"],
+        policy:bloodflows.core.WorkflowPolicy { freeze_on_payment_hold:true },
+        transitions:[
+            simple_tr("draft","spawn","waiting",["operator"],"Start batch"),
+            simple_tr("waiting","join","batch_ready",["system"],"Complete batch"),
+            simple_tr("waiting","abort","needs_recovery",["system"],"Review failed batch"),
+        ],
+    }
+}
+
+// Use a separate id so a normal reservation never acquires system privileges.
+pub fn saga_reservation() -> bloodflows.core.WorkflowSpec {
+    let spec = inventory_capacity_workflow()
+    spec.id = "saga_reservation"
+    spec.transitions.push(simple_tr("reserved","undo_reservation","released",["system"],"Undo failed order"))
+    spec
+}
+
+pub fn order_fulfillment_saga(id: str) -> bloodflows.core.WorkflowBatch {
+    bloodflows.core.WorkflowBatch {
+        id:id.clone(),on_success:"join",on_failure:"abort",
+        children:[
+            bloodflows.core.SubWorkflowSpawnSpec { workflow_id:"saga_reservation",success_state:"reserved",compensation:"undo_reservation" },
+            bloodflows.core.SubWorkflowSpawnSpec { workflow_id:"payment",success_state:"settled",failure_state:"failed",compensation:"request_refund" },
+        ],
+    }
+}
+
+priv fn repeat_child(id: str, workflow: str, state: str, compensation: str, count: u64) -> bloodflows.core.WorkflowBatch fails { bloodflows.core.WorkflowError } {
+    if count == 0u64 || count > 1000u64 { fail bloodflows.core.wait_conflict() }
+    let b = bloodflows.core.WorkflowBatch { id:id.clone(),on_success:"join",on_failure:"abort",children:[] }
+    for i in 0u64..count {
+        b.children.push(bloodflows.core.SubWorkflowSpawnSpec { workflow_id:workflow.clone(),success_state:state.clone(),compensation:compensation.clone() })
+    }
+    b
+}
+
+pub fn monthly_payout_batch(id: str, count: u64) -> bloodflows.core.WorkflowBatch fails { bloodflows.core.WorkflowError } {
+    repeat_child(id,"commission_payout","paid","request_clawback",count)?
+}
+
+pub fn milestone_delivery_batch(id: str, count: u64) -> bloodflows.core.WorkflowBatch fails { bloodflows.core.WorkflowError } {
+    repeat_child(id,"approval","approved","",count)?
+}

@@ -1,0 +1,460 @@
+namespace bloodflows.core
+
+priv fn push_issue(
+    mut issues: Vec<PolicyValidationIssue>,
+    code: str,
+    violation: str,
+    why: str,
+    fix: str,
+) {
+    issues.push(PolicyValidationIssue {
+        code: code.clone(),
+        violation: violation.clone(),
+        why: why.clone(),
+        fix: fix.clone(),
+    })
+}
+
+priv fn all_roles_are_system(roles: [str]) -> bool {
+    if roles.len == 0u64 {
+        return false
+    }
+    for r in roles {
+        if r != "system" {
+            return false
+        }
+    }
+    true
+}
+
+pub fn is_clock_only_transition(tr: WorkflowTransitionSpec) -> bool {
+    tr.by_clock && all_roles_are_system(tr.allowed_roles.view_of())
+}
+
+priv fn validate_policy_flags(spec: WorkflowSpec, mut issues: Vec<PolicyValidationIssue>) {
+    if spec.spec_version == 0u32 {
+        push_issue(mut issues, "invalid_spec_version", "Version zero is reserved.", "Spec versions start at one.", "Use version one or higher.")
+    }
+    let p = spec.policy
+    if p.requires_explicit_approval && p.on_timeout == .AutoApprove {
+        push_issue(
+            mut issues,
+            "contradictory_explicit_approval_timeout",
+            "Workflow \"${spec.id}\" sets requires_explicit_approval=true with on_timeout=auto_approve",
+            "Auto-approving on silence directly violates an explicit-approval guarantee.",
+            "Change on_timeout to pause, expire, escalate, or none, or disable requires_explicit_approval.",
+        )
+    }
+    if p.money_gated && p.on_timeout == .AutoApprove {
+        push_issue(
+            mut issues,
+            "contradictory_money_gate_timeout",
+            "Workflow \"${spec.id}\" sets money_gated=true with on_timeout=auto_approve",
+            "Money-gated workflows must fail closed and never auto-approve on timeout.",
+            "Change on_timeout to pause, expire, cancel, escalate, or none.",
+        )
+    }
+    if p.max_revisions is .Some(mr) && (mr < 0i64 || mr > 63i64) {
+        push_issue(
+            mut issues,
+            "invalid_max_revisions",
+            "max_revisions=$mr is out of valid range [0, 63]",
+            "Revision limits must be integers between 0 and 63 so bounded formal verification stays exact.",
+            "Set policy.max_revisions to an integer in 0..=63.",
+        )
+    }
+    if p.max_retries is .Some(mt) && (mt < 0i64 || mt > 63i64) {
+        push_issue(
+            mut issues,
+            "invalid_max_retries",
+            "max_retries=$mt is out of valid range [0, 63]",
+            "Retry limits must be integers between 0 and 63 so bounded formal verification stays exact.",
+            "Set policy.max_retries to an integer in 0..=63.",
+        )
+    }
+}
+
+priv fn validate_states_and_policy(
+    spec: WorkflowSpec,
+    state_set: Set<str>,
+    terminal_set: Set<str>,
+    mut issues: Vec<PolicyValidationIssue>,
+) {
+    if spec.states.len() < 2u64 {
+        push_issue(
+            mut issues,
+            "too_few_states",
+            "Workflow \"${spec.id}\" declares fewer than 2 states",
+            "A workflow must model at least one state change.",
+            "Declare at least an initial state and one terminal state.",
+        )
+    }
+    if !state_set.contains(spec.initial_state) {
+        push_issue(
+            mut issues,
+            "unknown_initial_state",
+            "Initial state \"${spec.initial_state}\" is not in states[]",
+            "Instances cannot start in an undeclared state.",
+            "Add initial_state to states[].",
+        )
+    }
+    if terminal_set.contains(spec.initial_state) {
+        push_issue(
+            mut issues,
+            "initial_is_terminal",
+            "Initial state \"${spec.initial_state}\" is also marked terminal",
+            "A workflow cannot begin already terminated.",
+            "Remove initial_state from terminal_states[].",
+        )
+    }
+    for t in spec.terminal_states {
+        if !state_set.contains(t) {
+            push_issue(
+                mut issues,
+                "unknown_terminal_state",
+                "Terminal state \"$t\" is not in states[]",
+                "Terminal states must be valid workflow states.",
+                "Add \"$t\" to states[] or remove it from terminal_states[].",
+            )
+        }
+    }
+    validate_policy_flags(spec, mut issues)
+}
+
+priv fn validate_transition_roles(
+    tr: WorkflowTransitionSpec,
+    role_set: Set<str>,
+    mut issues: Vec<PolicyValidationIssue>,
+) {
+    if tr.allowed_roles.is_empty() {
+        push_issue(
+            mut issues,
+            "empty_allowed_roles",
+            "Transition \"${tr.from} -> ${tr.action}\" allows zero roles",
+            "An action with no allowed roles is dead code.",
+            "Declare at least one role in allowed_roles[].",
+        )
+    }
+    for role in tr.allowed_roles {
+        if !role_set.contains(role) {
+            push_issue(
+                mut issues,
+                "unknown_role",
+                "Transition \"${tr.action}\" references undeclared role \"$role\"",
+                "Role allow-lists must match declared workflow roles.",
+                "Add \"$role\" to roles[].",
+            )
+        }
+    }
+}
+
+priv fn validate_deadlines_with_pairs(
+    spec: WorkflowSpec,
+    state_set: Set<str>,
+    terminal_set: Set<str>,
+    transitions_by_pair: Map<str, u64>,
+    mut deadlines_by_state: Map<str, u64>,
+    mut issues: Vec<PolicyValidationIssue>,
+) {
+    for idx in 0u64..spec.deadlines.len() {
+        let dl = spec.deadlines[idx]
+        if !state_set.contains(dl.state) {
+            push_issue(
+                mut issues,
+                "unknown_deadline_state",
+                "Deadline references unknown state \"${dl.state}\"",
+                "Deadlines must target declared states.",
+                "Declare \"${dl.state}\" in states[].",
+            )
+        }
+        if terminal_set.contains(dl.state) {
+            push_issue(
+                mut issues,
+                "deadline_on_terminal",
+                "Deadline attached to terminal state \"${dl.state}\"",
+                "Terminal states never wait on a clock.",
+                "Remove the deadline for \"${dl.state}\".",
+            )
+        }
+        if dl.after_ms <= 0i64 || dl.after_ms > MAX_TIMEOUT_MS {
+            push_issue(
+                mut issues,
+                "invalid_deadline_duration",
+                "Deadline on \"${dl.state}\" has invalid after_ms=${dl.after_ms}",
+                "Deadline durations must be positive integers up to $MAX_TIMEOUT_MS ms.",
+                "Use a positive finite duration within 365 days.",
+            )
+        }
+        let before_dl = deadlines_by_state.len()
+        deadlines_by_state.insert(dl.state.clone(), idx)
+        if deadlines_by_state.len() == before_dl {
+            push_issue(
+                mut issues,
+                "duplicate_deadline_state",
+                "State \"${dl.state}\" declares multiple deadlines",
+                "Each state must have at most one deterministic clock transition.",
+                "Keep one deadline for \"${dl.state}\".",
+            )
+        }
+        let has_clock = match transitions_by_pair.lookup(make_pair_key(dl.state, dl.action)) {
+            .Some(tr_idx) => spec.transitions[tr_idx].by_clock,
+            .None => false,
+        }
+        if !has_clock {
+            push_issue(
+                mut issues,
+                "deadline_missing_clock_transition",
+                "Deadline on \"${dl.state}\" targets \"${dl.action}\" which is missing or not marked by_clock=true",
+                "Clock settlement only executes transitions explicitly marked by_clock.",
+                "Add a by_clock=true transition from \"${dl.state}\" for \"${dl.action}\".",
+            )
+        }
+    }
+}
+
+priv struct CompiledValidationResult {
+    issues: Vec<PolicyValidationIssue>,
+    compiled: CompiledWorkflow,
+}
+
+priv fn collect_unique_spec_sets(
+    spec: WorkflowSpec,
+    mut issues: Vec<PolicyValidationIssue>,
+) -> (Set<str>, Map<str, u64>, Vec<Vec<u64>>, Set<str>, Set<str>) {
+    let state_set: Set<str> = Set.new()
+    let state_to_idx: Map<str, u64> = Map.new()
+    let edges_by_idx: Vec<Vec<u64>> = []
+    for idx in 0u64..spec.states.len() {
+        let s = spec.states[idx]
+        if state_set.contains(s) {
+            push_issue(
+                mut issues,
+                "duplicate_state",
+                "Duplicate state \"$s\" in states[]",
+                "Each declared workflow state must be unique.",
+                "Remove duplicate \"$s\" entries from states[].",
+            )
+        } else {
+            state_set.insert(s.clone())
+            state_to_idx.insert(s.clone(), idx)
+        }
+        let empty: Vec<u64> = []
+        edges_by_idx.push(move empty)
+    }
+    let terminal_set: Set<str> = Set.new()
+    for t in spec.terminal_states {
+        if terminal_set.contains(t) {
+            push_issue(
+                mut issues,
+                "duplicate_terminal_state",
+                "Duplicate terminal state \"$t\" in terminal_states[]",
+                "Each terminal state must be declared once.",
+                "Remove duplicate \"$t\" entries from terminal_states[].",
+            )
+        } else {
+            terminal_set.insert(t.clone())
+        }
+    }
+    let role_set: Set<str> = Set.new()
+    for r in spec.roles {
+        if role_set.contains(r) {
+            push_issue(
+                mut issues,
+                "duplicate_role",
+                "Duplicate role \"$r\" in roles[]",
+                "Each workflow role must be declared once.",
+                "Remove duplicate \"$r\" entries from roles[].",
+            )
+        } else {
+            role_set.insert(r.clone())
+        }
+    }
+    (move state_set, move state_to_idx, move edges_by_idx, move terminal_set, move role_set)
+}
+
+priv fn validate_and_compile_spec(spec: WorkflowSpec) -> CompiledValidationResult {
+    let issues: Vec<PolicyValidationIssue> = []
+    if spec.state_parents.len() == 0u64 { return compile_flat(spec, mut issues) }
+    let flat = flatten_parents(spec, mut issues)
+    compile_flat(flat, mut issues)
+}
+
+priv fn compile_flat(spec: WorkflowSpec, mut issues: Vec<PolicyValidationIssue>) -> CompiledValidationResult {
+    let (state_set, state_to_idx, edges_by_idx, terminal_set, role_set) = move collect_unique_spec_sets(spec, mut issues)
+    let approval_terminals: Set<str> = Set.new()
+    for a in spec.approval_terminal_states {
+        approval_terminals.insert(a.clone())
+    }
+    validate_invariants(spec, mut issues)
+    validate_reminders(spec, mut issues)
+    validate_states_and_policy(spec, state_set, terminal_set, mut issues)
+    let strict_clock = spec.policy.requires_explicit_approval || spec.policy.money_gated
+    let money_gated = spec.policy.money_gated
+    let transitions_by_pair: Map<str, u64> = Map.new()
+    for idx in 0u64..spec.transitions.len() {
+        let tr = spec.transitions[idx]
+        validate_transition_entry(
+            tr,
+            idx,
+            state_set,
+            terminal_set,
+            role_set,
+            approval_terminals,
+            strict_clock,
+            money_gated,
+            state_to_idx,
+            mut transitions_by_pair,
+            mut edges_by_idx,
+            mut issues,
+        )
+    }
+    let transitions_by_state: Map<str, Vec<u64>> = Map.new()
+    let idx = spec.states.len()
+    while idx > 0u64 {
+        idx = idx - 1u64
+        let st = spec.states[idx]
+        let .Ok(row) = move try edges_by_idx.pop() else { break }
+        if !terminal_set.contains(st) && row.is_empty() {
+            push_issue(
+                mut issues,
+                "non_terminal_deadlock",
+                "Non-terminal state \"$st\" has zero outgoing transitions",
+                "Instances entering this state would be permanently stuck.",
+                "Add at least one outgoing transition from \"$st\" or mark it terminal.",
+            )
+        }
+        transitions_by_state.insert(st.clone(), move row)
+    }
+    let deadlines_by_state: Map<str, u64> = Map.new()
+    validate_deadlines_with_pairs(spec, state_set, terminal_set, transitions_by_pair, mut deadlines_by_state, mut issues)
+    let compiled = CompiledWorkflow {
+        spec: spec.clone(),
+        states: move state_set,
+        terminals: move terminal_set,
+        roles: move role_set,
+        transitions_by_pair: move transitions_by_pair,
+        transitions_by_state: move transitions_by_state,
+        deadlines_by_state: move deadlines_by_state,
+    }
+    CompiledValidationResult { issues: issues.clone(), compiled }
+}
+
+priv fn validate_transition_policy_rules(
+    tr: WorkflowTransitionSpec,
+    approval_terminals: Set<str>,
+    strict_clock: bool,
+    money_gated: bool,
+    mut issues: Vec<PolicyValidationIssue>,
+) {
+    if strict_clock && tr.by_clock && approval_terminals.contains(tr.to) {
+        push_issue(
+            mut issues,
+            "clock_bypasses_explicit_approval",
+            "Clock transition \"${tr.action}\" moves \"${tr.from}\" into approval terminal \"${tr.to}\"",
+            "A timer cannot approve work when explicit approval or money gate is required.",
+            "Point the deadline for \"${tr.from}\" to a pause/expire state.",
+        )
+    }
+    if money_gated && tr.by_clock && tr.requires_money_approval {
+        push_issue(
+            mut issues,
+            "clock_bypasses_money_gate",
+            "Clock transition \"${tr.action}\" from \"${tr.from}\" sets requires_money_approval=true on a money_gated workflow",
+            "Automated clock settlement can never execute a money-approved transition.",
+            "Remove by_clock=true or split the timeout onto a non-money transition.",
+        )
+    }
+    if money_gated && tr.requires_money_approval && all_roles_are_system(tr.allowed_roles.view_of()) {
+        push_issue(
+            mut issues,
+            "money_gate_system_only",
+            "Money-gated transition \"${tr.from} -> ${tr.action}\" only allows role \"system\"",
+            "Money-gated transitions reject actor_role=\"system\" at runtime, making this edge unreachable.",
+            "Add at least one human role (such as finance, founder, or customer) to allowed_roles[].",
+        )
+    }
+}
+
+priv fn validate_transition_entry(
+    tr: WorkflowTransitionSpec,
+    idx: u64,
+    state_set: Set<str>,
+    terminal_set: Set<str>,
+    role_set: Set<str>,
+    approval_terminals: Set<str>,
+    strict_clock: bool,
+    money_gated: bool,
+    state_to_idx: Map<str, u64>,
+    mut transitions_by_pair: Map<str, u64>,
+    mut edges_by_idx: Vec<Vec<u64>>,
+    mut issues: Vec<PolicyValidationIssue>,
+) {
+    if tr.guard is .Some(expr) && (tr.by_clock || !valid_guard(expr)) {
+        policy_shape_issue(mut issues, "invalid_guard", "Malformed or clock guard for ${tr.action}")
+    }
+    match state_to_idx.lookup(tr.from) {
+        .Some(sidx) => edges_by_idx[sidx].push(idx),
+        .None => push_issue(
+            mut issues,
+            "unknown_from_state",
+            "Transition \"${tr.action}\" references unknown from-state \"${tr.from}\"",
+            "Transitions must connect declared states.",
+            "Declare \"${tr.from}\" in states[].",
+        ),
+    }
+    if !state_set.contains(tr.to) {
+        push_issue(
+            mut issues,
+            "unknown_to_state",
+            "Transition \"${tr.action}\" references unknown to-state \"${tr.to}\"",
+            "Transitions must connect declared states.",
+            "Declare \"${tr.to}\" in states[].",
+        )
+    }
+    if terminal_set.contains(tr.from) {
+        push_issue(
+            mut issues,
+            "terminal_has_outgoing",
+            "Terminal state \"${tr.from}\" has outgoing transition \"${tr.action}\"",
+            "Terminal states must be absorbing.",
+            "Remove \"${tr.from}\" from terminal_states[] or remove the outgoing transition.",
+        )
+    }
+    if tr.interrupt.is_some() && (tr.by_clock || !tr.bumps_version || tr.forbid_same_actor_as.is_empty()) {
+        push_issue(mut issues, "invalid_interrupt", "Review requires a second person and version bump.", "Reviews cannot auto-resume.", "Set bumps_version and forbid_same_actor_as.")
+    }
+    validate_transition_roles(tr, role_set, mut issues)
+    let pkey = make_pair_key(tr.from, tr.action)
+    let before = transitions_by_pair.len()
+    transitions_by_pair.insert(move pkey, idx)
+    if transitions_by_pair.len() == before {
+        push_issue(
+            mut issues,
+            "duplicate_transition",
+            "Duplicate transition for state \"${tr.from}\" and action \"${tr.action}\"",
+            "Non-deterministic transitions make workflow execution unpredictable.",
+            "Keep exactly one transition per (from, action) pair.",
+        )
+    }
+    validate_transition_policy_rules(tr, approval_terminals, strict_clock, money_gated, mut issues)
+}
+
+pub fn validate_workflow_spec(spec: WorkflowSpec) -> Vec<PolicyValidationIssue> {
+    validate_and_compile_spec(spec).issues
+}
+
+priv fn fail_first_spec_issue(issues: [PolicyValidationIssue]) fails { WorkflowError } {
+    if !issues.is_empty() {
+        let first = issues[0u64]
+        let is_policy = first.code.contains("contradictory")
+            || first.code.contains("explicit_approval")
+            || first.code.contains("money_gate")
+        let code: WorkflowErrorCode = if is_policy { .PolicyContradiction } else { .InvalidSpec }
+        fail wf_error(code, 400u16, first.violation.clone(), first.why.clone(), first.fix.clone())
+    }
+}
+
+pub fn assert_valid_workflow_spec(spec: WorkflowSpec) fails { WorkflowError } {
+    let issues = validate_workflow_spec(spec)
+    fail_first_spec_issue(issues.view_of())?
+}

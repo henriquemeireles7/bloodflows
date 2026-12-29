@@ -1,0 +1,74 @@
+namespace bloodflows.core
+
+pub struct SpecMigrationPlan {
+    pub from_version: u32,
+    pub to_version: u32,
+    pub state_map: Map<str, str> = Map.new(),
+    pub reset_deadlines: bool = true,
+}
+
+priv fn migration_error() -> WorkflowError {
+    wf_error(.InvalidSpec, 422u16, "Unsafe workflow migration.", "State mapping, policy, version or proof is invalid.", "Preserve terminal states and approval rules and verify every target state.")
+}
+
+priv fn migration_preserves_policy(a: WorkflowPolicy, b: WorkflowPolicy) -> bool {
+    if a.money_gated && !b.money_gated { return false }
+    if a.requires_explicit_approval && !b.requires_explicit_approval { return false }
+    if a.freeze_on_payment_hold && !b.freeze_on_payment_hold { return false }
+    if !a.allow_self_approval && b.allow_self_approval { return false }
+    !(a.require_version_match && !b.require_version_match)
+}
+
+priv fn validate_state_map(old: WorkflowSpec, next: WorkflowSpec, plan: SpecMigrationPlan) fails { WorkflowError } {
+    for k in plan.state_map.keys_view() {
+        if !old.states.contains(k) { fail migration_error() }
+    }
+    for state in old.states {
+        let target = plan.state_map.lookup(state) ?? state.clone()
+        if !next.states.contains(target) { fail migration_error() }
+        if old.terminal_states.contains(state) != next.terminal_states.contains(target) { fail migration_error() }
+        if old.approval_terminal_states.contains(state) != next.approval_terminal_states.contains(target) { fail migration_error() }
+    }
+}
+
+pub fn verify_migration_plan(old: WorkflowSpec, next: WorkflowSpec, plan: SpecMigrationPlan) fails { WorkflowError } {
+    if old.id != next.id || old.spec_version != plan.from_version || next.spec_version != plan.to_version {
+        fail migration_error()
+    }
+    if plan.to_version <= plan.from_version || !migration_preserves_policy(old.policy, next.policy) { fail migration_error() }
+    validate_state_map(old, next, plan)?
+    if !formally_verify_workflow(next, 100000u64).ok { fail migration_error() }
+}
+
+pub struct MigrationStep {
+    pub instance: WorkflowInstance,
+    pub event: WorkflowEvent,
+}
+
+/// Used after verify_migration_plan once for a batch. Migration appends a
+/// checkpoint and never runs actions, sends effects or changes actor history.
+pub fn evaluate_migration(
+    current: WorkflowInstance, next: CompiledWorkflow, plan: SpecMigrationPlan, at: i64,
+) -> MigrationStep fails { WorkflowError } {
+    assert_valid_timestamp(at)?
+    if current.workflow_id != next.spec.id || current.spec_version != plan.from_version || next.spec.spec_version != plan.to_version {
+        fail migration_error()
+    }
+    if at < current.updated_at || plan.to_version <= plan.from_version { fail migration_error() }
+    let target = plan.state_map.lookup(current.state) ?? current.state.clone()
+    if !next.states.contains(target) { fail migration_error() }
+    let reset_due = compute_due_at(next, target, at)
+    if !plan.reset_deadlines && reset_due.is_some() != current.due_at.is_some() { fail migration_error() }
+    let instance = WorkflowInstance {
+        state: target.clone(), spec_version: plan.to_version,
+        terminal: next.terminals.contains(target), money_gated: next.spec.policy.money_gated,
+        rev: sat_add_i64(current.rev, 1i64), version: sat_add_i64(current.version, 1i64),
+        updated_at: at, due_at: if plan.reset_deadlines { reset_due } else { current.due_at },
+        reminder_offset_ms: if plan.reset_deadlines { 0i64 } else { current.reminder_offset_ms },
+        held_at: if plan.reset_deadlines && current.held_at.is_some() { .Some(at) } else { current.held_at },
+        ..current.clone()
+    }
+    let event = make_step_event(current.workflow_id, instance, current.state, "__migrate__", "system:migration", "system", "migration:${plan.from_version}:${plan.to_version}", .None, at)
+    event.replay_json = .Some(encode_checkpoint(instance))
+    MigrationStep { instance, event }
+}

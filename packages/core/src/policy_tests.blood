@@ -1,0 +1,208 @@
+namespace bloodflows.core
+
+priv fn policy_spec() -> WorkflowSpec {
+    let parents: Map<str, str> = Map.new()
+    parents.insert("draft", "active")
+    parents.insert("paid", "active")
+    WorkflowSpec {
+        states: ["draft", "paid", "shipped", "cancelled"], state_parents: move parents,
+        terminal_states: ["shipped", "cancelled"], approval_terminal_states: [],
+        deadlines: [], policy: WorkflowPolicy {},
+        transitions: [
+            WorkflowTransitionSpec { from: "active", action: "cancel", to: "cancelled", allowed_roles: ["creator"] },
+            WorkflowTransitionSpec {
+                from: "draft", action: "mark_paid", to: "paid", allowed_roles: ["creator"],
+                guard: .Some(GuardExpr { op: .Lte, key: "amount_cents", value: "50000" }),
+            },
+            WorkflowTransitionSpec { from: "paid", action: "ship", to: "shipped", allowed_roles: ["creator"] },
+        ],
+        custom_invariants: [CustomInvariantSpec {
+            id: "must_pay_before_ship", state: "shipped", required_prior_actions: ["mark_paid"],
+        }],
+        ..sample_approval_spec()
+    }
+}
+
+test "hierarchy compiles once, guards deny missing data and fail closed at integer boundaries" {
+    let spec = policy_spec()
+    let .Ok(c) = try compile_workflow(spec) else { assert false; return }
+    assert c.spec.transitions.len() == 4u64
+    assert formally_verify_compiled(c, 0u64).ok
+    let .Ok(paths) = try generate_mbt_paths(c) else { assert false; return }
+    assert paths.len() == 8u64
+    let meta: Map<str, str> = Map.new()
+    let leaf = GuardExpr { op: .Gt, key: "amount_cents", value: "50000" }
+    let negate = GuardExpr { op: .Not, children: [leaf.clone()] }
+    assert !evaluate_guard(negate, meta)
+    meta.insert("amount_cents", "9223372036854775808")
+    assert !evaluate_guard(negate, meta)
+    meta.insert("amount_cents", "50000")
+    assert evaluate_guard(negate, meta)
+    meta.insert("amount_cents", "50001")
+    let req = CreateInstanceRequest { metadata: move meta, ..make_create_req("w1", "proj", "c1", 1i64, true) }
+    let .Ok(created) = try evaluate_create(c, req) else { assert false; return }
+    let tr = TransitionRequest {
+        project_id: "proj", instance_id: "w1", expected_rev: 1i64, actor_id: "Alex",
+        actor_role: "creator", action: "mark_paid", now_ms: 2i64, idempotency_key: "t1",
+    }
+    let .Err(error) = try evaluate_transition(c, created.instance, tr, []) else { assert false; return }
+    assert error.code == .GuardFailed && error.status == 409u16 && error.violation.contains("amount_cents")
+    assert available_workflow_actions(c, created.instance, "Alex", "creator", 2i64).len() == 1u64
+    let parents = spec.state_parents.clone()
+    parents.insert("active", "draft")
+    assert_err_code(try compile_workflow(WorkflowSpec { state_parents: move parents, ..spec.clone() }), .InvalidSpec)
+}
+
+test "BFS distinguishes competing histories, exports a minimal ITF counterexample and rejects incomplete proofs" {
+    let spec = policy_spec()
+    let trs = spec.transitions.clone()
+    trs.push(WorkflowTransitionSpec { from: "draft", action: "ship", to: "shipped", allowed_roles: ["creator"] })
+    let report = formally_verify_workflow(WorkflowSpec { transitions: move trs, ..spec.clone() }, 0u64)
+    assert !report.ok
+    let .Some(ce) = report.custom_invariants[0u64].counterexample else { assert false; return }
+    assert ce.steps.len() == 2u64 && ce.steps[1u64].action == "ship"
+    let itf = export_itf_trace(spec.id, ce.steps.view_of())
+    assert itf.contains("\"state\":\"shipped\"") && itf.contains("\"by_clock\":false")
+    let limited = formally_verify_workflow(spec, 1u64)
+    assert !limited.ok && limited.truncated
+}
+
+test "BFS retains a second path reaching the same intermediate state and replays its witness" {
+    let spec = policy_spec()
+    spec.transitions.push(WorkflowTransitionSpec { from: "draft", action: "waive", to: "paid", allowed_roles: ["creator"] })
+    let .Ok(c) = try compile_workflow(spec) else { assert false; return }
+    let report = formally_verify_compiled(c, 0u64)
+    assert !report.ok
+    let .Some(ce) = report.custom_invariants[0u64].counterexample else { assert false; return }
+    assert ce.steps.len() == 3u64 && ce.steps[1u64].action == "waive"
+    let store = MemoryWorkflowStore.new()
+    let .Ok(started) = try create_workflow_instance(c, mut store, make_create_req("w1", "proj", "c1", 1i64, true)) else { assert false; return }
+    assert started.instance.state == ce.steps[0u64].state
+    for i in 1u64..ce.steps.len() {
+        let step = ce.steps[i]
+        let tr = TransitionRequest {
+            project_id: "proj", instance_id: "w1", expected_rev: i.to_i64(), actor_id: "Alex",
+            actor_role: "creator", action: step.action.clone(), now_ms: i.to_i64() + 1i64, idempotency_key: "t$i",
+        }
+        let .Ok(res) = try transition_workflow(c, mut store, tr) else { assert false; return }
+        assert res.instance.state == step.state
+    }
+    let packed = encode_catalog_pack([spec.clone()], [false])
+    let arena = std.bytes.Bytes.zeroed(ARENA_SIZE)
+    assert !packed.is_empty()
+    assert arena_formal_verify(packed.view_of(), mut arena.slice_mut(0u64, ARENA_SIZE), 0u32) == 0u32
+}
+
+test "reminder at 24h deduplicates and preserves 48h deadline" {
+    let spec = WorkflowSpec {
+        initial_state: "in_review",
+        reminders: [WorkflowReminderSpec { id: "day1", state: "in_review", after_ms: 86400000i64, topic: "review.reminder" }],
+        deadlines: [WorkflowDeadlineSpec { state: "in_review", after_ms: 172800000i64, action: "expire" }],
+        ..sample_approval_spec()
+    }
+    let .Ok(c) = try compile_workflow(spec) else { assert false; return }
+    let store = MemoryWorkflowStore.new()
+    let _ = try create_workflow_instance(c, mut store, make_create_req("ord", "proj", "create", 0i64, true))
+    let .Ok(early) = try sweep_overdue_workflows(c, mut store, "proj", 86399999i64, 10u64) else { assert false; return }
+    assert early.is_empty()
+    for i in 0u64..3u64 {
+        let .Ok(result) = try read_and_settle_instance(c, mut store, "proj", "ord", 86400000i64) else { assert false; return }
+        let .Some(item) = result else { assert false; return }
+        assert item.rev == 2i64 && item.state == "in_review" && item.due_at == .Some(172800000i64)
+    }
+    let due = store.list_due_outbox("proj", 86400000i64, 10u64)
+    assert due.len() == 1u64 && due[0u64].channel == .Notification
+    let .Ok(final) = try sweep_overdue_workflows(c, mut store, "proj", 172800000i64, 10u64) else { assert false; return }
+    assert final.len() == 1u64 && final[0u64].state == "expired"
+}
+
+priv fn routing_row(role: str, op: GuardOp, limit: str) -> DecisionRule {
+    DecisionRule {
+        id: role.clone(), predicate: GuardExpr { op, key: "amount", value: limit.clone() },
+        output: DecisionColumn { required_role: role.clone(), route_action: "refund" },
+    }
+}
+
+test "decision table first, unique and priority policies preserve money approval" {
+    let table = DecisionTable { policy: .First, rules: [
+        routing_row("support", .Lte, "5000"), routing_row("finance", .Lte, "50000"), routing_row("founder", .Gt, "50000"),
+    ] }
+    let meta: Map<str, str> = Map.new()
+    for (amount, role) in [("50001", "founder"), ("50000", "finance"), ("5000", "support")] {
+        meta.insert("amount", amount.clone())
+        let .Ok(hit) = try evaluate_decision_table(table, meta) else { assert false; return }
+        assert hit.output.required_role == role && hit.output.money_gated
+    }
+    let unique = DecisionTable { policy: .Unique, ..table.clone() }
+    assert_err_code(try evaluate_decision_table(unique, meta), .PolicyContradiction)
+    let priority = DecisionTable { policy: .Priority, ..table.clone() }
+    assert_err_code(try evaluate_decision_table(priority, meta), .PolicyContradiction)
+    let higher = DecisionRule { priority: 1i64, ..table.rules[1u64].clone() }
+    let ranked = DecisionTable { policy: .Priority, rules: [table.rules[0u64].clone(), higher] }
+    let .Ok(winner) = try evaluate_decision_table(ranked, meta) else { assert false; return }
+    assert winner.rule_id == "finance"
+    let system = routing_row("SyStEm", .Lte, "1000")
+    assert_err_code(try validate_decision_table(DecisionTable { policy: .First, rules: [system] }), .PolicyContradiction)
+    let bad = DecisionRule {
+        output: DecisionColumn { required_role: "support", route_action: "refund", money_gated: false },
+        ..table.rules[0u64].clone()
+    }
+    assert_err_code(try validate_decision_table(DecisionTable { policy: .First, rules: [bad] }), .PolicyContradiction)
+}
+
+test "formal metadata freezes guard outcomes identically in native and arena proofs" {
+    let arena = std.bytes.Bytes.zeroed(ARENA_SIZE)
+    for (amount, expected) in [("49999", true), ("50001", false)] {
+        let metadata: Map<str, str> = Map.new()
+        metadata.insert("amount_cents", amount.clone())
+        let spec = WorkflowSpec {
+            formal_metadata: .Some(move metadata),
+            custom_invariants: [CustomInvariantSpec {
+                id: "small_only", state: "paid",
+                metadata_guard: .Some(GuardExpr { op: .Lte, key: "amount_cents", value: "50000" }),
+            }],
+            ..policy_spec()
+        }
+        let packed = encode_catalog_pack([spec.clone()], [false])
+        assert !packed.is_empty()
+        assert formally_verify_workflow(spec, 0u64).ok == expected
+        assert (arena_formal_verify(packed.view_of(), mut arena.slice_mut(0u64, ARENA_SIZE), 0u32) == 1u32) == expected
+    }
+}
+
+test "BFC2 evaluates packed guards in the fixed arena and rejects unsafe alternate histories" {
+    let spec = policy_spec()
+    let packed = encode_catalog_pack([spec.clone()], [false])
+    let cat = packed.view_of()
+    assert catalog_is_valid(cat) && cat[3u64] == 50u8
+    let arena = std.bytes.Bytes.zeroed(ARENA_SIZE)
+    assert arena_formal_verify(cat, mut arena.slice_mut(0u64, ARENA_SIZE), 0u32) == 1u32
+    assert arena_init(cat, mut arena.slice_mut(0u64, ARENA_SIZE), 0u32, b("proj"), b("a1"), b("alice"), 0u32, b("create"), 1u64, 1u32, b("")) == ERR_OK
+    assert arena_step(cat, mut arena.slice_mut(0u64, ARENA_SIZE), b("proj"), b("a1"), 0u32, b("alice"), 0u32, b("pay"), 1u32, 1u32, 2u64, 0u32, b("")) == ERR_GUARD_FAILED
+    assert arena_bind_metadata(mut arena.slice_mut(0u64, ARENA_SIZE), b("__proto__"), b("0")) == ERR_INVALID_INPUT
+    assert arena_bind_metadata(mut arena.slice_mut(0u64, ARENA_SIZE), b("amount_cents"), b("49999")) == ERR_OK
+    assert arena_bind_metadata(mut arena.slice_mut(0u64, ARENA_SIZE), b("amount_cents"), b("1")) == ERR_INVALID_INPUT
+    assert arena_step(cat, mut arena.slice_mut(0u64, ARENA_SIZE), b("proj"), b("a1"), 0u32, b("alice"), 0u32, b("pay"), 1u32, 1u32, 2u64, 0u32, b("")) == ERR_OK
+    let trs = spec.transitions.clone()
+    trs.push(WorkflowTransitionSpec { from: "draft", action: "ship", to: "shipped", allowed_roles: ["creator"] })
+    let bad = encode_catalog_pack([WorkflowSpec { transitions: move trs, ..spec.clone() }], [false])
+    assert arena_formal_verify(bad.view_of(), mut arena.slice_mut(0u64, ARENA_SIZE), 0u32) == 0u32
+}
+
+test "the test clock drains a reminder without requiring any deadline" {
+    let spec = WorkflowSpec {
+        reminders: [WorkflowReminderSpec { id: "nudge", state: "draft", after_ms: 10i64, topic: "draft.nudge" }],
+        ..policy_spec()
+    }
+    let .Ok(c) = try compile_workflow(spec) else { assert false; return }
+    let store = MemoryWorkflowStore.new()
+    assert (try create_workflow_instance(c, mut store, make_create_req("w1", "proj", "c1", 1i64, true))).is_ok()
+    let clock = TestClockDriver { now_ms: 1i64 }
+    let workflows: Vec<CompiledWorkflow> = [c]
+    assert (try clock.advance_to(mut store, workflows.view_of(), "proj", 10i64)) is .Ok(0u64)
+    assert (try clock.advance_to(mut store, workflows.view_of(), "proj", 11i64)) is .Ok(1u64)
+    assert (try clock.advance_to(mut store, workflows.view_of(), "proj", 100i64)) is .Ok(0u64)
+    let .Some(item) = store.get_instance("proj", "w1") else { assert false; return }
+    assert item.state == "draft" && item.rev == 2i64 && item.due_at.is_none()
+    assert store.list_due_outbox("proj", 100i64, 10u64).len() == 1u64
+}

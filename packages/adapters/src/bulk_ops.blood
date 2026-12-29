@@ -1,0 +1,170 @@
+namespace bloodflows.adapters
+
+@derive(Copy, Eq, Show)
+pub enum BulkWorkflowOp { Hold, Release, Cancel, ForkSandbox, RequeueDeadLetter }
+
+pub struct BulkFilter {
+    pub project_id: str,
+    pub state: str,
+    pub updated_before_ms: i64,
+    pub limit: u64 = 500u64,
+}
+
+pub struct BulkRequest {
+    pub filter: BulkFilter,
+    pub operation: BulkWorkflowOp,
+    pub actor_id: str,
+    pub actor_role: str,
+    pub idempotency_key: str,
+    pub now_ms: i64,
+    pub dry_run: bool = true,
+}
+
+pub struct BulkExecReport {
+    pub matched: u64,
+    pub applied: u64 = 0u64,
+    pub blocked: Vec<str> = [],
+    pub failed: Vec<str> = [],
+    pub dry_run: bool,
+}
+
+priv fn bulk_rows(
+    c: bloodflows.core.CompiledWorkflow, mut db: bsqlite.Database, filter: BulkFilter,
+) -> Vec<bloodflows.core.WorkflowInstance> needs { std.sys.Fs } fails { bloodflows.core.WorkflowError } {
+    bloodflows.core.assert_valid_project_id(filter.project_id)?
+    bloodflows.core.assert_valid_timestamp(filter.updated_before_ms)?
+    if !c.states.contains(filter.state) || filter.limit < 1u64 || filter.limit > 500u64 {
+        fail bloodflows.core.wf_error(.InvalidInput, 422u16, "Invalid bulk selection.", "State or limit is invalid.", "Select a known state and a limit between 1 and 500.")
+    }
+    let sql = "$SQL_SELECT_INSTANCE_COLS WHERE project_id=?1 AND workflow_id=?2 AND spec_version=?3 AND state=?4 AND updated_at<?5 ORDER BY updated_at DESC,id LIMIT ?6"
+    let params: Vec<bsqlite.OwnedVal> = [
+        bloodkit.sqlite.sql_text(filter.project_id), bloodkit.sqlite.sql_text(c.spec.id),
+        bloodkit.sqlite.sql_int(c.spec.spec_version.to_i64()), bloodkit.sqlite.sql_text(filter.state),
+        bloodkit.sqlite.sql_int(filter.updated_before_ms), bloodkit.sqlite.sql_int(filter.limit.to_i64()),
+    ]
+    let .Ok(found) = try db.query_params(sql, params.view_of()) else { fail storage_err("bulk", "Workflow selection failed.") }
+    let rows: Vec<bloodflows.core.WorkflowInstance> = []
+    for row in found.rows { rows.push(row_to_instance(row)?) }
+    rows
+}
+
+/// Read-only path for previews. No migration or database creation is allowed.
+pub fn preview_bulk_count(
+    c: bloodflows.core.CompiledWorkflow, path: str, filter: BulkFilter,
+) -> u64 needs { std.sys.Fs } fails { bloodflows.core.WorkflowError } {
+    let .Ok(db) = move try bsqlite.Database.open(path) else { fail storage_err("preview", "Cannot open workflow database.") }
+    defer bsqlite.Database.close(move db)
+    bulk_rows(c, mut db, filter)?.len()
+}
+
+priv fn bulk_allowed(c: bloodflows.core.CompiledWorkflow, row: bloodflows.core.WorkflowInstance, req: BulkRequest) -> bool {
+    if req.operation == .RequeueDeadLetter { return row.is_test_mode }
+    if req.operation == .ForkSandbox { return true }
+    if req.operation == .Hold {
+        if row.due_at is .Some(due) && due <= req.now_ms { return false }
+        return c.spec.policy.freeze_on_payment_hold && row.held_at.is_none() && !c.terminals.contains(row.state)
+    }
+    if !row.is_test_mode && bloodflows.core.has_sensitive_effects(c) { return false }
+    if req.operation == .Release { return row.held_at.is_some() }
+    if req.operation == .Cancel { return !c.terminals.contains(row.state) }
+    true
+}
+
+priv fn requeue_test_in_tx(
+    mut store: SqliteWorkflowStore, row: bloodflows.core.WorkflowInstance, req: BulkRequest,
+) needs { std.sys.Fs, std.sys.Clock } fails { bloodflows.core.WorkflowError } {
+    let hash = "bulk-test:${req.actor_role}:${req.actor_id}:${row.rev}"
+    if store.get_idempotency(row.project_id, row.id, req.idempotency_key)? is .Some(prev) {
+        if prev.request_hash != hash { fail storage_err("bulk", "Reuse of recovery key refused.") }
+        return
+    }
+    let .Some(current) = store.get_instance(row.project_id, row.id)? else { fail storage_err("bulk", "Missing workflow.") }
+    if !current.is_test_mode || current.rev != row.rev { fail storage_err("bulk", "Test instance changed.") }
+    let sql = "$SQL_SELECT_OUTBOX_COLS WHERE project_id=?1 AND workflow_id=?2 AND instance_id=?3 AND mode='test' AND status='dead_letter' ORDER BY updated_at,id LIMIT 1"
+    let params: Vec<bsqlite.OwnedVal> = [
+        bloodkit.sqlite.sql_text(row.project_id), bloodkit.sqlite.sql_text(row.workflow_id), bloodkit.sqlite.sql_text(row.id),
+    ]
+    let .Ok(rows) = try store.db.query_params(sql, params.view_of()) else { fail storage_err("bulk", "Outbox selection failed.") }
+    if rows.rows.is_empty() { fail storage_err("bulk", "No dead letter found.") }
+    let item = row_to_outbox(rows.rows[0u64])
+    let item_id = item.id.clone()
+    let .Some(_) = build_requeued_outbox_item(item, row.project_id, req.now_ms)? else {
+        fail storage_err("bulk", "Outbox item cannot be requeued.")
+    }
+    if !store.requeue_dead_letter_conditional(row.project_id, item_id, req.now_ms)? {
+        fail storage_err("bulk", "Outbox item cannot be requeued.")
+    }
+    let idem = bloodflows.core.StoredIdempotency {
+        instance_id: row.id.clone(), rev: row.rev, event_seq: row.rev, outbox_ids: [item_id], request_hash: hash,
+    }
+    if !store.save_idempotency_if_absent(row.project_id, row.id, req.idempotency_key, idem, req.now_ms)? {
+        fail storage_err("bulk", "Requeue key collision.")
+    }
+}
+
+priv fn bulk_requeue(
+    mut store: SqliteWorkflowStore, row: bloodflows.core.WorkflowInstance, req: BulkRequest,
+) needs { std.sys.Fs, std.sys.Clock } fails { bloodflows.core.WorkflowError } {
+    store.begin_immediate()?
+    match try requeue_test_in_tx(mut store, row, req) {
+        .Ok(_) => store.commit()?,
+        .Err(e) => { store.rollback(); fail e },
+    }
+}
+
+priv fn bulk_apply(
+    c: bloodflows.core.CompiledWorkflow, mut store: SqliteWorkflowStore,
+    row: bloodflows.core.WorkflowInstance, req: BulkRequest,
+) needs { std.sys.Fs, std.sys.Clock } fails { bloodflows.core.WorkflowError } {
+    match req.operation {
+        .Hold | .Release => {
+            let _ = sqlite_set_workflow_hold(c, mut store, bloodflows.core.HoldRequest {
+                project_id: row.project_id.clone(), instance_id: row.id.clone(),
+                actor_id: req.actor_id.clone(), actor_role: req.actor_role.clone(),
+                idempotency_key: req.idempotency_key.clone(), now_ms: req.now_ms,
+                expected_rev: row.rev, hold: req.operation == .Hold,
+            })?
+        },
+        .Cancel => {
+            let _ = sqlite_transition_workflow(c, mut store, bloodflows.core.TransitionRequest {
+                project_id: row.project_id.clone(), instance_id: row.id.clone(),
+                actor_id: req.actor_id.clone(), actor_role: req.actor_role.clone(),
+                idempotency_key: req.idempotency_key.clone(), now_ms: req.now_ms,
+                expected_rev: row.rev, expected_version: .Some(row.version), action: "cancel",
+            })?
+        },
+        .ForkSandbox => {
+            let _ = fork_workflow_instance(c, mut store, bloodflows.core.ForkRequest {
+                project_id: row.project_id.clone(), source_id: row.id.clone(), new_id: "${row.id}-${req.idempotency_key}",
+                actor_id: req.actor_id.clone(), actor_role: req.actor_role.clone(),
+                idempotency_key: req.idempotency_key.clone(), now_ms: req.now_ms,
+                expected_rev: row.rev, from_seq: row.rev, sandbox: true,
+            })?
+        },
+        .RequeueDeadLetter => bulk_requeue(mut store, row, req)?,
+    }
+}
+
+pub fn run_bulk_workflow_op(
+    c: bloodflows.core.CompiledWorkflow, mut store: SqliteWorkflowStore, req: BulkRequest,
+) -> BulkExecReport needs { std.sys.Fs, std.sys.Clock } fails { bloodflows.core.WorkflowError } {
+    bloodflows.core.assert_valid_identifier("actor_id", req.actor_id, bloodflows.core.MAX_ACTOR_ID_LENGTH)?
+    bloodflows.core.assert_valid_identifier("idempotency_key", req.idempotency_key, bloodflows.core.MAX_IDEMPOTENCY_KEY_LENGTH)?
+    bloodflows.core.assert_valid_timestamp(req.now_ms)?
+    if req.actor_role != "operator" && req.actor_role != "finance" && req.actor_role != "founder" && req.actor_role != "admin" {
+        fail bloodflows.core.wf_error(.RoleForbidden, 403u16, "Bulk operation refused.", "Operator role required.", "Use an authorized recovery account.")
+    }
+    let rows = bulk_rows(c, mut store.db, req.filter)?
+    let report = BulkExecReport { matched: rows.len(), dry_run: req.dry_run }
+    for row in rows {
+        if !bulk_allowed(c, row, req) {
+            report.blocked.push(row.id.clone())
+        } else if !req.dry_run {
+            match try bulk_apply(c, mut store, row, req) {
+                .Ok(_) => { report.applied += 1u64 },
+                .Err(_) => report.failed.push(row.id.clone()),
+            }
+        }
+    }
+    report
+}

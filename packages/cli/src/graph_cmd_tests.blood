@@ -1,0 +1,40 @@
+namespace bloodflows.cli
+
+test "graph prints mermaid by default and dot on request" {
+    provide { std.sys.Host } {
+        let m = run_cli(["graph", "refund"])
+        assert m.exit_code == 0u8
+        assert m.stdout.starts_with("stateDiagram-v2\n")
+        assert m.stdout.contains("[money, SoD]")
+        let d = run_cli(["graph", "refund", "--format", "dot"])
+        assert d.exit_code == 0u8
+        assert d.stdout.starts_with("digraph \"refund\" {")
+        assert d.stdout.contains("color=red")
+        let h = run_cli(["graph", "--help"])
+        assert h.exit_code == 0u8
+        assert h.stdout.contains("[clock]")
+    }
+}
+
+test "graph errors name the problem and the fix" {
+    provide { std.sys.Host } {
+        let none = run_cli(["graph"])
+        assert none.exit_code == 1u8
+        assert none.stderr.contains("Missing blueprint id")
+        let fmt = run_cli(["graph", "refund", "--format", "svg"])
+        assert fmt.exit_code == 1u8
+        assert fmt.stderr.contains("Unknown format 'svg'")
+        let dangling = run_cli(["graph", "refund", "--format"])
+        assert dangling.exit_code == 1u8
+        assert dangling.stderr.contains("Missing value for --format")
+        let unknown = run_cli(["graph", "no-such-flow"])
+        assert unknown.exit_code == 1u8
+        assert unknown.stderr.contains("Unknown workflow 'no-such-flow'")
+        let extra = run_cli(["graph", "refund", "order"])
+        assert extra.exit_code == 1u8
+        assert extra.stderr.contains("Unexpected argument 'order'")
+        for e in [none.stderr, fmt.stderr, unknown.stderr] {
+            assert e.contains("Fix:")
+        }
+    }
+}

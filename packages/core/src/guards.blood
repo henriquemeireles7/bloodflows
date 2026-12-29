@@ -1,0 +1,175 @@
+namespace bloodflows.core
+
+@derive(Copy, Eq, Show)
+pub enum GuardOp {
+    Eq, Neq, Gt, Gte, Lt, Lte, In, Exists, And, Or, Not,
+}
+
+@derive(Eq, Show)
+pub struct GuardExpr {
+    pub op: GuardOp,
+    pub key: str = "",
+    pub value: str = "",
+    pub choices: Vec<str> = [],
+    pub children: Vec<GuardExpr> = [],
+}
+
+// Signed integer comparisons avoid rounding amounts through floating point.
+priv fn guard_number(bytes: [u8]) -> Option<i64> {
+    if bytes.len == 0u64 { return .None }
+    let negative = bytes[0u64] == 45u8
+    let start = if negative { 1u64 } else { 0u64 }
+    if start == bytes.len { return .None }
+    let limit = if negative { 9223372036854775808u64 } else { 9223372036854775807u64 }
+    let value = 0u64
+    for i in start..bytes.len {
+        let c = bytes[i]
+        if !b_is_digit(c) { return .None }
+        let digit = (c - 48u8).to_u64()
+        if value > (limit - digit) / 10u64 { return .None }
+        value = value * 10u64 + digit
+    }
+    if value == 9223372036854775808u64 { return .Some(-9223372036854775807i64 - 1i64) }
+    if negative { .Some(-value.to_i64()) } else { .Some(value.to_i64()) }
+}
+
+priv fn is_group(op: GuardOp) -> bool {
+    op == .And || op == .Or || op == .Not
+}
+
+priv fn valid_guard_leaf(expr: GuardExpr) -> bool {
+    if !is_valid_meta_key(expr.key) || !expr.children.is_empty() { return false }
+    if expr.op == .In {
+        if expr.choices.is_empty() || expr.choices.len() > 16u64 { return false }
+        for item in expr.choices {
+            if item.len() > 255u64 { return false }
+        }
+        return expr.value.is_empty()
+    }
+    if !expr.choices.is_empty() || expr.value.len() > 255u64 { return false }
+    if expr.op == .Exists { return expr.value.is_empty() }
+    expr.op == .Eq || expr.op == .Neq || guard_number(std.bytes.of_str(expr.value)).is_some()
+}
+
+priv fn guard_shape(expr: GuardExpr, depth: u64, mut leaves: u64) -> bool {
+    if depth > 4u64 { return false }
+    if !is_group(expr.op) {
+        leaves = leaves + 1u64
+        return leaves <= 16u64 && valid_guard_leaf(expr)
+    }
+    if !expr.key.is_empty() || !expr.value.is_empty() || !expr.choices.is_empty() { return false }
+    if expr.children.is_empty() || (expr.op == .Not && expr.children.len() != 1u64) { return false }
+    for child in expr.children {
+        if !guard_shape(child, depth + 1u64, mut leaves) { return false }
+    }
+    true
+}
+
+pub fn valid_guard(expr: GuardExpr) -> bool {
+    let count = 0u64
+    guard_shape(expr, 1u64, mut count)
+}
+
+priv fn compare_numbers(op: GuardOp, a: [u8], b: [u8]) -> Option<bool> {
+    let .Some(n) = guard_number(a) else { return .None }
+    let .Some(m) = guard_number(b) else { return .None }
+    match op {
+        .Gt => .Some(n > m),
+        .Gte => .Some(n >= m),
+        .Lt => .Some(n < m),
+        .Lte => .Some(n <= m),
+        _ => .None,
+    }
+}
+
+// Unknown values stay unknown through NOT. A missing amount must never satisfy NOT(amount > limit).
+priv fn guard_match(expr: GuardExpr, metadata: Map<str, str>) -> Option<bool> {
+    if is_group(expr.op) {
+        let unknown = false
+        for child in expr.children {
+            let .Some(yes) = guard_match(child, metadata) else {
+                unknown = true
+                continue
+            }
+            if expr.op == .Not { return .Some(!yes) }
+            if yes == (expr.op == .Or) { return .Some(yes) }
+        }
+        return if unknown { .None } else { .Some(expr.op == .And) }
+    }
+    if expr.op == .Exists { return .Some(metadata.contains(expr.key)) }
+    let .Some(v) = metadata.lookup(expr.key) else { return .None }
+    match expr.op {
+        .Eq => .Some(v == expr.value),
+        .Neq => .Some(v != expr.value),
+        .In => .Some(expr.choices.contains(v)),
+        _ => compare_numbers(expr.op, std.bytes.of_str(v), std.bytes.of_str(expr.value)),
+    }
+}
+
+pub fn evaluate_guard(expr: GuardExpr, metadata: Map<str, str>) -> bool {
+    valid_guard(expr) && (guard_match(expr, metadata) ?? false)
+}
+
+priv fn guard_explanation(expr: GuardExpr, metadata: Map<str, str>) -> str {
+    if expr.op == .And || expr.op == .Or {
+        for child in expr.children {
+            if !(guard_match(child, metadata) ?? false) { return guard_explanation(child, metadata) }
+        }
+    }
+    if expr.op == .Not { return "NOT (${guard_explanation(expr.children[0u64], metadata)})" }
+    "${expr.key} ${expr.op} ${expr.value}"
+}
+
+priv fn policy_shape_issue(mut issues: Vec<PolicyValidationIssue>, field: str, message: str) {
+    push_issue(mut issues, field, message, "Policy must be deterministic and bounded.", "Check the declared states, guards and time limits.")
+}
+
+priv fn append_inherited(
+    spec: WorkflowSpec, child: str, mut flat: Vec<WorkflowTransitionSpec>, mut issues: Vec<PolicyValidationIssue>,
+) {
+    let cursor = child.clone()
+    let visited: Set<str> = Set.new()
+    while spec.state_parents.lookup(cursor) is .Some(parent) {
+        if visited.contains(parent) || spec.terminal_states.contains(parent) {
+            policy_shape_issue(mut issues, "invalid_parent", "Cycle or terminal parent for $child")
+            return
+        }
+        visited.insert(parent.clone())
+        for edge in spec.transitions {
+            if edge.from == parent {
+                flat.push(WorkflowTransitionSpec { from: child.clone(), ..edge.clone() })
+            }
+        }
+        cursor = parent.clone()
+    }
+}
+
+// A parent can be a grouping label without a runtime state. Flatten once, then
+// use the ordinary duplicate-pair and policy checks for inherited transitions.
+priv fn flatten_parents(spec: WorkflowSpec, mut issues: Vec<PolicyValidationIssue>) -> WorkflowSpec {
+    let parents: Set<str> = Set.new()
+    for child in spec.state_parents.keys_view() {
+        let parent = spec.state_parents.lookup(child) ?? ""
+        if !is_valid_meta_key(parent) || spec.terminal_states.contains(child) {
+            policy_shape_issue(mut issues, "invalid_parent", "Invalid parent for $child")
+        }
+        parents.insert(parent.clone())
+    }
+    for child in spec.state_parents.keys_view() {
+        if !spec.states.contains(child) && !parents.contains(child) {
+            policy_shape_issue(mut issues, "unknown_child", "Unknown child $child")
+        }
+        if !spec.states.contains(child) {
+            let discarded: Vec<WorkflowTransitionSpec> = []
+            append_inherited(spec, child, mut discarded, mut issues)
+        }
+    }
+    let flat: Vec<WorkflowTransitionSpec> = []
+    for edge in spec.transitions {
+        if spec.states.contains(edge.from) || !parents.contains(edge.from) { flat.push(edge.clone()) }
+    }
+    for child in spec.states {
+        append_inherited(spec, child, mut flat, mut issues)
+    }
+    WorkflowSpec { transitions: move flat, state_parents: Map.new(), ..spec.clone() }
+}

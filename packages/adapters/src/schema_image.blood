@@ -1,0 +1,71 @@
+namespace bloodflows.adapters
+
+// TEMP(bloodkit:cl-1b8b): remove when bloodkit.sqlite ships schema_image and
+// open_memory_image. A fresh in-memory store runs every migration (30-50 ms);
+// a store opened from this image skips them (about 2 ms). bsqlite has no image
+// export, so the image is built once in a scratch file, read back and deleted.
+
+/// The committed bytes of an empty workflow database with every migration applied.
+pub struct WorkflowSchemaImage {
+    priv bytes: Vec<u8>,
+}
+
+pub fn WorkflowSchemaImage.len(img: WorkflowSchemaImage) -> u64 { img.bytes.len() }
+
+priv fn remove_quiet(path: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn read_built_image(path: str) -> Option<WorkflowSchemaImage> needs { std.sys.Fs } {
+    let bytes_opt: Option<Vec<u8>> = try std.sys.Fs.read(path)
+    match move bytes_opt {
+        .Some(b) => if b.is_empty() { .None } else { .Some(WorkflowSchemaImage { bytes: move b }) },
+        .None => .None,
+    }
+}
+
+/// Build the image in `scratch_dir`. Returns .None when the directory is not
+/// writable; callers then fall back to SqliteWorkflowStore.open_memory().
+pub fn workflow_schema_image(scratch_dir: str) -> Option<WorkflowSchemaImage> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let .Ok(salt) = try std.sys.Random.bytes(8u64) else { return .None }
+    let path = std.path.join(scratch_dir, "bf-schema-${std.perf.now_ns()}-${std.enc.hex_str(salt.view_of())}.db")
+    let .Ok(db) = move try bsqlite.Database.open_rw(path) else { return .None }
+    let ok = (try install_workflow_schema(mut db)).is_ok()
+    bsqlite.Database.close(move db)
+    let img = if ok { read_built_image(path) } else { .None }
+    remove_quiet(path)
+    remove_quiet("$path-journal")
+    img
+}
+
+priv fn open_image_db(img: WorkflowSchemaImage) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let key = try { std.crypto.SipKey.random()? } catch { std.os.Errno { .. } => fail bsqlite.Error.Io }
+    let db = bsqlite.Database.open_memory_with_key(img.bytes.view_of(), .Exclusive, key)?
+    // Same connection settings as bloodkit.sqlite.open_memory_db.
+    db.set_busy_timeout(std.time.millis(bloodkit.sqlite.DEFAULT_BUSY_TIMEOUT_MS))
+    let res = try {
+        let _ = db.exec("PRAGMA foreign_keys=ON; PRAGMA synchronous=NORMAL")?
+        match try db.exec("PRAGMA temp_store=MEMORY") {
+            .Ok(_) => (),
+            .Err(.Unsupported) => { let _ = db.exec("PRAGMA temp_store=DEFAULT")? },
+            .Err(e) => fail e,
+        }
+    }
+    if res is .Err(e) {
+        bsqlite.Database.close(move db)
+        fail e
+    }
+    bloodkit.sqlite.sync_wall_clock(mut db)
+    db
+}
+
+/// A private in-memory store that starts from `img` instead of running migrations.
+pub fn SqliteWorkflowStore.open_memory_image(
+    img: WorkflowSchemaImage,
+) -> SqliteWorkflowStore needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bloodflows.core.WorkflowError } {
+    let db = match move try open_image_db(img) {
+        .Ok(d) => move d,
+        .Err(_) => fail storage_err("open_memory_image", "Failed opening in-memory SQLite database from the schema image."),
+    }
+    SqliteWorkflowStore.from_connection(move db)?
+}

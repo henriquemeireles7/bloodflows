@@ -1,0 +1,64 @@
+namespace bloodflows.ui
+
+priv fn panel(id: str, due_at: Option<i64>) -> bloodflows.adapters.ApprovalPanelViewModel {
+    bloodflows.adapters.ApprovalPanelViewModel {
+        instance_id: id.clone(), workflow_id: "refund", state: "pending", rev: 1i64, version: 1i64,
+        status: .Waiting, is_held: false, hold_reason: .None, due_at, remaining_ms: .None,
+        can_approve: true, can_reject: true, can_request_changes: false,
+        approve_action: .Some("approve"), reject_action: .Some("reject"), edit_action: .None,
+        actions: [
+            bloodflows.adapters.ApprovalActionButton { action: "approve", label: "Approve <now>", to_state: "approved", requires_money_approval: false },
+            bloodflows.adapters.ApprovalActionButton { action: "reject", label: "", to_state: "rejected", requires_money_approval: false },
+        ],
+    }
+}
+
+test "ui package metadata" {
+    assert package_name() == "bloodflows.ui"
+    assert version() == "0.1.0"
+}
+
+test "triage panel escapes text, keys actions and gates money approvals" {
+    let item = TriageItem { panel: panel("r\"1<x>", .None), project_id: "acme", money_gated: true }
+    let html = render_approval_panel(item)
+    assert html.contains("data-confirm=\"yes\"")
+    assert html.contains("data-key=\"1\"")
+    assert html.contains("data-key=\"2\"")
+    assert html.contains("Approve &lt;now&gt;")
+    assert html.contains(">reject</button>")
+    assert !html.contains("<x>")
+    assert render_triage_inbox([]).contains("No pending requests.")
+    assert triage_shortcuts().len() < 2048u64
+    assert triage_styles().contains("prefers-color-scheme")
+}
+
+test "triage inbox sorts overdue first and refuses another project" {
+    let late = TriageItem { panel: panel("late", .Some(500i64)), project_id: "acme", money_gated: false }
+    let soon = TriageItem { panel: panel("soon", .Some(2000i64)), project_id: "acme", money_gated: false }
+    let calm = TriageItem { panel: panel("calm", .None), project_id: "acme", money_gated: false }
+    let .Ok(out) = try triage_inbox("acme", [calm, soon, late], 1000i64) else { assert false; return }
+    assert out[0].panel.instance_id == "late"
+    assert out[0].urgency == .Critical
+    assert out[1].urgency == .Warning
+    assert out[2].urgency == .OnTrack
+    let other = TriageItem { panel: panel("x", .None), project_id: "beta", money_gated: false }
+    assert (try triage_inbox("acme", [other], 1000i64)) is .Err(_)
+}
+
+test "email approval card keeps the grant in the fragment and needs an https origin" {
+    let .Ok(html) = try to_email_approval_html("Refund <42>", "bf_wp_abc", "https://app.example") else { assert false; return }
+    assert html.contains("https://app.example/v1/waitpoints/review#bf_wp_abc")
+    assert html.contains("rel=\"noreferrer\"")
+    assert !html.contains("Refund <42>")
+    assert (try to_email_approval_html("t", "bf_wp_abc", "http://app.example")) is .Err(_)
+    assert (try to_email_approval_html("t", "bf_wp_abc", "https://app.example/?x")) is .Err(_)
+    assert (try to_email_approval_html("t", "bf_wp_abc", "https://app.example/#x")) is .Err(_)
+    assert (try to_email_approval_html("t", "bf_wp_abc", "https://")) is .Err(_)
+    assert (try to_email_approval_html("t", "bf_wp_abc", "https://user@evil.example")) is .Err(_)
+    assert (try to_email_approval_html("t", "bf_wp_abc", "https://app.example/extra")) is .Err(_)
+    assert (try to_email_approval_html("t", "bf_wp_abc", "https://app.example\n")) is .Err(_)
+    assert (try to_email_approval_html("t", "", "https://app.example")) is .Err(_)
+    assert (try to_email_approval_html("t", "tok with space", "https://app.example")) is .Err(_)
+    assert (try to_email_approval_html("t", "tok\"quote", "https://app.example")) is .Err(_)
+    assert (try to_email_approval_html("t", "bf_wp_abc", "https://app.example:8443")) is .Ok(_)
+}

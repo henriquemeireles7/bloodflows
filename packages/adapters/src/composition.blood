@@ -1,0 +1,148 @@
+namespace bloodflows.adapters
+
+priv fn child_index(specs: [bloodflows.core.CompiledWorkflow], id: str) -> u64 fails { bloodflows.core.WorkflowError } {
+    for i in 0u64..specs.len {
+        if specs[i].spec.id == id { return i }
+    }
+    fail bloodflows.core.wait_conflict()
+}
+
+priv fn spawn_child(mut s: SqliteWorkflowStore, c: bloodflows.core.CompiledWorkflow, parent: bloodflows.core.WorkflowInstance, batch: str, i: u64, child: bloodflows.core.SubWorkflowSpawnSpec) needs { std.sys.Fs } fails { bloodflows.core.WorkflowError } {
+    if !c.states.contains(child.success_state) || child.success_state == child.failure_state { fail bloodflows.core.wait_conflict() }
+    if !child.failure_state.is_empty() && !c.states.contains(child.failure_state) { fail bloodflows.core.wait_conflict() }
+    let id = "child:$batch:$i"
+    let req = bloodflows.core.CreateInstanceRequest {
+        id: id.clone(), project_id: parent.project_id.clone(),
+        actor_id: "system", actor_role: "system", idempotency_key: "spawn:$batch:$i",
+        now_ms: parent.updated_at, is_test_mode: parent.is_test_mode, metadata: child.metadata.clone(),
+    }
+    let computed = bloodflows.core.evaluate_create(c, req)?
+    let result = sqlite_create_in_tx(c.spec.id, mut s, req, move computed)?
+    if result.replayed { fail bloodflows.core.wait_conflict() }
+    let _ = bridge_write(mut s, "INSERT INTO workflow_children(project_id,child_id,batch_id,ordinal,compensation,success_state,failure_state) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+        [txt(parent.project_id),txt(id),txt(batch),num(i.to_i64()),txt(child.compensation),txt(child.success_state),txt(child.failure_state)])?
+}
+
+priv fn spawn_locked(c: bloodflows.core.CompiledWorkflow, mut s: SqliteWorkflowStore, req: bloodflows.core.TransitionRequest, batch: bloodflows.core.WorkflowBatch, specs: [bloodflows.core.CompiledWorkflow]) -> bloodflows.core.TransitionResult needs { std.sys.Fs } fails { bloodflows.core.WorkflowError } {
+    let result = run_locked(c, mut s, req)?
+    let parent = result.instance
+    if result.replayed {
+        let saved = bridge_rows(mut s, "SELECT id FROM workflow_batches WHERE project_id=?1 AND id=?2 AND parent_id=?3 AND parent_rev=?4 AND fingerprint=?5", [txt(req.project_id),txt(batch.id),txt(req.instance_id),num(result.event.rev),txt(bloodflows.core.batch_fingerprint(batch))])?
+        if saved.is_empty() { fail bloodflows.core.wait_conflict() }
+        return result
+    }
+    if c.terminals.contains(parent.state) { fail bloodflows.core.wait_conflict() }
+    let lineage = bridge_rows(mut s,"SELECT b.root_id FROM workflow_children ch JOIN workflow_batches b ON b.project_id=ch.project_id AND b.id=ch.batch_id WHERE ch.project_id=?1 AND ch.child_id=?2", [txt(req.project_id),txt(req.instance_id)])?
+    let root = if lineage.is_empty() { parent.id.clone() } else { field(lineage[0u64],0u64) }
+    let _ = bridge_write(mut s,
+        "INSERT INTO workflow_batches(project_id,id,parent_id,root_id,parent_rev,total,on_success,on_failure,fingerprint) VALUES(?1,?2,?3,?8,?4,?5,?6,?7,?9)",
+        [txt(parent.project_id),txt(batch.id),txt(parent.id),num(parent.rev),num(batch.children.len().to_i64()),txt(batch.on_success),txt(batch.on_failure),txt(root),txt(bloodflows.core.batch_fingerprint(batch))])?
+    for i in 0u64..batch.children.len() {
+        let child = batch.children[i]
+        let n = child_index(specs, child.workflow_id)?
+        spawn_child(mut s, specs[n], parent, batch.id, i, child)?
+    }
+    result
+}
+
+pub fn sqlite_spawn_child_workflow(c: bloodflows.core.CompiledWorkflow, mut s: SqliteWorkflowStore, req: bloodflows.core.TransitionRequest, batch: bloodflows.core.WorkflowBatch, specs: [bloodflows.core.CompiledWorkflow]) -> bloodflows.core.TransitionResult needs { std.sys.Fs, std.sys.Clock } fails { bloodflows.core.WorkflowError } {
+    bloodflows.core.assert_valid_identifier("batch", batch.id, 100u64)?
+    bloodflows.core.assert_valid_action(batch.on_success)?
+    bloodflows.core.assert_valid_action(batch.on_failure)?
+    if batch.children.is_empty() || batch.children.len() > 1000u64 { fail bloodflows.core.wait_conflict() }
+    s.begin_immediate()?
+    let result = try spawn_locked(c, mut s, req, batch, specs)
+    finish_locked(mut s, move result)?
+}
+
+priv fn count_child(mut s: SqliteWorkflowStore, project: str, child: str, success: bool) -> bsqlite.OutRow needs { std.sys.Fs } fails { bloodflows.core.WorkflowError } {
+    let outcome = if success { "succeeded" } else { "failed" }
+    let n = bridge_write(mut s, "UPDATE workflow_children SET outcome=?3 WHERE project_id=?1 AND child_id=?2 AND outcome IS NULL", [txt(project),txt(child),txt(outcome)])?
+    if n != 1i64 { fail bloodflows.core.wait_conflict() }
+    let inc = if success { 1i64 } else { 0i64 }
+    let _ = bridge_write(mut s, "UPDATE workflow_batches SET succeeded=succeeded+?3,failed=failed+1-?3 WHERE project_id=?1 AND id=(SELECT batch_id FROM workflow_children WHERE project_id=?1 AND child_id=?2)", [txt(project),txt(child),num(inc)])?
+    let rows = bridge_rows(mut s,
+        "SELECT id,parent_id,parent_rev,total,succeeded,failed,on_success,on_failure FROM workflow_batches WHERE project_id=?1 AND id=(SELECT batch_id FROM workflow_children WHERE project_id=?1 AND child_id=?2)",[txt(project),txt(child)])?
+    if rows.len() != 1u64 { fail bloodflows.core.wait_conflict() }
+    rows[0u64].clone()
+}
+
+priv fn rollup_locked(specs: [bloodflows.core.CompiledWorkflow], child: bloodflows.core.CompiledWorkflow, parent: bloodflows.core.CompiledWorkflow, mut s: SqliteWorkflowStore, req: bloodflows.core.TransitionRequest) -> bloodflows.core.TransitionResult needs { std.sys.Fs } fails { bloodflows.core.WorkflowError } {
+    let result = run_locked(child, mut s, req)?
+    let links = bridge_rows(mut s,"SELECT success_state,failure_state,outcome FROM workflow_children WHERE project_id=?1 AND child_id=?2",[txt(req.project_id),txt(req.instance_id)])?
+    if links.len() != 1u64 { fail bloodflows.core.wait_conflict() }
+    let link = links[0u64]
+    if result.replayed {
+        if row_opt_str(link,2u64).is_none() { fail bloodflows.core.wait_conflict() }
+        return result
+    }
+    let state = result.instance.state
+    let success = state == field(link,0u64)
+    if !success && state != field(link,1u64) && !child.terminals.contains(state) { fail bloodflows.core.wait_conflict() }
+    let b = count_child(mut s, req.project_id, req.instance_id, success)?
+    if number(b,4u64) + number(b,5u64) < number(b,3u64) { return result }
+    let inst = sqlite_load_instance_for_wf(parent,mut s,req.project_id,field(b,1u64))?
+    if inst.rev != number(b,2u64) { fail bloodflows.core.wait_conflict() }
+    let action = if number(b,5u64) == 0i64 { field(b,6u64) } else { field(b,7u64) }
+    let batch = field(b,0u64)
+    let joined = run_locked(parent, mut s, bloodflows.core.TransitionRequest {
+        instance_id: inst.id.clone(), project_id: req.project_id.clone(), actor_id:"system", actor_role:"system",
+        action, expected_rev: inst.rev, expected_version: .Some(inst.version), now_ms:req.now_ms, idempotency_key:"join:$batch",
+    })?
+    if joined.replayed { fail bloodflows.core.wait_conflict() }
+    if number(b,5u64) > 0i64 && specs.len > 0u64 { compensate_locked(mut s, req, batch, specs)? }
+    result
+}
+
+pub fn sqlite_rollup_child_completion(child: bloodflows.core.CompiledWorkflow, parent: bloodflows.core.CompiledWorkflow, mut s: SqliteWorkflowStore, req: bloodflows.core.TransitionRequest) -> bloodflows.core.TransitionResult needs { std.sys.Fs, std.sys.Clock } fails { bloodflows.core.WorkflowError } {
+    s.begin_immediate()?
+    let result = try rollup_locked([],child,parent,mut s,req)
+    finish_locked(mut s, move result)?
+}
+
+pub struct CompensationStep {
+    pub instance_id: str,
+    pub workflow_id: str,
+    pub action: str,
+    pub rev: i64,
+    pub version: i64,
+}
+
+// A proposal only. No compensation inherits approval from its parent.
+pub fn plan_saga_compensations(mut s: SqliteWorkflowStore, project: str, batch: str) -> Vec<CompensationStep> needs { std.sys.Fs } fails { bloodflows.core.WorkflowError } {
+    let rows = bridge_rows(mut s,
+        "SELECT ch.child_id,i.workflow_id,ch.compensation,i.rev,i.version FROM workflow_children ch JOIN workflow_batches b ON b.id=ch.batch_id AND b.project_id=ch.project_id JOIN workflow_instances i ON i.project_id=ch.project_id AND i.id=ch.child_id WHERE ch.project_id=?1 AND ch.batch_id=?2 AND b.failed>0 AND ch.outcome='succeeded' AND ch.compensation<>'' ORDER BY ch.ordinal DESC",
+        [txt(project),txt(batch)])?
+    let plan: Vec<CompensationStep> = []
+    for row in rows {
+        plan.push(CompensationStep { instance_id:field(row,0u64),workflow_id:field(row,1u64),action:field(row,2u64),rev:number(row,3u64),version:number(row,4u64) })
+    }
+    plan
+}
+
+// Only trusted, opt-in non-money child specs may run in reverse order.
+// The first money step pauses the plan for an independent human decision.
+priv fn compensate_locked(mut s: SqliteWorkflowStore, req: bloodflows.core.TransitionRequest, batch: str, specs: [bloodflows.core.CompiledWorkflow]) needs { std.sys.Fs } fails { bloodflows.core.WorkflowError } {
+    let plan = plan_saga_compensations(mut s,req.project_id,batch)?
+    for step in plan {
+        let i = child_index(specs,step.workflow_id)?
+        let c = specs[i]
+        if c.spec.policy.money_gated || c.spec.policy.requires_explicit_approval { return }
+        let undo = bloodflows.core.TransitionRequest {
+            project_id:req.project_id.clone(),instance_id:step.instance_id.clone(),actor_id:"system",actor_role:"system",
+            action:step.action.clone(),expected_rev:step.rev,expected_version:.Some(step.version),now_ms:req.now_ms,
+            idempotency_key:"undo:${step.instance_id}",
+        }
+        let res = run_locked(c,mut s,undo)?
+        if res.replayed { fail bloodflows.core.wait_conflict() }
+        let n = bridge_write(mut s,"UPDATE workflow_children SET outcome='compensated' WHERE project_id=?1 AND child_id=?2 AND outcome='succeeded'",[txt(req.project_id),txt(step.instance_id)])?
+        if n != 1i64 { fail bloodflows.core.wait_conflict() }
+    }
+}
+
+pub fn sqlite_rollup_saga(child: bloodflows.core.CompiledWorkflow, parent: bloodflows.core.CompiledWorkflow, mut s: SqliteWorkflowStore, req: bloodflows.core.TransitionRequest, specs: [bloodflows.core.CompiledWorkflow]) -> bloodflows.core.TransitionResult needs { std.sys.Fs, std.sys.Clock } fails { bloodflows.core.WorkflowError } {
+    if specs.len == 0u64 { fail bloodflows.core.wait_conflict() }
+    s.begin_immediate()?
+    let result = try rollup_locked(specs,child,parent,mut s,req)
+    finish_locked(mut s, move result)?
+}

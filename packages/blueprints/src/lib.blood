@@ -1,0 +1,511 @@
+namespace bloodflows.blueprints
+
+priv const MINUTE_MS: i64 = 60_000i64
+priv const HOUR_MS: i64 = 3_600_000i64
+priv const DAY_MS: i64 = 86_400_000i64
+
+pub fn package_name() -> str {
+    "bloodflows.blueprints"
+}
+
+pub fn version() -> str {
+    "0.1.0"
+}
+
+priv fn ob(topic: str, channel: bloodflows.core.OutboxChannel) -> bloodflows.core.WorkflowOutboxSpec {
+    bloodflows.core.WorkflowOutboxSpec {
+        topic: topic.clone(),
+        channel,
+    }
+}
+
+priv fn ob_live(topic: str, channel: bloodflows.core.OutboxChannel) -> bloodflows.core.WorkflowOutboxSpec {
+    bloodflows.core.WorkflowOutboxSpec {
+        topic: topic.clone(),
+        channel,
+        live_money_or_comms: true,
+    }
+}
+
+priv fn dl(state: str, after_ms: i64, action: str) -> bloodflows.core.WorkflowDeadlineSpec {
+    bloodflows.core.WorkflowDeadlineSpec {
+        state: state.clone(),
+        after_ms,
+        action: action.clone(),
+    }
+}
+
+priv fn simple_tr(
+    from: str,
+    action: str,
+    to: str,
+    allowed_roles: Vec<str>,
+    label: str,
+) -> bloodflows.core.WorkflowTransitionSpec {
+    bloodflows.core.WorkflowTransitionSpec {
+        from: from.clone(),
+        action: action.clone(),
+        to: to.clone(),
+        allowed_roles: allowed_roles.clone(),
+        label: label.clone(),
+    }
+}
+
+priv fn clock_tr(
+    from: str,
+    action: str,
+    to: str,
+    allowed_roles: Vec<str>,
+    label: str,
+) -> bloodflows.core.WorkflowTransitionSpec {
+    bloodflows.core.WorkflowTransitionSpec {
+        from: from.clone(),
+        action: action.clone(),
+        to: to.clone(),
+        allowed_roles: allowed_roles.clone(),
+        by_clock: true,
+        label: label.clone(),
+    }
+}
+
+priv fn has_ascii_upper(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 { return true }
+    }
+    false
+}
+
+priv fn ascii_lower(s: str) -> str {
+    if !has_ascii_upper(s) {
+        return s.clone()
+    }
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0u64..n {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    (try out.to_str()).ok() ?? s.clone()
+}
+
+priv fn pack_trigram(s: str, pos: u64) -> u32 {
+    let b0 = s.byte(pos).to_u32()
+    let b1 = s.byte(pos + 1u64).to_u32()
+    let b2 = s.byte(pos + 2u64).to_u32()
+    (b0 << 16u32) | (b1 << 8u32) | b2
+}
+
+priv fn index_haystack_trigrams(mut trigram_mask: Map<u32, u32>, haystack: str, bit: u32) {
+    let n = haystack.len()
+    if n < 3u64 {
+        return
+    }
+    for i in 0u64..(n - 2u64) {
+        let tg = pack_trigram(haystack, i)
+        let prev = trigram_mask.lookup(tg) ?? 0u32
+        if (prev & bit) == 0u32 {
+            trigram_mask.insert(tg, prev | bit)
+        }
+    }
+}
+
+priv fn filter_mask_by_span(trigram_mask: Map<u32, u32>, mask: u32, s: str, start: u64, end: u64) -> u32 {
+    let n = end - start
+    if n < 3u64 || mask == 0u32 {
+        return mask
+    }
+    let m = mask & (trigram_mask.lookup(pack_trigram(s, start)) ?? 0u32)
+    if m == 0u32 || n == 3u64 {
+        return m
+    }
+    m = m & (trigram_mask.lookup(pack_trigram(s, end - 3u64)) ?? 0u32)
+    if m == 0u32 || n < 6u64 {
+        return m
+    }
+    m & (trigram_mask.lookup(pack_trigram(s, start + (n - 3u64) / 2u64)) ?? 0u32)
+}
+
+priv fn has_ascii_ws(s: str) -> bool {
+    for i in 0u64..s.len() {
+        if s.byte(i) <= 32u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn pad_two_digits(num: u64) -> str {
+    if num < 10u64 {
+        "0$num"
+    } else {
+        "$num"
+    }
+}
+
+priv fn build_search_haystack(spec: bloodflows.core.WorkflowSpec) -> str {
+    let out = pad_two_digits(spec.num)
+    out.push(" ")
+    out.push(spec.id)
+    out.push(" ")
+    out.push(spec.name)
+    out.push(" ")
+    out.push(bloodflows.core.category_key(spec.category))
+    out.push(" ")
+    out.push(bloodflows.core.category_label(spec.category))
+    out.push(" ")
+    out.push(bloodflows.core.maturity_key(spec.maturity))
+    out.push(" ")
+    out.push(bloodflows.core.risk_family_key(spec.risk_family))
+    out.push(" ")
+    out.push(spec.summary)
+    for st in spec.states {
+        out.push(" ")
+        out.push(st)
+    }
+    ascii_lower(out)
+}
+
+priv fn tokenize_query(normalized: str) -> Vec<str> {
+    let terms: Vec<str> = []
+    let n = normalized.len()
+    let i = 0u64
+    while i < n {
+        while i < n && normalized.byte(i) <= 32u8 {
+            i = i + 1u64
+        }
+        let start = i
+        while i < n && normalized.byte(i) > 32u8 {
+            i = i + 1u64
+        }
+        if i > start {
+            terms.push(normalized[start..i].clone())
+        }
+    }
+    terms
+}
+
+priv fn matches_all_terms(haystack: str, terms: [str]) -> bool {
+    for term in terms {
+        if !haystack.contains(term) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn unknown_workflow_error(id: str) -> bloodflows.core.WorkflowError {
+    bloodflows.core.wf_error(
+        .NotFound,
+        404u16,
+        "Unknown workflow id \"$id\"",
+        "Requested workflow is not in the 30-workflow catalog.",
+        "Use all_workflow_ids() or find_workflows(query) to list canonical workflow IDs.",
+    )
+}
+
+pub struct BlueprintCatalog {
+    pub specs: Vec<bloodflows.core.WorkflowSpec>,
+    pub by_id: Map<str, u64>,
+    pub by_num: Map<u64, u64>,
+    pub haystacks: Vec<str>,
+    pub presets: Map<str, bloodflows.core.WorkflowSpec>,
+    priv trigram_mask: Map<u32, u32>,
+    priv all_mask: u32,
+}
+
+pub fn BlueprintCatalog.new() -> BlueprintCatalog {
+    let specs = all_workflows()
+    let by_id: Map<str, u64> = Map.new()
+    let by_num: Map<u64, u64> = Map.new()
+    let haystacks: Vec<str> = []
+    let trigram_mask: Map<u32, u32> = Map.new()
+    let all_mask = 0u32
+    for idx in 0u64..specs.len() {
+        let wf = specs[idx]
+        by_id.insert(wf.id.clone(), idx)
+        by_num.insert(wf.num, idx)
+        let hs = build_search_haystack(wf)
+        if idx < 32u64 {
+            let bit = 1u32 << idx.to_u32()
+            all_mask = all_mask | bit
+            index_haystack_trigrams(mut trigram_mask, hs, bit)
+        }
+        haystacks.push(move hs)
+    }
+    let presets: Map<str, bloodflows.core.WorkflowSpec> = Map.new()
+    let explicit = explicit_approval_workflow()
+    presets.insert("ai_generation_job:agent_approval", agent_approval_workflow())
+    presets.insert("approval:explicit", explicit.clone())
+    presets.insert("approval:zeny-build", move explicit)
+    BlueprintCatalog {
+        specs,
+        by_id,
+        by_num,
+        haystacks,
+        presets,
+        trigram_mask,
+        all_mask,
+    }
+}
+
+pub fn BlueprintCatalog.all(c: BlueprintCatalog) -> Vec<bloodflows.core.WorkflowSpec> {
+    c.specs.clone()
+}
+
+pub fn BlueprintCatalog.get_by_id(
+    c: BlueprintCatalog,
+    id: str,
+) -> bloodflows.core.WorkflowSpec fails { bloodflows.core.WorkflowError } {
+    let .Some(idx) = c.by_id.lookup(id) else {
+        fail unknown_workflow_error(id)
+    }
+    c.specs[idx].clone()
+}
+
+pub fn BlueprintCatalog.get_by_number(
+    c: BlueprintCatalog,
+    num: u64,
+) -> Option<bloodflows.core.WorkflowSpec> {
+    let .Some(idx) = c.by_num.lookup(num) else {
+        return .None
+    }
+    .Some(c.specs[idx].clone())
+}
+
+pub fn BlueprintCatalog.get_preset(
+    c: BlueprintCatalog,
+    preset_id: str,
+) -> Option<bloodflows.core.WorkflowSpec> {
+    c.presets.lookup(preset_id)
+}
+
+priv fn multi_term_mask(trigram_mask: Map<u32, u32>, all_mask: u32, normalized: str) -> u32 {
+    let n = normalized.len()
+    let mask = all_mask
+    let pos = 0u64
+    while pos < n {
+        while pos < n && normalized.byte(pos) <= 32u8 { pos = pos + 1u64 }
+        let start = pos
+        while pos < n && normalized.byte(pos) > 32u8 { pos = pos + 1u64 }
+        if pos > start {
+            mask = filter_mask_by_span(trigram_mask, mask, normalized, start, pos)
+            if mask == 0u32 { return 0u32 }
+        }
+    }
+    mask
+}
+
+priv fn haystack_matches_spans(hs: str, normalized: str) -> bool {
+    let n = normalized.len()
+    let p = 0u64
+    while p < n {
+        while p < n && normalized.byte(p) <= 32u8 { p = p + 1u64 }
+        let st = p
+        while p < n && normalized.byte(p) > 32u8 { p = p + 1u64 }
+        if p > st && !hs.contains(normalized[st..p]) { return false }
+    }
+    true
+}
+
+priv fn find_by_normalized(c: BlueprintCatalog, normalized: str) -> Vec<bloodflows.core.WorkflowSpec> {
+    let hits: Vec<bloodflows.core.WorkflowSpec> = []
+    if !has_ascii_ws(normalized) {
+        let rem = filter_mask_by_span(c.trigram_mask, c.all_mask, normalized, 0u64, normalized.len())
+        let i = 0u64
+        while rem != 0u32 && i < c.specs.len() {
+            if (rem & 1u32) != 0u32 && c.haystacks[i].contains(normalized) {
+                hits.push(c.specs[i].clone())
+            }
+            rem = rem >> 1u32
+            i = i + 1u64
+        }
+        return hits
+    }
+    let rem = multi_term_mask(c.trigram_mask, c.all_mask, normalized)
+    let i = 0u64
+    while rem != 0u32 && i < c.specs.len() {
+        if (rem & 1u32) != 0u32 && haystack_matches_spans(c.haystacks[i], normalized) {
+            hits.push(c.specs[i].clone())
+        }
+        rem = rem >> 1u32
+        i = i + 1u64
+    }
+    hits
+}
+
+pub fn BlueprintCatalog.find(
+    c: BlueprintCatalog,
+    query: str,
+) -> Vec<bloodflows.core.WorkflowSpec> {
+    let trimmed = query.trim()
+    if trimmed.is_empty() {
+        return c.specs.clone()
+    }
+    if has_ascii_upper(trimmed) {
+        let normalized = ascii_lower(trimmed)
+        return find_by_normalized(c, normalized)
+    }
+    find_by_normalized(c, trimmed)
+}
+
+priv fn append_specs(
+    mut dst: Vec<bloodflows.core.WorkflowSpec>,
+    move src: Vec<bloodflows.core.WorkflowSpec>,
+) {
+    for wf in move src {
+        dst.push(move wf)
+    }
+}
+
+pub fn all_workflows() -> Vec<bloodflows.core.WorkflowSpec> {
+    let out: Vec<bloodflows.core.WorkflowSpec> = []
+    append_specs(mut out, money_workflows())
+    append_specs(mut out, delivery_workflows())
+    append_specs(mut out, trust_workflows())
+    append_specs(mut out, content_workflows())
+    append_specs(mut out, growth_workflows())
+    out
+}
+
+pub fn all_workflow_ids() -> Vec<str> {
+    [
+        "quotation",
+        "order",
+        "payment",
+        "subscription",
+        "refund",
+        "commission_payout",
+        "approval",
+        "assignment",
+        "client_delivery",
+        "booking",
+        "inventory_capacity",
+        "negotiation",
+        "account_lifecycle",
+        "invitation",
+        "access_role_grant",
+        "consent_rights",
+        "dispute_chargeback",
+        "moderation_safety",
+        "ai_generation_job",
+        "file_processing",
+        "publishing",
+        "collaboration",
+        "support_ticket",
+        "application",
+        "onboarding",
+        "recurring_task",
+        "waitlist",
+        "referral",
+        "learning_progress",
+        "challenge_streak",
+    ]
+}
+
+pub fn get_workflow_spec(
+    id: str,
+) -> bloodflows.core.WorkflowSpec fails { bloodflows.core.WorkflowError } {
+    if money_workflow_by_id(id) is .Some(wf) {
+        return wf
+    }
+    if delivery_workflow_by_id(id) is .Some(wf) {
+        return wf
+    }
+    if trust_workflow_by_id(id) is .Some(wf) {
+        return wf
+    }
+    if content_workflow_by_id(id) is .Some(wf) {
+        return wf
+    }
+    if growth_workflow_by_id(id) is .Some(wf) {
+        return wf
+    }
+    fail unknown_workflow_error(id)
+}
+
+pub fn get_workflow_by_number(num: u64) -> Option<bloodflows.core.WorkflowSpec> {
+    if num == 0u64 || num > 30u64 {
+        return .None
+    }
+    if num <= 6u64 {
+        return money_workflow_by_number(num)
+    }
+    if num <= 12u64 {
+        return delivery_workflow_by_number(num)
+    }
+    if num <= 18u64 {
+        return trust_workflow_by_number(num)
+    }
+    if num <= 24u64 {
+        return content_workflow_by_number(num)
+    }
+    growth_workflow_by_number(num)
+}
+
+pub fn get_workflow_preset(preset_id: str) -> Option<bloodflows.core.WorkflowSpec> {
+    match preset_id {
+        "ai_generation_job:agent_approval" => .Some(agent_approval_workflow()),
+        "approval:explicit" => .Some(explicit_approval_workflow()),
+        "approval:zeny-build" => .Some(explicit_approval_workflow()),
+        _ => .None,
+    }
+}
+
+pub fn find_workflows(query: str) -> Vec<bloodflows.core.WorkflowSpec> {
+    let normalized = ascii_lower(query.trim())
+    let all = all_workflows()
+    if normalized.is_empty() {
+        return all
+    }
+    let terms = tokenize_query(normalized)
+    let hits: Vec<bloodflows.core.WorkflowSpec> = []
+    for wf in move all {
+        if matches_all_terms(build_search_haystack(wf), terms.view_of()) {
+            hits.push(move wf)
+        }
+    }
+    hits
+}
+
+pub fn list_workflows_by_category(
+    cat: bloodflows.core.WorkflowCategory,
+) -> Vec<bloodflows.core.WorkflowSpec> {
+    match cat {
+        .MoneyCommerce => money_workflows(),
+        .DecisionsDelivery => delivery_workflows(),
+        .PeopleTrust => trust_workflows(),
+        .ContentAsync => content_workflows(),
+        .GrowthRetention => growth_workflows(),
+    }
+}
+
+pub fn list_workflows_by_maturity(
+    mat: bloodflows.core.WorkflowMaturity,
+) -> Vec<bloodflows.core.WorkflowSpec> {
+    let all = all_workflows()
+    let hits: Vec<bloodflows.core.WorkflowSpec> = []
+    for wf in move all {
+        if wf.maturity == mat {
+            hits.push(move wf)
+        }
+    }
+    hits
+}
+
+pub fn list_workflows_by_risk_family(
+    rf: bloodflows.core.WorkflowRiskFamily,
+) -> Vec<bloodflows.core.WorkflowSpec> {
+    let all = all_workflows()
+    let hits: Vec<bloodflows.core.WorkflowSpec> = []
+    for wf in move all {
+        if wf.risk_family == rf {
+            hits.push(move wf)
+        }
+    }
+    hits
+}

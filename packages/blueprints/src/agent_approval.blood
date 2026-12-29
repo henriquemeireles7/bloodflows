@@ -1,0 +1,43 @@
+namespace bloodflows.blueprints
+
+/// Pause every proposed side effect, even when the estimate is below budget.
+/// The host supplies the cumulative charge plus the proposed action in cents.
+pub fn agent_approval_workflow() -> bloodflows.core.WorkflowSpec {
+    bloodflows.core.WorkflowSpec {
+        num: 19u64, id: "ai_generation_job:agent_approval", name: "Agent action review",
+        category: .ContentAsync, maturity: .Blueprint, risk_family: .Money,
+        summary: "A second person approves a cost ceiling before a tool call.",
+        states: ["proposed", "awaiting_human_review", "approved", "rejected"],
+        initial_state: "proposed", terminal_states: ["approved", "rejected"],
+        approval_terminal_states: ["approved"],
+        roles: ["agent", "reviewer", "system"],
+        policy: bloodflows.core.WorkflowPolicy {
+            requires_explicit_approval: true, money_gated: true, allow_self_approval: false,
+            require_version_match: true, freeze_on_payment_hold: true,
+        },
+        transitions: [
+            bloodflows.core.WorkflowTransitionSpec {
+                from: "proposed", to: "awaiting_human_review", action: "interrupt",
+                allowed_roles: ["agent"], label: "Send for review",
+                editable_metadata_keys: ["cumulative_cost_cents"], bumps_version: true,
+                outbox: [ob("agent.review_requested", .Notification)],
+            },
+            bloodflows.core.WorkflowTransitionSpec {
+                from: "awaiting_human_review", to: "approved", action: "resume_with_patch",
+                allowed_roles: ["reviewer"], label: "Approve and resume",
+                forbid_same_actor_as: ["interrupt", "__create__"], requires_money_approval: true,
+                bumps_version: true, editable_metadata_keys: ["approved_budget_cents"],
+                interrupt: .Some(bloodflows.core.WorkflowInterruptSpec {
+                    ceiling_key: "approved_budget_cents", cost_key: "cumulative_cost_cents",
+                }),
+                outbox: [ob_live("agent.run_approved_tool", .Job)],
+            },
+            bloodflows.core.WorkflowTransitionSpec {
+                from: "awaiting_human_review", to: "rejected", action: "reject",
+                allowed_roles: ["reviewer"], label: "Reject",
+                forbid_same_actor_as: ["interrupt", "__create__"], bumps_version: true,
+                interrupt: .Some(bloodflows.core.WorkflowInterruptSpec {}),
+            },
+        ],
+    }
+}

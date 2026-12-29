@@ -1,0 +1,34 @@
+namespace bloodflows.cli
+
+priv const GRAPH_USAGE: str = "Usage: bloodflows graph <id> [--format mermaid|dot]\n"
+
+pub fn cmd_graph(args: [str]) -> CliOutput {
+    let id = ""
+    let format_name = "mermaid"
+    let i = 0u64
+    while i < args.len {
+        let a = args[i].clone()
+        if a == "--help" || a == "-h" {
+            return ok_out("${GRAPH_USAGE}\nPrints the state diagram of one blueprint. Mermaid is the default; dot is for Graphviz.\nMarks: [money] needs money approval, [SoD] forbids the same actor, [clock] fires on a deadline.\n")
+        }
+        if a == "--format" {
+            if i + 1u64 >= args.len { return err_out("Missing value for --format. Fix: pass --format mermaid or --format dot.\n") }
+            format_name = args[i + 1u64].clone()
+            i += 2u64
+            continue
+        }
+        if a.starts_with("-") || !id.is_empty() {
+            return err_out("Unexpected argument '$a'. ${GRAPH_USAGE}")
+        }
+        id = a.clone()
+        i += 1u64
+    }
+    if id.is_empty() { return err_out("Missing blueprint id. ${GRAPH_USAGE}Fix: run 'bloodflows list' for ids.\n") }
+    let .Some(format) = bloodflows.core.parse_graph_format(format_name) else {
+        return err_out("Unknown format '$format_name'. Fix: pass --format mermaid or --format dot.\n")
+    }
+    let .Some(entry) = resolve_catalog_entry(id) else {
+        return err_out("Unknown workflow '$id'. Fix: run 'bloodflows list' or 'bloodflows find <word>' for ids.\n")
+    }
+    ok_out(bloodflows.core.export_workflow_graph(entry.spec, format))
+}

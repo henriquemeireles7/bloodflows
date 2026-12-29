@@ -1,0 +1,371 @@
+namespace bloodflows.cli
+
+// Non-blocking std.sys.Poll loop for the read-only inspector. A slow or idle
+// client never blocks others, HTTP/1.1 keep-alive reuses connections, and every
+// request reads through one database handle opened at startup.
+// TEMP(bloodkit:cl-e84e): remove when landed. bloodkit.http serve_loop has no
+// per-response CSP and no effectful handler, so this loop stays local until then.
+
+priv const DEV_LISTEN_TOKEN: u64 = 0u64
+// Connection tokens are fd + 1, so the stop signal takes a token no fd reaches.
+priv const DEV_SIGNAL_TOKEN: u64 = 1u64 << 62u64
+priv const DEV_MAX_HEAD: u64 = 16384u64
+priv const DEV_READ_MS: i64 = 1000i64
+priv const DEV_IDLE_MS: i64 = 5000i64
+priv const DEV_WRITE_MS: i64 = 10000i64
+priv const DEV_MAX_CONNS: u64 = 64u64
+priv const DEV_MAX_REQUESTS: u64 = 100u64
+priv const DEV_ACCEPT_BATCH: u64 = 32u64
+
+priv struct DevConn {
+    raw: i32,
+    deadline_ms: i64,
+    buf: std.bytes.Bytes = std.bytes.Bytes.new(),
+    out: std.bytes.Bytes = std.bytes.Bytes.new(),
+    out_pos: u64 = 0u64,
+    served: u64 = 0u64,
+    closing: bool = false,
+    watch_write: bool = false,
+}
+
+priv fn dev_now_ms() -> i64 needs { std.sys.Clock } {
+    (std.perf.now_ns() / 1_000_000u64).to_i64()
+}
+
+priv fn dev_retryable(err: std.sys.IoError) -> bool {
+    match err.kind {
+        .WouldBlock => true,
+        .Other(code) => code == std.os.EINTR,
+        _ => false,
+    }
+}
+
+priv fn dev_watch(mut p: std.sys.Poller, raw: i32, writable: bool, fresh: bool) -> bool needs { std.sys.Poll } {
+    let interest = if writable { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
+    let tok = std.sys.Token { raw: raw.to_u64() + 1u64 }
+    if fresh {
+        return try {
+            std.sys.Poll.register(mut p, raw, tok, interest)?
+            true
+        } catch { std.sys.IoError { .. } => false }
+    }
+    try {
+        std.sys.Poll.modify(mut p, raw, tok, interest)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn dev_drop(mut p: std.sys.Poller, raw: i32) needs { std.sys.Net, std.sys.Poll } {
+    try { std.sys.Poll.deregister(mut p, raw)? } catch { std.sys.IoError { .. } => () }
+    let fd = std.os.from_raw(raw)
+    try { std.sys.Net.shutdown_write(fd)? } catch { std.sys.IoError { .. } => () }
+    std.sys.Net.close_quiet(move fd)
+}
+
+// Reads what the socket has now. Returns false when the peer closed or failed.
+priv fn dev_fill(mut c: DevConn) -> bool needs { std.sys.Net } {
+    let fd = std.os.from_raw(c.raw)
+    let alive = true
+    let steps = 0u64
+    while steps < 8u64 && c.buf.len() <= DEV_MAX_HEAD {
+        let got: i32 = try {
+            let n = std.sys.Net.recv_upto(fd, mut c.buf, 4096u64)?
+            if n == 0u64 { 0i32 } else { 1i32 }
+        } catch {
+            err => if dev_retryable(err) { 2i32 } else { 0i32 }
+        }
+        if got == 0i32 { alive = false }
+        if got != 1i32 { break }
+        steps += 1u64
+    }
+    let _ = std.os.into_raw(move fd)
+    alive
+}
+
+// Returns 0 when the reply is fully sent, 1 when the socket is full, 2 on failure.
+priv fn dev_flush(mut c: DevConn) -> u8 needs { std.sys.Net } {
+    let fd = std.os.from_raw(c.raw)
+    let rc = 0u8
+    while c.out_pos < c.out.len() {
+        let sent: i64 = try {
+            let n = std.sys.Net.send_from(fd, c.out, c.out_pos)?
+            if n == 0u64 { -1i64 } else { n.to_i64() }
+        } catch {
+            err => if dev_retryable(err) { 0i64 } else { -1i64 }
+        }
+        if sent < 0i64 { rc = 2u8; break }
+        if sent == 0i64 { rc = 1u8; break }
+        c.out_pos += sent.to_u64()
+    }
+    let _ = std.os.into_raw(move fd)
+    rc
+}
+
+priv const DEV_SCRIPT_SRC: str = "script-src 'self';"
+priv const DEV_WASM_SCRIPT_SRC: str = "script-src 'self' 'wasm-unsafe-eval';"
+priv const DEV_CSP_DRIFT: str = "Cockpit page blocked: the bloodkit Content-Security-Policy no longer has exactly one \"script-src 'self';\" to extend with 'wasm-unsafe-eval'. Fix: update dev_head in packages/cli/src/dev_loop.blood for the new header."
+
+// Response head for the inspector. Only the cockpit page (HTML 200) needs
+// WebAssembly compilation: no inline script, eval or remote origins. Returns
+// .None when the bloodkit header changed shape, so the page fails closed.
+fn dev_head(res: bloodkit.http.HttpResponse) -> Option<str> {
+    let header = bloodkit.http.encode_headers(res)
+    if res.status != 200u16 || !res.content_type.starts_with("text/html") { return .Some(header) }
+    let patched = header.replace(DEV_SCRIPT_SRC, DEV_WASM_SCRIPT_SRC)
+    if patched.split(DEV_WASM_SCRIPT_SRC).len() != 2u64 { return .None }
+    .Some(patched)
+}
+
+priv fn dev_encode(mut c: DevConn, move res: bloodkit.http.HttpResponse, keep: bool) {
+    res.cache_control = "no-store"
+    res.keep_alive = keep
+    let head = dev_head(res)
+    let drifted = match head { .Some(_) => false, .None => true }
+    if drifted {
+        res = bloodkit.http.error_response(500u16, DEV_CSP_DRIFT)
+        res.cache_control = "no-store"
+        res.keep_alive = false
+    }
+    let header = head ?? bloodkit.http.encode_headers(res)
+    let out = std.bytes.Bytes.with_capacity(header.len() + res.body.len())
+    out.push_str(header)
+    out.push_str(res.body)
+    c.out = move out
+    c.out_pos = 0u64
+    c.closing = !keep || drifted
+}
+
+priv fn dev_after_write(mut p: std.sys.Poller, move c: DevConn, now: i64) -> Option<DevConn> needs { std.sys.Net, std.sys.Poll } {
+    c.out = std.bytes.Bytes.new()
+    c.out_pos = 0u64
+    if c.closing {
+        dev_drop(mut p, c.raw)
+        return .None
+    }
+    if c.watch_write {
+        if !dev_watch(mut p, c.raw, false, false) {
+            dev_drop(mut p, c.raw)
+            return .None
+        }
+        c.watch_write = false
+    }
+    c.deadline_ms = now + DEV_IDLE_MS
+    .Some(move c)
+}
+
+priv fn dev_write(mut p: std.sys.Poller, move c: DevConn, now: i64) -> Option<DevConn> needs { std.sys.Net, std.sys.Poll } {
+    let rc = dev_flush(mut c)
+    if rc == 0u8 { return dev_after_write(mut p, move c, now) }
+    if rc == 1u8 && (c.watch_write || dev_watch(mut p, c.raw, true, false)) {
+        c.watch_write = true
+        c.deadline_ms = now + DEV_WRITE_MS
+        return .Some(move c)
+    }
+    dev_drop(mut p, c.raw)
+    .None
+}
+
+priv fn dev_answer(mut c: DevConn, raw: str, end: u64, cfg: bloodkit.http.ServerConfig, assets: DevAssets, mut db: bsqlite.Database) needs { std.sys.Fs } {
+    // Browsers wait for each reply. Extra bytes after the head (pipelining or a body) close the connection.
+    let extra = end + 4u64 < raw.len()
+    let parsed = bloodkit.http.parse_request_with_limits(raw[0u64..end + 4u64], DEV_MAX_HEAD, 0u64).ok()
+    c.buf.clear()
+    c.served += 1u64
+    let want_keep = if parsed is .Some(r) { r.keep_alive } else { false }
+    let res = match parsed {
+        .Some(req) => dev_route(req, cfg, assets, mut db),
+        .None => bloodkit.http.error_response(400u16, "Expected a GET request without a body"),
+    }
+    let keep = want_keep && !extra && c.served < DEV_MAX_REQUESTS && res.status < 400u16
+    dev_encode(mut c, move res, keep)
+}
+
+priv fn dev_read(
+    mut p: std.sys.Poller, move c: DevConn, cfg: bloodkit.http.ServerConfig, assets: DevAssets, mut db: bsqlite.Database, now: i64,
+) -> Option<DevConn> needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    let was_empty = c.buf.is_empty()
+    if !dev_fill(mut c) {
+        dev_drop(mut p, c.raw)
+        return .None
+    }
+    if c.buf.is_empty() { return .Some(move c) }
+    if was_empty { c.deadline_ms = now + DEV_READ_MS }
+    let raw = std.text.from_utf8_lossy(c.buf.view_of())
+    let .Ok(end) = try raw.find("\r\n\r\n") else {
+        if c.buf.len() <= DEV_MAX_HEAD { return .Some(move c) }
+        c.buf.clear()
+        dev_encode(mut c, bloodkit.http.error_response(431u16, "Request headers too large"), false)
+        return dev_write(mut p, move c, now)
+    }
+    dev_answer(mut c, raw, end, cfg, assets, mut db)
+    dev_write(mut p, move c, now)
+}
+
+priv fn dev_index(conns: [DevConn], raw: i32) -> Option<u64> {
+    for i in 0u64..conns.len {
+        if conns[i].raw == raw { return .Some(i) }
+    }
+    .None
+}
+
+priv fn dev_take(mut conns: Vec<DevConn>, idx: u64) -> Option<DevConn> {
+    try { .Some(conns.remove(idx)?) } catch { std.NotFound { .. } => .None }
+}
+
+priv fn dev_event(
+    mut p: std.sys.Poller, mut conns: Vec<DevConn>, ev: std.sys.PollEvent,
+    cfg: bloodkit.http.ServerConfig, assets: DevAssets, mut db: bsqlite.Database, now: i64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    let raw = (ev.token.raw - 1u64).to_i32()
+    let .Some(idx) = dev_index(conns.view_of(), raw) else { return }
+    let .Some(c) = move dev_take(mut conns, idx) else { return }
+    if c.out_pos < c.out.len() {
+        if dev_write(mut p, move c, now) is .Some(kept) { conns.push(move kept) }
+        return
+    }
+    if dev_read(mut p, move c, cfg, assets, mut db, now) is .Some(kept) { conns.push(move kept) }
+}
+
+// At the cap, a new client replaces the waiting connection closest to its
+// deadline, so idle sockets cannot lock the inspector out. Replies in flight stay.
+priv fn dev_evict(mut p: std.sys.Poller, mut conns: Vec<DevConn>) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let pick: Option<u64> = .None
+    for i in 0u64..conns.len() {
+        if conns[i].out_pos < conns[i].out.len() { continue }
+        let earlier = match pick { .Some(j) => conns[i].deadline_ms < conns[j].deadline_ms, .None => true }
+        if earlier { pick = .Some(i) }
+    }
+    let .Some(idx) = pick else { return false }
+    let .Some(c) = move dev_take(mut conns, idx) else { return false }
+    dev_drop(mut p, c.raw)
+    true
+}
+
+// Returns false when the listener itself is gone.
+priv fn dev_accept(mut p: std.sys.Poller, mut conns: Vec<DevConn>, listener: std.os.Fd, now: i64) -> bool needs { std.sys.Net, std.sys.Poll } {
+    for _n in 0u64..DEV_ACCEPT_BATCH {
+        let gone = false
+        let got: Option<std.os.Fd> = try {
+            .Some(std.sys.Net.accept_nonblocking(listener)?)
+        } catch {
+            err => {
+                gone = err.kind is .Invalid
+                .None
+            }
+        }
+        let .Some(conn) = move got else { return !gone }
+        if conns.len() >= DEV_MAX_CONNS && !dev_evict(mut p, mut conns) {
+            std.sys.Net.close_quiet(move conn)
+            continue
+        }
+        let _nb = try std.sys.Net.set_nonblocking(conn, true)
+        let raw = std.os.into_raw(move conn)
+        if dev_watch(mut p, raw, false, true) {
+            conns.push(DevConn { raw, deadline_ms: now + DEV_IDLE_MS })
+        } else {
+            std.sys.Net.close_quiet(std.os.from_raw(raw))
+        }
+    }
+    true
+}
+
+// Closes connections past their deadline. A half-read request gets a 408 first.
+priv fn dev_sweep(mut p: std.sys.Poller, mut conns: Vec<DevConn>, now: i64) needs { std.sys.Net, std.sys.Poll } {
+    let i = 0u64
+    while i < conns.len() {
+        if now < conns[i].deadline_ms {
+            i += 1u64
+            continue
+        }
+        let .Some(c) = move dev_take(mut conns, i) else { return }
+        if !c.buf.is_empty() && c.out_pos >= c.out.len() {
+            dev_encode(mut c, bloodkit.http.error_response(408u16, "Request read timed out"), false)
+            let _ = dev_flush(mut c)
+        }
+        dev_drop(mut p, c.raw)
+    }
+}
+
+priv fn dev_tick(
+    mut p: std.sys.Poller, mut conns: Vec<DevConn>, evs: [std.sys.PollEvent], listener: std.os.Fd,
+    cfg: bloodkit.http.ServerConfig, assets: DevAssets, mut db: bsqlite.Database,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
+    let now = dev_now_ms()
+    for ev in evs {
+        if ev.token.raw == DEV_SIGNAL_TOKEN { continue }
+        if ev.token.raw == DEV_LISTEN_TOKEN {
+            if !dev_accept(mut p, mut conns, listener, now) { return false }
+        } else {
+            dev_event(mut p, mut conns, ev, cfg, assets, mut db, now)
+        }
+    }
+    dev_sweep(mut p, mut conns, dev_now_ms())
+    true
+}
+
+// A reader poisoned by a failed snapshot refresh stays unusable; swap in a new one.
+priv fn dev_fresh(move db: bsqlite.Database, path: str) -> bsqlite.Database needs { std.sys.Fs } {
+    if !db.is_poisoned() { return db }
+    let .Ok(fresh) = move try bsqlite.Database.open(path) else { return db }
+    bsqlite.Database.close(move db)
+    fresh
+}
+
+// Ctrl+C or SIGTERM ends the loop so the caller can clean up (dev --demo deletes
+// its store). When no watcher can be opened the default handlers still end the process.
+priv fn dev_stop_watch() -> Option<std.sys.SignalWatcher> needs { std.sys.Signals } {
+    try { .Some(std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?) } catch { std.sys.IoError { .. } => .None }
+}
+
+// Wakes Poll.wait as soon as a stop signal arrives, instead of at the next 100 ms timeout.
+priv fn dev_stop_arm(mut p: std.sys.Poller, w: Option<std.sys.SignalWatcher>) needs { std.sys.Signals, std.sys.Poll } {
+    let .Some(watch) = w else { return }
+    let .Some(bfd) = std.sys.Signals.poll_fd(watch) else { return }
+    try { std.sys.Poll.register(mut p, bfd.raw_fd(), std.sys.Token { raw: DEV_SIGNAL_TOKEN }, std.sys.Interest.of(.Readable))? } catch { std.sys.IoError { .. } => () }
+}
+
+priv fn dev_stop_requested(w: Option<std.sys.SignalWatcher>) -> bool needs { std.sys.Signals } {
+    let .Some(watch) = w else { return false }
+    let got = try { std.sys.Signals.try_recv(watch)? } catch { std.sys.IoError { .. } => .None }
+    got is .Some(_)
+}
+
+priv fn dev_stop_close(move w: Option<std.sys.SignalWatcher>) needs { std.sys.Signals } {
+    match move w {
+        .Some(watch) => { try { std.sys.Signals.close(move watch)? } catch { std.sys.IoError { .. } => () } },
+        .None => {},
+    }
+}
+
+// Returns true when a stop signal ended the loop, false when the listener failed.
+fn dev_loop(listener: std.os.Fd, cfg: bloodkit.http.ServerConfig, assets: DevAssets, path: str, mut db: bsqlite.Database, move stop: Option<std.sys.SignalWatcher>) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Signals } {
+    let p = try { std.sys.Poll.open()? } catch { std.sys.IoError { .. } => { dev_stop_close(move stop); return false } }
+    defer { try { std.sys.Poll.close(mut p)? } catch { std.sys.IoError { .. } => () } }
+    let _nb = try std.sys.Net.set_nonblocking(listener, true)
+    let lraw = listener.borrow().raw_fd()
+    let armed = try {
+        std.sys.Poll.register(mut p, lraw, std.sys.Token { raw: DEV_LISTEN_TOKEN }, std.sys.Interest.of(.Readable))?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !armed {
+        dev_stop_close(move stop)
+        return false
+    }
+    dev_stop_arm(mut p, stop)
+    let stopped = false
+    let conns = Vec.new<DevConn>()
+    let evs = Vec.with_capacity<std.sys.PollEvent>(64u64)
+    loop {
+        evs.clear()
+        let _n = try { std.sys.Poll.wait(mut p, mut evs, .Some(100_000_000u64))? } catch { std.sys.IoError { .. } => 0u64 }
+        if !dev_tick(mut p, mut conns, evs.view_of(), listener, cfg, assets, mut db) { break }
+        db = dev_fresh(move db, path)
+        if dev_stop_requested(stop) {
+            stopped = true
+            break
+        }
+    }
+    for c in conns.view_of() { dev_drop(mut p, c.raw) }
+    dev_stop_close(move stop)
+    stopped
+}

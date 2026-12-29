@@ -1,0 +1,180 @@
+namespace bloodflows.adapters
+
+priv fn is_valid_wal_path(path: str) -> bool {
+    let pb: [u8] = path
+    if pb.len == 0u64 { return false }
+    let has_non_ws = false
+    for i in 0u64..pb.len {
+        let b = pb[i]
+        if b == 0u8 { return false }
+        if b != ' ' && b != '\t' && b != '\n' && b != '\r' { has_non_ws = true }
+    }
+    has_non_ws
+}
+
+priv fn ensure_wal_parent_dir(path: str) needs { std.sys.Fs } {
+    let _ok: bool = try {
+        let dir = std.path.parent(path)?
+        if !dir.is_empty() && dir != "." {
+            std.sys.Fs.make_dir_all(dir)?
+        }
+        true
+    } catch {
+        std.NotFound { .. } | std.sys.IoError { .. } => false
+    }
+}
+
+priv fn is_wal_journal_mode(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } {
+    match try db.query("PRAGMA journal_mode") {
+        .Ok(rs) => {
+            if rs.rows.is_empty() { return false }
+            let mode = bloodkit.sqlite.row_str(rs.rows[0u64], 0u64)
+            mode == "wal" || mode == "WAL"
+        },
+        .Err(_) => false,
+    }
+}
+
+priv fn open_wal_db_once(
+    path: str,
+) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    if !is_valid_wal_path(path) { fail bsqlite.Error.Usage }
+    if path == ":memory:" { return bloodkit.sqlite.open_memory_db()? }
+    let key = try { std.crypto.SipKey.random()? } catch { std.os.Errno { .. } => fail bsqlite.Error.Io }
+    let db = match move try bsqlite.Database.open_rw_with_key(path, key) {
+        .Ok(opened) => move opened,
+        .Err(.Io) | .Err(.NotFound) => {
+            ensure_wal_parent_dir(path)
+            bsqlite.Database.open_rw_with_key(path, key)?
+        },
+        .Err(e) => fail e,
+    }
+    db.set_busy_timeout(std.time.millis(bloodkit.sqlite.DEFAULT_BUSY_TIMEOUT_MS))
+    let pragmas = try {
+        let _ = db.exec("PRAGMA foreign_keys=ON; PRAGMA synchronous=NORMAL")?
+        if !is_wal_journal_mode(mut db) {
+            let _ = db.exec("PRAGMA journal_mode=WAL")?
+        }
+    }
+    if pragmas is .Err(e) {
+        bsqlite.Database.close(move db)
+        fail e
+    }
+    bloodkit.sqlite.sync_wall_clock(mut db)
+    db
+}
+
+priv fn open_wal_db_fast_retry(
+    path: str,
+    mut stats: bloodkit.sqlite.BusyStats,
+) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let limit = bloodkit.sqlite.DEFAULT_BUSY_MAX_TRIES
+    let attempt = 0i64
+    while attempt + 1i64 < limit {
+        match move try open_wal_db_once(path) {
+            .Ok(db) => return move db,
+            .Err(.Busy) => sleep_busy_retry(mut stats, attempt),
+            .Err(e) => fail e,
+        }
+        attempt = attempt + 1i64
+    }
+    open_wal_db_once(path)?
+}
+
+priv fn workflow_schema_up_to_date(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    match try db.query("SELECT version FROM workflow_schema ORDER BY version DESC LIMIT 1") {
+        .Ok(rs) => {
+            if rs.rows.is_empty() { return false }
+            let current = bloodkit.sqlite.row_i64(rs.rows[0u64], 0u64)
+            if current > WORKFLOW_SCHEMA_LATEST { fail bsqlite.Error.Usage }
+            current == WORKFLOW_SCHEMA_LATEST
+        },
+        .Err(_) => false,
+    }
+}
+
+// TEMP(bloodkit:cl-2859): remove when landed. bloodkit apply_migrations has no
+// cursor table of its own, so this runner stays local until then.
+// The original schema used PRAGMA user_version through v13. Every migration
+// through v13 is idempotent. Shared databases require an independent cursor.
+priv fn install_workflow_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if workflow_schema_up_to_date(mut db)? {
+        return
+    }
+    let migs = workflow_migrations()
+    let latest = migs[migs.len() - 1u64].version
+    let _ = db.exec("SAVEPOINT wf_install")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS workflow_schema (version INTEGER PRIMARY KEY)")?
+    let found = db.query("SELECT version FROM workflow_schema ORDER BY version DESC LIMIT 1")?
+    let current = if found.rows.is_empty() { 0i64 } else { bloodkit.sqlite.row_i64(found.rows[0u64], 0u64) }
+    if current > latest { fail bsqlite.Error.Usage }
+    for m in migs {
+        if m.version > current {
+            let _ = db.exec(m.sql)?
+        }
+    }
+    if latest > current {
+        let _ = db.exec_params("INSERT INTO workflow_schema(version) VALUES (?1)", [bloodkit.sqlite.sql_int(latest)])?
+    }
+    let _ = db.exec("RELEASE wf_install")?
+}
+
+priv fn open_step(mut store: SqliteWorkflowStore) needs { std.sys.Fs } fails { bloodflows.core.WorkflowError } {
+    if !store.db.is_in_transaction() {
+        fail storage_err("attached", "Begin the host transaction first.")
+    }
+    if (try store.db.exec("SAVEPOINT wf_step")).is_err() {
+        fail storage_err("attached", "Could not isolate workflow writes.")
+    }
+}
+
+priv fn end_step(mut store: SqliteWorkflowStore, ok: bool) needs { std.sys.Fs } fails { bloodflows.core.WorkflowError } {
+    if !ok && (try store.db.exec("ROLLBACK TO wf_step")).is_err() {
+        store.rollback()
+        fail storage_err("attached", "Workflow rollback failed, aborting transaction.")
+    }
+    if (try store.db.exec("RELEASE wf_step")).is_err() {
+        store.rollback()
+        fail storage_err("attached", "Workflow savepoint failed, aborting transaction.")
+    }
+}
+
+pub fn sqlite_create_in_tx_attached(
+    compiled: bloodflows.core.CompiledWorkflow,
+    mut store: SqliteWorkflowStore,
+    req: bloodflows.core.CreateInstanceRequest,
+) -> bloodflows.core.TransitionResult needs { std.sys.Fs } fails { bloodflows.core.WorkflowError } {
+    let computed = bloodflows.core.evaluate_create(compiled, req)?
+    open_step(mut store)?
+    let result = try sqlite_create_in_tx(compiled.spec.id, mut store, req, move computed)
+    end_step(mut store, result.is_ok())?
+    match move result { .Ok(r) => move r, .Err(e) => fail e }
+}
+
+pub fn sqlite_transition_in_tx_attached(
+    compiled: bloodflows.core.CompiledWorkflow,
+    mut store: SqliteWorkflowStore,
+    req: bloodflows.core.TransitionRequest,
+) -> bloodflows.core.TransitionResult needs { std.sys.Fs } fails { bloodflows.core.WorkflowError } {
+    bloodflows.core.validate_transition_request_inputs(req)?
+    let note = bloodflows.core.assert_safe_note(req.note)?
+    let patch = bloodflows.core.assert_safe_metadata(req.metadata_patch)?
+    let hash = bloodflows.core.transition_request_hash_clean(compiled.spec.id, req, note, patch)
+    open_step(mut store)?
+    let result = try sqlite_transition_in_tx(compiled, mut store, req, note, patch, hash)
+    end_step(mut store, result.is_ok())?
+    match move result { .Ok(r) => move r, .Err(e) => fail e }
+}
+
+pub fn sqlite_hold_in_tx_attached(
+    compiled: bloodflows.core.CompiledWorkflow,
+    mut store: SqliteWorkflowStore,
+    req: bloodflows.core.HoldRequest,
+) -> bloodflows.core.WorkflowInstance needs { std.sys.Fs } fails { bloodflows.core.WorkflowError } {
+    let reason = bloodflows.core.validate_hold_request_inputs(req)?
+    let hash = bloodflows.core.hold_request_hash_clean(compiled.spec.id, req, reason)
+    open_step(mut store)?
+    let result = try sqlite_hold_in_tx(compiled, mut store, req, reason, hash)
+    end_step(mut store, result.is_ok())?
+    match move result { .Ok(r) => move r, .Err(e) => fail e }
+}

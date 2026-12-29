@@ -1,0 +1,442 @@
+namespace bloodflows.blueprints
+
+pub fn account_lifecycle_workflow() -> bloodflows.core.WorkflowSpec {
+    bloodflows.core.WorkflowSpec {
+        num: 13u64,
+        id: "account_lifecycle",
+        name: "Account Lifecycle",
+        category: .PeopleTrust,
+        maturity: .Proven,
+        risk_family: .Standard,
+        summary: "Manages guest-to-account migration, verification, suspension, and verifiable deletion.",
+        states: ["guest", "registered", "verified", "active", "suspended", "deletion_requested", "deleted"],
+        initial_state: "guest",
+        terminal_states: ["deleted"],
+        roles: ["user", "admin", "system"],
+        policy: bloodflows.core.WorkflowPolicy {
+            requires_explicit_approval: false,
+            on_timeout: .None,
+            allow_cycles: true,
+        },
+        transitions: [
+            simple_tr("guest", "register", "registered", ["user"], "Register"),
+            simple_tr("guest", "request_deletion", "deletion_requested", ["user", "system"], "Purge guest"),
+            simple_tr("registered", "verify", "verified", ["user", "system"], "Verify identity"),
+            simple_tr("registered", "request_deletion", "deletion_requested", ["user", "admin"], "Request deletion"),
+            simple_tr("verified", "activate", "active", ["system"], "Activate account"),
+            simple_tr("active", "suspend", "suspended", ["admin", "system"], "Suspend account"),
+            bloodflows.core.WorkflowTransitionSpec {
+                from: "active",
+                action: "request_deletion",
+                to: "deletion_requested",
+                allowed_roles: ["user", "admin"],
+                outbox: [ob("account.deletion_requested", .Internal)],
+                label: "Request deletion",
+            },
+            simple_tr("suspended", "reinstate", "active", ["admin"], "Reinstate"),
+            simple_tr("suspended", "request_deletion", "deletion_requested", ["user", "admin"], "Request deletion"),
+            bloodflows.core.WorkflowTransitionSpec {
+                from: "deletion_requested",
+                action: "complete_deletion",
+                to: "deleted",
+                allowed_roles: ["system"],
+                outbox: [ob_live("account.deleted", .Email)],
+                label: "Finalize erasure",
+            },
+            simple_tr("deletion_requested", "cancel_deletion", "active", ["user"], "Cancel deletion"),
+        ],
+    }
+}
+
+pub fn invitation_workflow() -> bloodflows.core.WorkflowSpec {
+    bloodflows.core.WorkflowSpec {
+        num: 14u64,
+        id: "invitation",
+        name: "Invitation",
+        category: .PeopleTrust,
+        maturity: .Proven,
+        risk_family: .Public,
+        summary: "Single-use hashed invites with expiry and instant revocation.",
+        states: ["created", "sent", "opened", "accepted", "declined", "revoked", "expired"],
+        initial_state: "created",
+        terminal_states: ["accepted", "declined", "revoked", "expired"],
+        approval_terminal_states: ["accepted"],
+        roles: ["inviter", "invitee", "system"],
+        policy: bloodflows.core.WorkflowPolicy {
+            requires_explicit_approval: true,
+            on_timeout: .Expire,
+            allow_self_approval: false,
+            require_single_use_token: true,
+        },
+        transitions: [
+            bloodflows.core.WorkflowTransitionSpec {
+                from: "created",
+                action: "send",
+                to: "sent",
+                allowed_roles: ["inviter", "system"],
+                outbox: [ob_live("invitation.sent", .Email)],
+                label: "Send invite",
+            },
+            simple_tr("created", "revoke", "revoked", ["inviter"], "Revoke invite"),
+            simple_tr("sent", "open", "opened", ["invitee"], "Open link"),
+            bloodflows.core.WorkflowTransitionSpec {
+                from: "sent",
+                action: "accept",
+                to: "accepted",
+                allowed_roles: ["invitee"],
+                forbid_same_actor_as: ["__create__"],
+                label: "Accept invite",
+            },
+            simple_tr("sent", "decline", "declined", ["invitee"], "Decline invite"),
+            simple_tr("sent", "revoke", "revoked", ["inviter"], "Revoke invite"),
+            clock_tr("sent", "expire", "expired", ["system"], "Expire invite"),
+            bloodflows.core.WorkflowTransitionSpec {
+                from: "opened",
+                action: "accept",
+                to: "accepted",
+                allowed_roles: ["invitee"],
+                forbid_same_actor_as: ["__create__"],
+                label: "Accept invite",
+            },
+            simple_tr("opened", "decline", "declined", ["invitee"], "Decline invite"),
+            simple_tr("opened", "revoke", "revoked", ["inviter"], "Revoke invite"),
+            clock_tr("opened", "expire", "expired", ["system"], "Expire invite"),
+        ],
+        deadlines: [
+            dl("sent", 7i64 * DAY_MS, "expire"),
+            dl("opened", 7i64 * DAY_MS, "expire"),
+        ],
+    }
+}
+
+pub fn access_role_grant_workflow() -> bloodflows.core.WorkflowSpec {
+    bloodflows.core.WorkflowSpec {
+        num: 15u64,
+        id: "access_role_grant",
+        name: "Access & Role Grant",
+        category: .PeopleTrust,
+        maturity: .Blueprint,
+        risk_family: .Standard,
+        summary: "Time-boxed scoped permissions with separation of duties and instant token revocation.",
+        states: ["requested", "granted", "scoped", "elevated", "expiring", "revoked"],
+        initial_state: "requested",
+        terminal_states: ["revoked"],
+        roles: ["requester", "owner", "system"],
+        policy: bloodflows.core.WorkflowPolicy {
+            requires_explicit_approval: true,
+            on_timeout: .Expire,
+            allow_self_approval: false,
+        },
+        transitions: [
+            bloodflows.core.WorkflowTransitionSpec {
+                from: "requested",
+                action: "grant",
+                to: "granted",
+                allowed_roles: ["owner"],
+                forbid_same_actor_as: ["__create__"],
+                label: "Grant access",
+            },
+            simple_tr("requested", "deny", "revoked", ["owner"], "Deny access"),
+            clock_tr("requested", "expire", "revoked", ["system"], "Expire request"),
+            simple_tr("granted", "narrow_scope", "scoped", ["owner", "system"], "Apply scope"),
+            bloodflows.core.WorkflowTransitionSpec {
+                from: "granted",
+                action: "elevate",
+                to: "elevated",
+                allowed_roles: ["owner"],
+                forbid_same_actor_as: ["__create__"],
+                label: "Elevate role",
+            },
+            bloodflows.core.WorkflowTransitionSpec {
+                from: "granted",
+                action: "revoke",
+                to: "revoked",
+                allowed_roles: ["owner", "system"],
+                outbox: [ob("access.revoked", .Internal)],
+                label: "Revoke",
+            },
+            clock_tr("scoped", "mark_expiring", "expiring", ["system"], "Enter expiry warning"),
+            bloodflows.core.WorkflowTransitionSpec {
+                from: "scoped",
+                action: "revoke",
+                to: "revoked",
+                allowed_roles: ["owner", "system"],
+                outbox: [ob("access.revoked", .Internal)],
+                label: "Revoke",
+            },
+            clock_tr("elevated", "mark_expiring", "expiring", ["system"], "Expire elevation"),
+            bloodflows.core.WorkflowTransitionSpec {
+                from: "elevated",
+                action: "revoke",
+                to: "revoked",
+                allowed_roles: ["owner", "system"],
+                outbox: [ob("access.revoked", .Internal)],
+                label: "Revoke",
+            },
+            bloodflows.core.WorkflowTransitionSpec {
+                from: "expiring",
+                action: "revoke",
+                to: "revoked",
+                allowed_roles: ["owner", "system"],
+                by_clock: true,
+                outbox: [ob("access.revoked", .Internal)],
+                label: "Finalize revoke",
+            },
+        ],
+        deadlines: [
+            dl("requested", 7i64 * DAY_MS, "expire"),
+            dl("scoped", 30i64 * DAY_MS, "mark_expiring"),
+            dl("elevated", 24i64 * HOUR_MS, "mark_expiring"),
+            dl("expiring", 24i64 * HOUR_MS, "revoke"),
+        ],
+    }
+}
+
+pub fn consent_rights_workflow() -> bloodflows.core.WorkflowSpec {
+    bloodflows.core.WorkflowSpec {
+        num: 16u64,
+        id: "consent_rights",
+        name: "Consent & Rights",
+        category: .PeopleTrust,
+        maturity: .Proven,
+        risk_family: .Standard,
+        summary: "Tracks versioned legal disclosures, email opt-in, and timed usage or ad rights.",
+        states: ["disclosed", "accepted", "active", "superseded", "renewed", "withdrawn"],
+        initial_state: "disclosed",
+        terminal_states: ["withdrawn"],
+        roles: ["subject", "system"],
+        policy: bloodflows.core.WorkflowPolicy {
+            requires_explicit_approval: true,
+            on_timeout: .Expire,
+            require_version_match: true,
+            allow_cycles: true,
+        },
+        transitions: [
+            simple_tr("disclosed", "accept", "accepted", ["subject"], "Accept terms"),
+            simple_tr("disclosed", "decline", "withdrawn", ["subject"], "Decline"),
+            simple_tr("accepted", "activate", "active", ["system"], "Activate rights"),
+            bloodflows.core.WorkflowTransitionSpec {
+                from: "active",
+                action: "supersede",
+                to: "superseded",
+                allowed_roles: ["system"],
+                bumps_version: true,
+                label: "New terms published",
+            },
+            clock_tr("active", "expire_rights", "withdrawn", ["system"], "Expire timed rights"),
+            bloodflows.core.WorkflowTransitionSpec {
+                from: "active",
+                action: "withdraw",
+                to: "withdrawn",
+                allowed_roles: ["subject"],
+                outbox: [ob("consent.withdrawn", .Internal)],
+                label: "Withdraw consent",
+            },
+            simple_tr("superseded", "renew", "renewed", ["subject"], "Accept updated terms"),
+            clock_tr("superseded", "withdraw", "withdrawn", ["subject", "system"], "Withdraw"),
+            simple_tr("renewed", "activate", "active", ["system"], "Activate renewed"),
+        ],
+        deadlines: [
+            dl("active", 90i64 * DAY_MS, "expire_rights"),
+            dl("superseded", 30i64 * DAY_MS, "withdraw"),
+        ],
+    }
+}
+
+pub fn dispute_chargeback_workflow() -> bloodflows.core.WorkflowSpec {
+    bloodflows.core.WorkflowSpec {
+        num: 17u64,
+        id: "dispute_chargeback",
+        name: "Dispute & Chargeback",
+        category: .PeopleTrust,
+        maturity: .Proven,
+        risk_family: .Money,
+        summary: "Freezes fulfillment on bank disputes and enforces evidence deadlines.",
+        states: ["opened", "evidence_needed", "evidence_submitted", "under_review", "won", "lost", "appealed"],
+        initial_state: "opened",
+        terminal_states: ["won", "lost"],
+        roles: ["finance", "founder", "system"],
+        policy: bloodflows.core.WorkflowPolicy {
+            requires_explicit_approval: false,
+            on_timeout: .Expire,
+            freeze_on_payment_hold: true,
+            money_gated: true,
+        },
+        transitions: [
+            bloodflows.core.WorkflowTransitionSpec {
+                from: "opened",
+                action: "request_evidence",
+                to: "evidence_needed",
+                allowed_roles: ["system"],
+                allowed_while_held: true,
+                outbox: [ob("dispute.evidence_needed", .Notification)],
+                label: "Request evidence",
+            },
+            bloodflows.core.WorkflowTransitionSpec {
+                from: "evidence_needed",
+                action: "submit_evidence",
+                to: "evidence_submitted",
+                allowed_roles: ["finance"],
+                allowed_while_held: true,
+                label: "Submit evidence",
+            },
+            bloodflows.core.WorkflowTransitionSpec {
+                from: "evidence_needed",
+                action: "miss_deadline",
+                to: "lost",
+                allowed_roles: ["system"],
+                by_clock: true,
+                allowed_while_held: true,
+                label: "Miss evidence deadline",
+            },
+            bloodflows.core.WorkflowTransitionSpec {
+                from: "evidence_submitted",
+                action: "enter_review",
+                to: "under_review",
+                allowed_roles: ["system"],
+                allowed_while_held: true,
+                label: "Enter bank review",
+            },
+            bloodflows.core.WorkflowTransitionSpec {
+                from: "under_review",
+                action: "mark_won",
+                to: "won",
+                allowed_roles: ["finance", "founder"],
+                allowed_while_held: true,
+                requires_money_approval: true,
+                outbox: [ob_live("dispute.won", .Ledger)],
+                label: "Dispute won",
+            },
+            bloodflows.core.WorkflowTransitionSpec {
+                from: "under_review",
+                action: "mark_lost",
+                to: "lost",
+                allowed_roles: ["finance", "founder"],
+                allowed_while_held: true,
+                requires_money_approval: true,
+                outbox: [ob_live("dispute.lost", .Ledger)],
+                label: "Dispute lost",
+            },
+            bloodflows.core.WorkflowTransitionSpec {
+                from: "under_review",
+                action: "appeal",
+                to: "appealed",
+                allowed_roles: ["finance"],
+                allowed_while_held: true,
+                label: "Appeal decision",
+            },
+            bloodflows.core.WorkflowTransitionSpec {
+                from: "appealed",
+                action: "mark_won",
+                to: "won",
+                allowed_roles: ["finance", "founder"],
+                allowed_while_held: true,
+                requires_money_approval: true,
+                outbox: [ob_live("dispute.won", .Ledger)],
+                label: "Appeal won",
+            },
+            bloodflows.core.WorkflowTransitionSpec {
+                from: "appealed",
+                action: "mark_lost",
+                to: "lost",
+                allowed_roles: ["finance", "founder"],
+                allowed_while_held: true,
+                requires_money_approval: true,
+                outbox: [ob_live("dispute.lost", .Ledger)],
+                label: "Appeal lost",
+            },
+        ],
+        deadlines: [
+            dl("evidence_needed", 7i64 * DAY_MS, "miss_deadline"),
+        ],
+    }
+}
+
+pub fn moderation_safety_workflow() -> bloodflows.core.WorkflowSpec {
+    bloodflows.core.WorkflowSpec {
+        num: 18u64,
+        id: "moderation_safety",
+        name: "Moderation & Safety",
+        category: .PeopleTrust,
+        maturity: .Blueprint,
+        risk_family: .Standard,
+        summary: "Protects apps with user content using audited review actions and second-person appeals.",
+        states: ["reported", "triaged", "under_review", "warned", "restricted", "removed", "appealed", "upheld", "restored"],
+        initial_state: "reported",
+        terminal_states: ["warned", "upheld", "restored"],
+        roles: ["reporter", "moderator", "appeals_moderator", "subject", "system"],
+        policy: bloodflows.core.WorkflowPolicy {
+            requires_explicit_approval: false,
+            on_timeout: .Expire,
+            require_second_person_appeal: true,
+        },
+        transitions: [
+            simple_tr("reported", "triage", "triaged", ["moderator", "system"], "Triage report"),
+            simple_tr("triaged", "start_review", "under_review", ["moderator"], "Start review"),
+            simple_tr("triaged", "dismiss", "restored", ["moderator"], "Dismiss report"),
+            simple_tr("under_review", "warn", "warned", ["moderator"], "Warn user"),
+            simple_tr("under_review", "restrict", "restricted", ["moderator"], "Restrict content"),
+            simple_tr("under_review", "remove", "removed", ["moderator"], "Remove content"),
+            simple_tr("under_review", "restore", "restored", ["moderator"], "No violation"),
+            simple_tr("restricted", "appeal", "appealed", ["subject"], "Appeal restriction"),
+            clock_tr("restricted", "finalize", "upheld", ["system"], "Finalize restriction"),
+            simple_tr("removed", "appeal", "appealed", ["subject"], "Appeal removal"),
+            clock_tr("removed", "finalize", "upheld", ["system"], "Finalize removal"),
+            bloodflows.core.WorkflowTransitionSpec {
+                from: "appealed",
+                action: "uphold",
+                to: "upheld",
+                allowed_roles: ["appeals_moderator"],
+                forbid_same_actor_as: ["restrict", "remove"],
+                label: "Uphold action",
+            },
+            bloodflows.core.WorkflowTransitionSpec {
+                from: "appealed",
+                action: "restore",
+                to: "restored",
+                allowed_roles: ["appeals_moderator"],
+                forbid_same_actor_as: ["restrict", "remove"],
+                label: "Restore content",
+            },
+        ],
+        deadlines: [
+            dl("restricted", 14i64 * DAY_MS, "finalize"),
+            dl("removed", 14i64 * DAY_MS, "finalize"),
+        ],
+    }
+}
+
+priv fn trust_workflows() -> Vec<bloodflows.core.WorkflowSpec> {
+    [
+        account_lifecycle_workflow(),
+        invitation_workflow(),
+        access_role_grant_workflow(),
+        consent_rights_workflow(),
+        dispute_chargeback_workflow(),
+        moderation_safety_workflow(),
+    ]
+}
+
+priv fn trust_workflow_by_id(id: str) -> Option<bloodflows.core.WorkflowSpec> {
+    match id {
+        "account_lifecycle" => .Some(account_lifecycle_workflow()),
+        "invitation" => .Some(invitation_workflow()),
+        "access_role_grant" => .Some(access_role_grant_workflow()),
+        "consent_rights" => .Some(consent_rights_workflow()),
+        "dispute_chargeback" => .Some(dispute_chargeback_workflow()),
+        "moderation_safety" => .Some(moderation_safety_workflow()),
+        _ => .None,
+    }
+}
+
+priv fn trust_workflow_by_number(num: u64) -> Option<bloodflows.core.WorkflowSpec> {
+    match num {
+        13u64 => .Some(account_lifecycle_workflow()),
+        14u64 => .Some(invitation_workflow()),
+        15u64 => .Some(access_role_grant_workflow()),
+        16u64 => .Some(consent_rights_workflow()),
+        17u64 => .Some(dispute_chargeback_workflow()),
+        18u64 => .Some(moderation_safety_workflow()),
+        _ => .None,
+    }
+}

@@ -1,0 +1,50 @@
+namespace bloodflows.cli
+
+// Only catalogue identifiers are used for symbol names, never file paths supplied by an overlay.
+priv fn pascal_name(key: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(key.len())
+    let upper = true
+    for b in std.bytes.of_str(key) {
+        if b == '_' || b == '-' || b == ':' {
+            upper = true
+        } else {
+            buf.push_byte(if upper && b >= 'a' && b <= 'z' { b - 32u8 } else { b })
+            upper = false
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move buf)
+}
+
+priv fn emit_enum(mut out: str, name: str, values: [str]) {
+    out.push("@derive(Copy, Eq, Hash, Show)\npub enum $name {\n")
+    for value in values { out.push("    ${pascal_name(value)},\n") }
+    out.push("}\n\n@inline\npub fn $name.key(value: $name) -> str {\n    match value {\n")
+    for value in values { out.push("        .${pascal_name(value)} => ${std.json.encode(value)},\n") }
+    out.push("    }\n}\n\n")
+}
+
+fn render_bindings(ns: str, entry: CatalogEntry) -> str {
+    let stem = entry.mode_b_stem
+    let name = pascal_name(stem)
+    let out = "// Generated typed bindings for ${entry.canonical_id}.\nnamespace $ns\n\n"
+    let actions: Vec<str> = []
+    for edge in entry.spec.transitions {
+        if !actions.contains(edge.action) { actions.push(edge.action.clone()) }
+    }
+    emit_enum(mut out, "${name}State", entry.spec.states.view_of())
+    emit_enum(mut out, "${name}Action", actions.view_of())
+    emit_enum(mut out, "${name}Role", entry.spec.roles.view_of())
+    out.push("@inline\npub fn ${stem}_transition(\n")
+    out.push("    spec: FlowSpec, mut store: FlowStore, instance: FlowInstance,\n")
+    out.push("    action: ${name}Action, actor_id: str, role: ${name}Role,\n")
+    out.push("    idempotency_key: str, now_ms: i64, money_approved: bool,\n")
+    out.push(") -> FlowStepResult fails { FlowError } {\n")
+    out.push("    if spec.id != ${std.json.encode(entry.canonical_id)} || instance.workflow_id != spec.id {\n")
+    out.push("        fail FlowError { code: .InvalidInput, message: \"Mismatched workflow\" }\n    }\n")
+    out.push("    transition(spec, mut store, FlowTransitionReq {\n")
+    out.push("        instance_id: instance.id.clone(), project_id: instance.project_id.clone(),\n")
+    out.push("        action: action.key(), actor_id: actor_id.clone(), actor_role: role.key(),\n")
+    out.push("        idempotency_key: idempotency_key.clone(), now_ms, money_approved,\n")
+    out.push("        expected_rev: instance.rev, expected_version: .Some(instance.version),\n    })?\n}\n")
+    out
+}

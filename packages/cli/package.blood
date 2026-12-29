@@ -1,0 +1,28 @@
+Package {
+    name: "bloodflows.cli"
+    version: "0.1.0"
+    entry: "bloodflows.cli.main"
+    caps: [.Fs, .Env, .Stdio, .Clock, .Random, .Net, .Scheduler, .Process]
+    test_caps: [.Fs, .Env, .Stdio, .Clock, .Random, .Net, .Scheduler, .Process]
+    deps: [
+        Dep { name: "bloodflows.core", caps: [] }
+        Dep { name: "bloodflows.blueprints", caps: [] }
+        Dep { name: "bloodflows.adapters", caps: [.Fs, .Clock, .Random, .Stdio] }
+        Dep {
+            name: "bloodui.core"
+            source: .Git { url: "https://github.com/henriquemeireles7/bloodui.git", rev: "6d64ee76e19dee6e2bf3737ad400966d3d971e58", path: "packages/core" }
+            caps: []
+        }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep {
+            name: "bloodkit.mcp"
+            source: .Git { url: "https://github.com/henriquemeireles7/bloodkit.git", rev: "ac4aa1082b2e6df3fb6619c9e24ca6871a911a90", path: "packages/mcp" }
+            caps: [.Stdio]
+        }
+        Dep {
+            name: "bloodkit.http"
+            source: .Git { url: "https://github.com/henriquemeireles7/bloodkit.git", rev: "ac4aa1082b2e6df3fb6619c9e24ca6871a911a90", path: "packages/http" }
+            caps: [.Net, .Clock, .Random, .Scheduler, .Fs]
+        }
+    ]
+}

@@ -1,0 +1,48 @@
+namespace bloodflows.cli
+
+priv fn lines_with_terminators(text: str) -> Vec<str> {
+    let rows: Vec<str> = []
+    let start = 0u64
+    for i in 0u64..text.len() {
+        if text.byte(i) != '\n' { continue }
+        rows.push(text[start..i + 1u64].clone())
+        start = i + 1u64
+    }
+    if start < text.len() { rows.push(text[start..text.len()].clone()) }
+    rows
+}
+
+priv fn diff_lines(mut out: str, prefix: str, lines: [str], first: u64, end: u64) {
+    for i in first..end {
+        out.push(prefix)
+        out.push(lines[i])
+        if !lines[i].ends_with("\n") { out.push("\n\\ No newline at end of file\n") }
+    }
+}
+
+// One contiguous unified hunk, three lines of equal context at either end.
+// Linear time and space even for a complete runtime replacement.
+fn unified_diff(file: str, local: str, upstream: str) -> str {
+    if local == upstream { return "" }
+    let before = lines_with_terminators(local)
+    let after = lines_with_terminators(upstream)
+    let limit = std.num.min(before.len(), after.len())
+    let prefix = 0u64
+    while prefix < limit && before[prefix] == after[prefix] { prefix += 1u64 }
+    let suffix = 0u64
+    while suffix < limit - prefix && before[before.len() - suffix - 1u64] == after[after.len() - suffix - 1u64] {
+        suffix += 1u64
+    }
+    let start = prefix - std.num.min(3u64, prefix)
+    let left = before.len() - suffix
+    let right = after.len() - suffix
+    let tail = std.num.min(3u64, suffix)
+    let a = if before.is_empty() { 0u64 } else { start + 1u64 }
+    let b = if after.is_empty() { 0u64 } else { start + 1u64 }
+    let out = "--- a/$file\n+++ b/$file\n@@ -$a,${left - start + tail} +$b,${right - start + tail} @@\n"
+    diff_lines(mut out, " ", before.view_of(), start, prefix)
+    diff_lines(mut out, "-", before.view_of(), prefix, left)
+    diff_lines(mut out, "+", after.view_of(), prefix, right)
+    diff_lines(mut out, " ", after.view_of(), right, right + tail)
+    out
+}

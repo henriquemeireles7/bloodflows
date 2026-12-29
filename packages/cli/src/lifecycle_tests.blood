@@ -1,0 +1,168 @@
+namespace bloodflows.cli
+
+test "typed scaffold and upgrades reject dirty source before applying any changes" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("bf-typed-")?
+        let dir = temp.path()
+        defer std.test.TempDir.close_quiet(move temp)
+        assert run_cli(["init", "--out", dir.clone()]).exit_code == 0u8
+        assert run_cli(["codegen", "quotation", "refund", "--out", dir.clone()]).exit_code == 0u8
+        let config = std.sys.Fs.read_text(std.path.join(dir, "bloodflows.json"))?
+        assert config.contains("bloodflows.config.v2")
+        assert config.contains("sha256")
+        let generated = std.sys.Fs.read_text(std.path.join(dir, "refund_typed.blood"))?
+        assert generated.contains("pub enum RefundState")
+        assert generated.contains("pub enum RefundAction")
+        assert generated.contains("pub enum RefundRole")
+        assert generated.contains("pub fn refund_transition")
+        assert run_cli(["diff", "--out", dir.clone()]).stdout.is_empty()
+        let path = std.path.join(dir, "refund.blood")
+        let original = std.sys.Fs.read_text(path)?
+        let customized = original.replace("pub fn refund_spec", "// My own addition\npub fn refund_spec")
+        std.sys.Fs.write(path, std.bytes.of_str(customized))?
+        let diff = run_cli(["diff", "refund", "--out", dir.clone()])
+        assert diff.stdout.contains("--- a/refund.blood\n+++ b/refund.blood\n@@")
+        assert diff.stdout.contains("-// My own addition")
+        assert run_cli(["add", "refund", "--out", dir.clone()]).exit_code == 0u8
+        assert run_cli(["upgrade", "--check", "--out", dir.clone()]).exit_code == 1u8
+        assert run_cli(["upgrade", "--apply", "--out", dir.clone()]).exit_code == 1u8
+        assert std.sys.Fs.read_text(path)? == customized
+        assert run_cli(["upgrade", "refund", "--apply", "--force", "--out", dir.clone()]).exit_code == 0u8
+        assert std.sys.Fs.read_text(path)? == original
+    }
+}
+
+test "team registry upgrades a clean baseline and refuses unsafe IDs" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("bf-overlay-")?
+        let dir = temp.path()
+        defer std.test.TempDir.close_quiet(move temp)
+        assert run_cli(["add", "refund", "--out", dir.clone()]).exit_code == 0u8
+        let path = std.path.join(dir, "refund.blood")
+        let current = std.sys.Fs.read_text(path)?
+        let registry = std.path.join(dir, "overlay.json")
+        let next = "// Team revision\n$current"
+        let content = "{\"schema\":\"bloodflows.overlay.v1\",\"workflows\":[{\"id\":\"refund\",\"source\":${std.json.encode(next)}}]}"
+        std.sys.Fs.write(registry, std.bytes.of_str(content))?
+        assert run_cli(["upgrade", "refund", "--check", "--registry", registry.clone(), "--out", dir.clone()]).exit_code == 0u8
+        assert std.sys.Fs.read_text(path)? == current
+        assert run_cli(["upgrade", "refund", "--apply", "--registry", registry.clone(), "--out", dir.clone()]).exit_code == 0u8
+        assert std.sys.Fs.read_text(path)? == next
+        std.sys.Fs.write(registry, std.bytes.of_str(content.replace("refund", "../unsafe")))?
+        assert run_cli(["add", "../unsafe", "--registry", registry.clone(), "--out", dir.clone()]).exit_code != 0u8
+    }
+}
+
+priv fn workflow_tool(name: str, raw: str) -> bloodkit.mcp.McpResponse {
+    dispatch_workflow_tool(bloodflows.blueprints.BlueprintCatalog.new(), spec_cache(), name, raw)
+}
+
+test "MCP six tools inspect catalogue and simulate isolated transitions" {
+    let list = bloodkit.mcp.dispatch_rpc_line(workflow_server(), "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}", workflow_tool) ?? ""
+    assert list.contains("simulate_trace")
+    assert list.contains("scaffold_preview")
+    assert workflow_tool("find_blueprints", "{\"query\":\"refund\"}").text.contains("refund")
+    assert workflow_tool("formal_verify_spec", "{\"id\":\"refund\"}").text.contains("\"ok\":true")
+    assert workflow_tool("get_blueprint_spec", "{\"id\":\"refund\"}").text.contains("transitions")
+    assert workflow_tool("scaffold_preview", "{\"id\":\"refund\"}").text.contains("refund_spec")
+    let steps = "{\"id\":\"quotation\",\"steps\":[{\"action\":\"send\",\"actor\":\"seller-1\",\"role\":\"seller\",\"now_ms\":1}]}"
+    assert workflow_tool("simulate_trace", steps).text.contains("sent")
+    assert workflow_tool("simulate_trace", steps.replace("send", "invalid")).is_error
+}
+
+test "clean v1 scaffolds adopt safe baselines and never follow output symlinks" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("bf-legacy-")?
+        let dir = temp.path()
+        defer std.test.TempDir.close_quiet(move temp)
+        let path = std.path.join(dir, "bloodflows.json")
+        assert run_cli(["add", "refund", "--out", dir.clone()]).exit_code == 0u8
+        let legacy = "{\"schema\":\"bloodflows.config.v1\",\"version\":\"0.1.0\",\"out_dir\":\".\",\"namespace\":\"flows\",\"installed\":[\"refund\"]}"
+        std.sys.Fs.write(path, std.bytes.of_str(legacy))?
+        assert run_cli(["upgrade", "--check", "--out", dir.clone()]).exit_code == 0u8
+        assert std.sys.Fs.read_text(path)? == legacy
+        assert run_cli(["upgrade", "--apply", "--out", dir.clone()]).exit_code == 0u8
+        let converted = std.sys.Fs.read_text(path)?
+        assert converted.contains("bloodflows.config.v2")
+        assert converted.contains("sha256")
+        std.sys.Fs.symlink(path, std.path.join(dir, "order.blood"))?
+        assert run_cli(["add", "order", "--out", dir.clone(), "--force"]).exit_code == 1u8
+        assert std.sys.Fs.read_text(path)? == converted
+    }
+}
+
+test "inspector rejects other origins, untrusted hosts, mutation and invalid draft fields" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("bf-route-")?
+        let path = std.path.join(temp.path(), "live.sqlite")
+        defer std.test.TempDir.close_quiet(move temp)
+        {
+            let w = bsqlite.Database.open_rw(path)?
+            defer bsqlite.Database.close(move w)
+            let _ = w.exec("CREATE TABLE workflow_outbox(project_id TEXT,instance_id TEXT,id TEXT,topic TEXT,status TEXT,attempts INTEGER,updated_at INTEGER)")?
+        }
+        let db = bsqlite.Database.open(path)?
+        defer bsqlite.Database.close(move db)
+        let assets = DevAssets { page: "page", script: "script" }
+        let cfg = bloodkit.http.ServerConfig { port: 4173u16 }
+        let req = bloodkit.http.HttpRequest { host: "127.0.0.1:4173" }
+        assert dev_route(req, cfg, assets, mut db).status == 200u16
+        req.host = "not-local.test:4173"
+        assert dev_route(req, cfg, assets, mut db).status == 403u16
+        req.host = "127.0.0.1:4173"
+        req.fetch_site = "cross-site"
+        assert dev_route(req, cfg, assets, mut db).status == 403u16
+        req.fetch_site = "same-origin"
+        req.method = "POST"
+        assert dev_route(req, cfg, assets, mut db).status == 405u16
+        assert verify_draft("draft=").status == 400u16
+        assert verify_draft("draft={\"index\":999,\"initial\":0,\"targets\":[],\"deadlines\":[],\"money\":false}").status == 422u16
+    }
+}
+
+test "inspector bundles anonymize actors and filter event histories by project" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("bf-inspect-")?
+        let path = std.path.join(temp.path(), "live.sqlite")
+        defer std.test.TempDir.close_quiet(move temp)
+        {
+            let db = bsqlite.Database.open_rw(path)?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("CREATE TABLE workflow_events(project_id TEXT,instance_id TEXT,seq INTEGER,action TEXT,to_state TEXT,actor_id TEXT,actor_role TEXT,at INTEGER,by_clock INTEGER,rev INTEGER,note TEXT)")?
+            let _ = db.exec("CREATE TABLE workflow_outbox(project_id TEXT,instance_id TEXT,id TEXT,topic TEXT,status TEXT,attempts INTEGER,created_at INTEGER)")?
+            let _ = db.exec("INSERT INTO workflow_events VALUES('p','w',1,'__create__','created','private','customer',12,0,1,'my note')")?
+            let _ = db.exec("INSERT INTO workflow_events VALUES('q','w',1,'other','created','another','customer',12,0,1,'other note')")?
+        }
+        let response = read_inspector(path, "/api/instances/p/w/bundle")?
+        assert response.status == 200u16
+        assert response.body.contains("actor-1")
+        assert !response.body.contains("private")
+        assert !response.body.contains("my note")
+        assert !response.body.contains("other")
+        assert read_inspector(path, "/api/instances/missing/w/bundle")?.status == 404u16
+    }
+}
+
+test "one inspector read handle sees commits made by another connection" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("bf-fresh-")?
+        let path = std.path.join(temp.path(), "live.sqlite")
+        defer std.test.TempDir.close_quiet(move temp)
+        let w = bsqlite.Database.open_rw(path)?
+        defer bsqlite.Database.close(move w)
+        let _ = w.exec("CREATE TABLE workflow_outbox(project_id TEXT,instance_id TEXT,id TEXT,topic TEXT,status TEXT,attempts INTEGER,updated_at INTEGER)")?
+        let _ = w.exec("CREATE INDEX idx_wf_outbox_recent ON workflow_outbox(updated_at DESC,project_id,id)")?
+        let _ = w.exec("INSERT INTO workflow_outbox VALUES('p','w','o1','first.topic','pending',0,10)")?
+        let db = bsqlite.Database.open(path)?
+        defer bsqlite.Database.close(move db)
+        let before = inspect_db(mut db, "/api/outbox")?
+        assert before.body.contains("first.topic")
+        assert !before.body.contains("second.topic")
+        let _ = w.exec("INSERT INTO workflow_outbox VALUES('q','w','o2','second.topic','pending',0,20)")?
+        let after = inspect_db(mut db, "/api/outbox")?
+        let .Ok(newest) = try after.body.find("second.topic") else { assert false; return }
+        let .Ok(oldest) = try after.body.find("first.topic") else { assert false; return }
+        assert newest < oldest
+        assert inspect_db(mut db, "/api/missing")?.status == 404u16
+    }
+}

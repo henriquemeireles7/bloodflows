@@ -1,0 +1,120 @@
+namespace bloodflows.ui
+
+@derive(Copy, Eq, Show)
+pub enum SlaBucket { Critical, Warning, OnTrack, Snoozed }
+
+pub struct TriageItem {
+    pub panel: bloodflows.adapters.ApprovalPanelViewModel,
+    pub project_id: str,
+    pub money_gated: bool,
+    pub snooze_until: Option<i64> = .None,
+    pub urgency: SlaBucket = .OnTrack,
+}
+
+priv fn sla_bucket(item: TriageItem, now: i64) -> SlaBucket {
+    if item.snooze_until is .Some(end) && end > now { return .Snoozed }
+    let .Some(due) = item.panel.due_at else { return .OnTrack }
+    if due <= now { return .Critical }
+    if due - now <= 3600000i64 { return .Warning }
+    .OnTrack
+}
+
+priv fn sla_order(bucket: SlaBucket) -> u64 {
+    match bucket { .Critical => 0u64, .Warning => 1u64, .OnTrack => 2u64, .Snoozed => 3u64 }
+}
+
+priv fn sla_text(bucket: SlaBucket) -> str {
+    match bucket { .Critical => "Overdue", .Warning => "Due within an hour", .OnTrack => "On track", .Snoozed => "Snoozed" }
+}
+
+priv fn compare_triage(a: TriageItem, b: TriageItem) -> Ordering {
+    if a.urgency != b.urgency { return sla_order(a.urgency).cmp(sla_order(b.urgency)) }
+    if a.money_gated != b.money_gated { return if a.money_gated { .Less } else { .Greater } }
+    let x = a.panel.due_at ?? 9223372036854775807i64
+    let y = b.panel.due_at ?? 9223372036854775807i64
+    if x != y { return x.cmp(y) }
+    std.text.cmp(a.panel.instance_id,b.panel.instance_id)
+}
+
+pub fn triage_inbox(project: str, move items: Vec<TriageItem>, now: i64) -> Vec<TriageItem> fails { bloodflows.core.WorkflowError } {
+    bloodflows.core.assert_valid_project_id(project)?
+    bloodflows.core.assert_valid_timestamp(now)?
+    for i in 0u64..items.len() {
+        if items[i].project_id != project { fail bloodflows.core.signature_error() }
+        let status = sla_bucket(items[i],now)
+        items[i].urgency = status
+    }
+    items.sort_by { (a: TriageItem,b: TriageItem) -> Ordering => compare_triage(a,b) }
+    move items
+}
+
+priv fn action_shortcut(p: bloodflows.adapters.ApprovalPanelViewModel, action: str) -> str {
+    if p.approve_action is .Some(a) && a == action { return "1" }
+    if p.reject_action is .Some(a) && a == action { return "2" }
+    if p.edit_action is .Some(a) && a == action { return "3" }
+    ""
+}
+
+pub fn render_approval_panel(item: TriageItem) -> str {
+    let p = item.panel
+    let id = bloodui.core.escape_attr(p.instance_id)
+    let project = bloodui.core.escape_attr(item.project_id)
+    let name = bloodui.core.escape_html(p.workflow_id)
+    let state = bloodui.core.escape_html(p.state)
+    let badge = sla_text(item.urgency)
+    let html = "<article tabindex=\"0\" data-id=\"$id\" data-project=\"$project\" data-rev=\"${p.rev}\" data-version=\"${p.version}\"><div><small>$name · $badge</small><h2>$id</h2><span>$state</span>"
+    if p.is_held { html.push(" · On hold") }
+    if item.money_gated { html.push(" · Money approval") }
+    html.push("</div><div class=\"actions\"><label><input type=\"checkbox\" aria-label=\"Select $id\"> Select</label>")
+    for a in p.actions {
+        let key = action_shortcut(p,a.action)
+        let label = bloodui.core.escape_html(if a.label.is_empty() { a.action.clone() } else { a.label.clone() })
+        let value = bloodui.core.escape_attr(a.action)
+        let gate = if item.money_gated || a.requires_money_approval { " data-confirm=\"yes\"" } else { "" }
+        html.push("<button type=\"button\" value=\"$value\" data-key=\"$key\"$gate>$label</button>")
+    }
+    html.push("<button type=\"button\" value=\"snooze\" data-key=\"h\">Snooze</button></div></article>")
+    html
+}
+
+pub fn render_stepper(vm: bloodflows.adapters.StepperViewModel) -> str {
+    let out = "<ol aria-label=\"Workflow steps\">"
+    for step in vm.steps {
+        let label = bloodui.core.escape_html(step.label)
+        let active = if step.status == .Current { " aria-current=\"step\"" } else { "" }
+        out.push("<li$active>$label</li>")
+    }
+    out.push("</ol>")
+    out
+}
+
+pub fn render_timeline(vm: bloodflows.adapters.TimelineViewModel) -> str {
+    let out = "<ol aria-label=\"Workflow activity\">"
+    for ev in vm.entries {
+        let action = bloodui.core.escape_html(ev.action)
+        let state = bloodui.core.escape_html(ev.to_state)
+        out.push("<li>${ev.seq} · $action → $state</li>")
+    }
+    out.push("</ol>")
+    out
+}
+
+pub fn render_triage_inbox(items: [TriageItem]) -> str {
+    let out = "<main data-triage><header><h1>Review queue</h1><div class=\"actions\"><button type=\"button\">Find a request</button><button type=\"button\" value=\"batch\" disabled>Snooze selected</button></div></header><p>J / K to move · 1 approve · 2 reject · 3 request edits · H snooze</p><dialog aria-label=\"Find a request\"><label>Search requests <input type=\"search\" autofocus></label></dialog>"
+    if items.len == 0u64 { out.push("<p>No pending requests.</p>") }
+    for item in items { out.push(render_approval_panel(item)) }
+    out.push("</main>")
+    out
+}
+
+pub fn triage_styles() -> str {
+    let css = bloodui.themes.emit_theme_css(.Paper)
+    css.push("[data-triage]{max-width:65rem;margin:auto;padding:clamp(1rem,4vw,3rem)}[data-triage] :is(header,article,.actions){display:flex;flex-wrap:wrap;gap:.6rem;align-items:center;justify-content:space-between}[data-triage] article{border-top:1px solid var(--bui-border);padding:1.2rem 0;overflow-wrap:anywhere}[data-triage] article[hidden]{display:none}[data-triage] h2{margin:.25rem 0;font-size:1.2rem}[data-triage] button{cursor:pointer;min-height:44px;border:1px solid currentColor;border-radius:.5rem;padding:.5rem .85rem;color:inherit;background:transparent}[data-triage] button[data-key='1']{background:var(--bui-accent);color:var(--bui-accent-ink)}[data-triage] button:disabled{cursor:default;opacity:.62}@media(max-width:32rem){[data-triage] article .actions{display:grid;grid-template-columns:repeat(2,1fr);width:100%}}")
+    css
+}
+
+// Serve as an external script under the host's CSP. The application must
+// authenticate and authorize workflow-request before applying a transition.
+pub fn triage_shortcuts() -> str {
+    "(()=>{const q=document.querySelector('[data-triage]'),d=q.querySelector('dialog'),f=d.querySelector('input'),bq=q.querySelector('[value=batch]'),checked=()=>[...q.querySelectorAll('article input:checked')],rows=()=>[...q.querySelectorAll('article:not([hidden])')];let i=0;function pick(n){let a=rows();i=Math.max(0,Math.min(n,a.length-1));a[i]?.focus()}q.onchange=()=>bq.disabled=!checked().length;q.onclick=e=>{let b=e.target.closest('button'),r=b?.closest('article');if(!b)return;if(b===bq){for(let t of checked()){t.closest('article').querySelector('[data-key=h]').click();t.checked=false}q.onchange();return}if(!r){d.showModal();return}if(b.dataset.confirm&&!confirm('Confirm '+b.textContent+' for '+r.dataset.id+'?'))return;r.dispatchEvent(new CustomEvent('workflow-request',{bubbles:true,detail:{...r.dataset,action:b.value,confirmed:!!b.dataset.confirm}}))};q.onfocusin=e=>{let r=e.target.closest('article');if(r)i=rows().indexOf(r)};q.onkeydown=e=>{let k=e.key.toLowerCase();if(d.open)return;if(k==='k'&&(e.ctrlKey||e.metaKey)){e.preventDefault();d.showModal();return}if(e.ctrlKey||e.metaKey||e.altKey||e.repeat)return;if(k==='j'||k==='k')pick(i+(k==='j'?1:-1));if('123h'.includes(k))rows()[i]?.querySelector('[data-key=\"'+k+'\"]')?.click()};f.oninput=()=>{for(let r of q.querySelectorAll('article'))r.hidden=!r.textContent.toLowerCase().includes(f.value.toLowerCase())};f.onkeydown=e=>{if(e.key==='Enter'){d.close();pick(0)}};d.onclose=()=>{f.value='';f.oninput();i=Math.max(0,rows().indexOf(document.activeElement.closest('article')))}})()"
+}

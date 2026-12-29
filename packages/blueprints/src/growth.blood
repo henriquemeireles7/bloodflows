@@ -1,0 +1,392 @@
+namespace bloodflows.blueprints
+
+pub fn onboarding_workflow() -> bloodflows.core.WorkflowSpec {
+    bloodflows.core.WorkflowSpec {
+        num: 25u64,
+        id: "onboarding",
+        name: "Onboarding",
+        category: .GrowthRetention,
+        maturity: .Proven,
+        risk_family: .Standard,
+        summary: "Resumes multi-step setup across devices and triggers smart nudges without spam.",
+        states: ["started", "step_in_progress", "stalled", "nudged", "completed", "skipped"],
+        initial_state: "started",
+        terminal_states: ["completed", "skipped"],
+        roles: ["user", "system"],
+        policy: bloodflows.core.WorkflowPolicy {
+            requires_explicit_approval: false,
+            on_timeout: .Escalate,
+            max_retries: .Some(2i64),
+            allow_cycles: true,
+        },
+        transitions: [
+            simple_tr("started", "begin_step", "step_in_progress", ["user"], "Start step"),
+            simple_tr("started", "skip", "skipped", ["user"], "Skip onboarding"),
+            bloodflows.core.WorkflowTransitionSpec {
+                from: "step_in_progress",
+                action: "complete",
+                to: "completed",
+                allowed_roles: ["user"],
+                outbox: [ob("onboarding.completed", .Notification)],
+                label: "Finish onboarding",
+            },
+            simple_tr("step_in_progress", "skip", "skipped", ["user"], "Skip"),
+            clock_tr("step_in_progress", "mark_stalled", "stalled", ["system"], "Mark stalled"),
+            bloodflows.core.WorkflowTransitionSpec {
+                from: "stalled",
+                action: "send_nudge",
+                to: "nudged",
+                allowed_roles: ["system"],
+                counts_as_retry: true,
+                outbox: [ob_live("onboarding.nudge", .Email)],
+                label: "Send nudge",
+            },
+            simple_tr("stalled", "resume", "step_in_progress", ["user"], "Resume"),
+            simple_tr("stalled", "skip", "skipped", ["user", "system"], "Close stalled"),
+            simple_tr("nudged", "resume", "step_in_progress", ["user"], "Resume"),
+            clock_tr("nudged", "skip", "skipped", ["user", "system"], "Stop nudging"),
+        ],
+        deadlines: [
+            dl("step_in_progress", 24i64 * HOUR_MS, "mark_stalled"),
+            dl("nudged", 7i64 * DAY_MS, "skip"),
+        ],
+    }
+}
+
+pub fn recurring_task_workflow() -> bloodflows.core.WorkflowSpec {
+    bloodflows.core.WorkflowSpec {
+        num: 26u64,
+        id: "recurring_task",
+        name: "Recurring Task",
+        category: .GrowthRetention,
+        maturity: .Proven,
+        risk_family: .Standard,
+        summary: "Handles scheduled occurrences, reminders, snoozes, misses, and next-occurrence rollovers.",
+        states: ["scheduled", "due", "reminded", "completed", "snoozed", "missed", "skipped", "next_occurrence"],
+        initial_state: "scheduled",
+        terminal_states: ["next_occurrence"],
+        roles: ["member", "system"],
+        policy: bloodflows.core.WorkflowPolicy {
+            requires_explicit_approval: false,
+            on_timeout: .Expire,
+            allow_cycles: true,
+        },
+        transitions: [
+            clock_tr("scheduled", "mark_due", "due", ["system"], "Become due"),
+            simple_tr("scheduled", "skip", "skipped", ["member"], "Skip occurrence"),
+            bloodflows.core.WorkflowTransitionSpec {
+                from: "due",
+                action: "remind",
+                to: "reminded",
+                allowed_roles: ["system"],
+                outbox: [ob("task.reminder", .Notification)],
+                label: "Send reminder",
+            },
+            simple_tr("due", "complete", "completed", ["member"], "Complete"),
+            simple_tr("due", "snooze", "snoozed", ["member"], "Snooze"),
+            simple_tr("due", "skip", "skipped", ["member"], "Skip"),
+            clock_tr("due", "mark_missed", "missed", ["system"], "Mark missed"),
+            simple_tr("reminded", "complete", "completed", ["member"], "Complete"),
+            simple_tr("reminded", "snooze", "snoozed", ["member"], "Snooze"),
+            simple_tr("reminded", "skip", "skipped", ["member"], "Skip"),
+            clock_tr("reminded", "mark_missed", "missed", ["system"], "Mark missed"),
+            clock_tr("snoozed", "wake", "due", ["system", "member"], "Wake snoozed"),
+            simple_tr("completed", "schedule_next", "next_occurrence", ["system"], "Roll to next occurrence"),
+            simple_tr("missed", "schedule_next", "next_occurrence", ["system"], "Roll to next occurrence"),
+            simple_tr("skipped", "schedule_next", "next_occurrence", ["system"], "Roll to next occurrence"),
+        ],
+        deadlines: [
+            dl("scheduled", 24i64 * HOUR_MS, "mark_due"),
+            dl("due", 24i64 * HOUR_MS, "mark_missed"),
+            dl("reminded", 12i64 * HOUR_MS, "mark_missed"),
+            dl("snoozed", 2i64 * HOUR_MS, "wake"),
+        ],
+    }
+}
+
+pub fn waitlist_workflow() -> bloodflows.core.WorkflowSpec {
+    bloodflows.core.WorkflowSpec {
+        num: 27u64,
+        id: "waitlist",
+        name: "Waitlist",
+        category: .GrowthRetention,
+        maturity: .Blueprint,
+        risk_family: .Public,
+        summary: "Issues time-boxed invite windows and automatically passes unclaimed spots to the next person.",
+        states: ["joined", "verified", "queued", "invited", "claimed", "expired", "left"],
+        initial_state: "joined",
+        terminal_states: ["claimed", "expired", "left"],
+        roles: ["prospect", "operator", "system"],
+        policy: bloodflows.core.WorkflowPolicy {
+            requires_explicit_approval: false,
+            on_timeout: .Expire,
+            require_single_use_token: true,
+        },
+        transitions: [
+            simple_tr("joined", "verify", "verified", ["prospect", "system"], "Verify email"),
+            simple_tr("joined", "leave", "left", ["prospect"], "Leave waitlist"),
+            clock_tr("joined", "expire", "expired", ["system"], "Expire unverified"),
+            simple_tr("verified", "enqueue", "queued", ["system"], "Enter queue"),
+            simple_tr("verified", "leave", "left", ["prospect"], "Leave waitlist"),
+            bloodflows.core.WorkflowTransitionSpec {
+                from: "queued",
+                action: "invite",
+                to: "invited",
+                allowed_roles: ["operator", "system"],
+                outbox: [ob_live("waitlist.invited", .Email)],
+                label: "Invite spot",
+            },
+            simple_tr("queued", "leave", "left", ["prospect"], "Leave waitlist"),
+            simple_tr("invited", "claim", "claimed", ["prospect"], "Claim spot"),
+            simple_tr("invited", "leave", "left", ["prospect"], "Decline spot"),
+            bloodflows.core.WorkflowTransitionSpec {
+                from: "invited",
+                action: "expire_invite",
+                to: "expired",
+                allowed_roles: ["system"],
+                by_clock: true,
+                outbox: [ob("waitlist.promote_next", .Job)],
+                label: "Expire invite window",
+            },
+        ],
+        deadlines: [
+            dl("joined", 3i64 * DAY_MS, "expire"),
+            dl("invited", 48i64 * HOUR_MS, "expire_invite"),
+        ],
+    }
+}
+
+pub fn referral_workflow() -> bloodflows.core.WorkflowSpec {
+    bloodflows.core.WorkflowSpec {
+        num: 28u64,
+        id: "referral",
+        name: "Referral",
+        category: .GrowthRetention,
+        maturity: .Proven,
+        risk_family: .Money,
+        summary: "Rewards referrers only after real settled non-refunded purchases and blocks self-referrals.",
+        states: ["link_issued", "clicked", "signed_up", "qualifying", "qualified", "rewarded", "reversed"],
+        initial_state: "link_issued",
+        terminal_states: ["rewarded", "reversed"],
+        approval_terminal_states: ["rewarded"],
+        roles: ["referrer", "referee", "finance", "founder", "system"],
+        policy: bloodflows.core.WorkflowPolicy {
+            requires_explicit_approval: false,
+            on_timeout: .Expire,
+            allow_self_approval: false,
+            freeze_on_payment_hold: true,
+            money_gated: true,
+        },
+        transitions: [
+            simple_tr("link_issued", "record_click", "clicked", ["system"], "Record click"),
+            bloodflows.core.WorkflowTransitionSpec {
+                from: "link_issued",
+                action: "reverse",
+                to: "reversed",
+                allowed_roles: ["system"],
+                allowed_while_held: true,
+                label: "Void link",
+            },
+            bloodflows.core.WorkflowTransitionSpec {
+                from: "clicked",
+                action: "sign_up",
+                to: "signed_up",
+                allowed_roles: ["referee"],
+                forbid_same_actor_as: ["__create__"],
+                label: "Sign up",
+            },
+            bloodflows.core.WorkflowTransitionSpec {
+                from: "clicked",
+                action: "expire_click",
+                to: "reversed",
+                allowed_roles: ["system"],
+                by_clock: true,
+                allowed_while_held: true,
+                label: "Expire attribution",
+            },
+            simple_tr("signed_up", "start_qualifying", "qualifying", ["system"], "Track purchase window"),
+            bloodflows.core.WorkflowTransitionSpec {
+                from: "signed_up",
+                action: "reverse",
+                to: "reversed",
+                allowed_roles: ["system"],
+                allowed_while_held: true,
+                label: "Disqualify",
+            },
+            simple_tr("qualifying", "qualify", "qualified", ["system"], "Confirm settled order"),
+            bloodflows.core.WorkflowTransitionSpec {
+                from: "qualifying",
+                action: "reverse",
+                to: "reversed",
+                allowed_roles: ["system"],
+                by_clock: true,
+                allowed_while_held: true,
+                label: "Refund or window missed",
+            },
+            bloodflows.core.WorkflowTransitionSpec {
+                from: "qualified",
+                action: "grant_reward",
+                to: "rewarded",
+                allowed_roles: ["finance", "founder"],
+                forbid_same_actor_as: ["__create__"],
+                requires_money_approval: true,
+                outbox: [ob_live("referral.reward", .Ledger)],
+                label: "Grant reward",
+            },
+            bloodflows.core.WorkflowTransitionSpec {
+                from: "qualified",
+                action: "reverse",
+                to: "reversed",
+                allowed_roles: ["system"],
+                allowed_while_held: true,
+                label: "Claw back before payout",
+            },
+        ],
+        deadlines: [
+            dl("clicked", 30i64 * DAY_MS, "expire_click"),
+            dl("qualifying", 30i64 * DAY_MS, "reverse"),
+        ],
+    }
+}
+
+pub fn learning_progress_workflow() -> bloodflows.core.WorkflowSpec {
+    bloodflows.core.WorkflowSpec {
+        num: 29u64,
+        id: "learning_progress",
+        name: "Learning Progress",
+        category: .GrowthRetention,
+        maturity: .Blueprint,
+        risk_family: .Standard,
+        summary: "Unlocks lessons and tools strictly after prior prerequisites pass.",
+        states: ["locked", "unlocked", "in_progress", "submitted", "passed", "retry", "mastered"],
+        initial_state: "locked",
+        terminal_states: ["mastered"],
+        roles: ["learner", "grader", "system"],
+        policy: bloodflows.core.WorkflowPolicy {
+            requires_explicit_approval: false,
+            on_timeout: .None,
+            max_retries: .Some(5i64),
+            allow_cycles: true,
+        },
+        transitions: [
+            simple_tr("locked", "unlock", "unlocked", ["system"], "Unlock lesson"),
+            simple_tr("unlocked", "start", "in_progress", ["learner"], "Start lesson"),
+            simple_tr("in_progress", "submit", "submitted", ["learner"], "Submit exercise"),
+            simple_tr("submitted", "pass", "passed", ["grader", "system"], "Pass exercise"),
+            bloodflows.core.WorkflowTransitionSpec {
+                from: "submitted",
+                action: "request_retry",
+                to: "retry",
+                allowed_roles: ["grader", "system"],
+                counts_as_retry: true,
+                label: "Retry exercise",
+            },
+            simple_tr("retry", "restart", "in_progress", ["learner"], "Try again"),
+            bloodflows.core.WorkflowTransitionSpec {
+                from: "passed",
+                action: "master",
+                to: "mastered",
+                allowed_roles: ["system", "learner"],
+                outbox: [ob("learning.mastered", .Notification)],
+                label: "Mark mastered",
+            },
+        ],
+    }
+}
+
+pub fn challenge_streak_workflow() -> bloodflows.core.WorkflowSpec {
+    bloodflows.core.WorkflowSpec {
+        num: 30u64,
+        id: "challenge_streak",
+        name: "Challenge & Streak",
+        category: .GrowthRetention,
+        maturity: .Proven,
+        risk_family: .Standard,
+        summary: "Runs verified habit challenges with grace days and deterministic streak expiration.",
+        states: ["enrolled", "active", "check_in", "verified", "milestone_hit", "grace_used", "completed", "broken"],
+        initial_state: "enrolled",
+        terminal_states: ["completed", "broken"],
+        roles: ["participant", "system"],
+        policy: bloodflows.core.WorkflowPolicy {
+            requires_explicit_approval: false,
+            on_timeout: .Expire,
+            max_retries: .Some(1i64),
+            allow_cycles: true,
+        },
+        transitions: [
+            simple_tr("enrolled", "activate", "active", ["participant", "system"], "Start challenge"),
+            simple_tr("enrolled", "abandon", "broken", ["participant"], "Leave challenge"),
+            simple_tr("active", "submit_check_in", "check_in", ["participant"], "Check in"),
+            bloodflows.core.WorkflowTransitionSpec {
+                from: "active",
+                action: "use_grace",
+                to: "grace_used",
+                allowed_roles: ["participant", "system"],
+                counts_as_retry: true,
+                label: "Use grace day",
+            },
+            clock_tr("active", "miss_day", "broken", ["system"], "Streak broken"),
+            simple_tr("check_in", "verify", "verified", ["system"], "Verify check-in"),
+            simple_tr("check_in", "reject_check_in", "active", ["system"], "Retry check-in"),
+            simple_tr("verified", "continue", "active", ["system"], "Next day"),
+            bloodflows.core.WorkflowTransitionSpec {
+                from: "verified",
+                action: "hit_milestone",
+                to: "milestone_hit",
+                allowed_roles: ["system"],
+                outbox: [ob("challenge.milestone", .Notification)],
+                label: "Hit milestone",
+            },
+            simple_tr("milestone_hit", "continue", "active", ["system"], "Continue challenge"),
+            bloodflows.core.WorkflowTransitionSpec {
+                from: "milestone_hit",
+                action: "complete",
+                to: "completed",
+                allowed_roles: ["system"],
+                outbox: [ob("challenge.completed", .Notification)],
+                label: "Complete challenge",
+            },
+            simple_tr("grace_used", "submit_check_in", "check_in", ["participant"], "Recover streak"),
+            clock_tr("grace_used", "miss_day", "broken", ["system"], "Streak broken"),
+        ],
+        deadlines: [
+            dl("active", 36i64 * HOUR_MS, "miss_day"),
+            dl("grace_used", 24i64 * HOUR_MS, "miss_day"),
+        ],
+    }
+}
+
+priv fn growth_workflows() -> Vec<bloodflows.core.WorkflowSpec> {
+    [
+        onboarding_workflow(),
+        recurring_task_workflow(),
+        waitlist_workflow(),
+        referral_workflow(),
+        learning_progress_workflow(),
+        challenge_streak_workflow(),
+    ]
+}
+
+priv fn growth_workflow_by_id(id: str) -> Option<bloodflows.core.WorkflowSpec> {
+    match id {
+        "onboarding" => .Some(onboarding_workflow()),
+        "recurring_task" => .Some(recurring_task_workflow()),
+        "waitlist" => .Some(waitlist_workflow()),
+        "referral" => .Some(referral_workflow()),
+        "learning_progress" => .Some(learning_progress_workflow()),
+        "challenge_streak" => .Some(challenge_streak_workflow()),
+        _ => .None,
+    }
+}
+
+priv fn growth_workflow_by_number(num: u64) -> Option<bloodflows.core.WorkflowSpec> {
+    match num {
+        25u64 => .Some(onboarding_workflow()),
+        26u64 => .Some(recurring_task_workflow()),
+        27u64 => .Some(waitlist_workflow()),
+        28u64 => .Some(referral_workflow()),
+        29u64 => .Some(learning_progress_workflow()),
+        30u64 => .Some(challenge_streak_workflow()),
+        _ => .None,
+    }
+}

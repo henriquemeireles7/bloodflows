@@ -1,0 +1,428 @@
+namespace bloodflows.core
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc JSON Serializers Into Caller Buffer
+// ---------------------------------------------------------------------------
+
+priv fn cat_str_of(v: u8) -> str {
+    if v == 0u8 { return "money_commerce" }
+    if v == 1u8 { return "decisions_delivery" }
+    if v == 2u8 { return "people_trust" }
+    if v == 3u8 { return "content_async" }
+    "growth_retention"
+}
+
+priv fn mat_str_of(v: u8) -> str {
+    if v == 0u8 { "proven" } else { "blueprint" }
+}
+
+priv fn risk_str_of(v: u8) -> str {
+    if v == 0u8 { return "money" }
+    if v == 1u8 { return "async" }
+    if v == 2u8 { return "public" }
+    if v == 3u8 { return "realtime" }
+    "standard"
+}
+
+priv fn timeout_str_of(v: u8) -> str {
+    if v == 1u8 { return "auto_approve" }
+    if v == 2u8 { return "expire" }
+    if v == 3u8 { return "pause" }
+    if v == 4u8 { return "escalate" }
+    if v == 5u8 { return "cancel" }
+    if v == 6u8 { return "release" }
+    "none"
+}
+
+priv fn channel_str_of(v: u8) -> str {
+    if v == 0u8 { return "email" }
+    if v == 1u8 { return "webhook" }
+    if v == 2u8 { return "notification" }
+    if v == 3u8 { return "ledger" }
+    if v == 4u8 { return "job" }
+    "internal"
+}
+
+priv fn outbox_status_str_of(v: u8) -> str {
+    if v == 1u8 { return "delivered" }
+    if v == 2u8 { return "dead_letter" }
+    "pending"
+}
+
+priv fn j_pool_str(mut out: [u8], pos: u64, catalog: [u8], str_off: u64) -> u64 {
+    let len = rd(catalog, str_off).to_u64()
+    json_write_escaped_range(mut out, pos, catalog, str_off + 1u64, len)
+}
+
+priv fn j_len_str(mut out: [u8], pos: u64, buf: [u8], off: u64, max_len: u64) -> u64 {
+    let raw = rd(buf, off).to_u64()
+    let len = if raw > max_len { max_len } else { raw }
+    json_write_escaped_range(mut out, pos, buf, off + 1u64, len)
+}
+
+priv fn j_kv_u64(mut out: [u8], pos: u64, key: str, v: u64) -> u64 {
+    let p = json_write_raw(mut out, pos, key)
+    json_write_u64(mut out, p, v)
+}
+
+priv fn j_kv_bool(mut out: [u8], pos: u64, key: str, v: bool) -> u64 {
+    let p = json_write_raw(mut out, pos, key)
+    json_write_bool(mut out, p, v)
+}
+
+priv fn j_kv_str_lit(mut out: [u8], pos: u64, key: str, v: str) -> u64 {
+    let p = json_write_raw(mut out, pos, key)
+    json_write_quoted_raw(mut out, p, v)
+}
+
+priv fn j_opt_u64(mut out: [u8], pos: u64, has: bool, v: u64) -> u64 {
+    if has { json_write_u64(mut out, pos, v) } else { json_write_raw(mut out, pos, "null") }
+}
+
+priv fn count_wf_deadlines(catalog: [u8], rec: u64) -> u64 {
+    let sc = rd(catalog, rec + 10u64).to_u32()
+    let dls = 0u64
+    for s in 0u32..sc {
+        if rd(catalog, rec_state_off(catalog, rec, s) + 2u64) != 255u8 {
+            dls = dls + 1u64
+        }
+    }
+    dls
+}
+
+priv fn write_wf_common_head_json(catalog: [u8], rec: u64, wf_idx: u32, mut out: [u8], pos: u64) -> u64 {
+    let p = j_kv_u64(mut out, pos, "{\"idx\":", wf_idx.to_u64())
+    p = j_kv_u64(mut out, p, ",\"num\":", rd(catalog, rec).to_u64())
+    p = json_write_raw(mut out, p, ",\"id\":")
+    p = j_pool_str(mut out, p, catalog, rec + rd16(catalog, rec + 18u64).to_u64())
+    p = json_write_raw(mut out, p, ",\"name\":")
+    p = j_pool_str(mut out, p, catalog, rec + rd16(catalog, rec + 20u64).to_u64())
+    p = j_kv_str_lit(mut out, p, ",\"category\":", cat_str_of(rd(catalog, rec + 1u64)))
+    p = j_kv_str_lit(mut out, p, ",\"maturity\":", mat_str_of(rd(catalog, rec + 2u64)))
+    j_kv_str_lit(mut out, p, ",\"risk_family\":", risk_str_of(rd(catalog, rec + 3u64)))
+}
+
+priv fn write_catalog_summary_entry(catalog: [u8], wf_idx: u32, mut out: [u8], pos: u64) -> u64 {
+    let rec = catalog_wf_off(catalog, wf_idx)
+    if rec == 0u64 {
+        return out.len + 1u64
+    }
+    let pf = rd16(catalog, rec + 5u64)
+    let p = write_wf_common_head_json(catalog, rec, wf_idx, mut out, pos)
+    p = j_kv_bool(mut out, p, ",\"money_gated\":", (pf & PF_MONEY_GATED) != 0u16)
+    p = j_kv_bool(mut out, p, ",\"requires_explicit_approval\":", (pf & PF_EXPLICIT_APPROVAL) != 0u16)
+    p = j_kv_bool(mut out, p, ",\"freeze_on_payment_hold\":", (pf & PF_FREEZE_ON_HOLD) != 0u16)
+    p = j_kv_bool(mut out, p, ",\"require_version_match\":", (pf & PF_REQUIRE_VERSION) != 0u16)
+    p = j_kv_bool(mut out, p, ",\"is_preset\":", (pf & PF_IS_PRESET) != 0u16)
+    p = json_write_raw(mut out, p, ",\"summary\":")
+    p = j_pool_str(mut out, p, catalog, rec + rd16(catalog, rec + 22u64).to_u64())
+    p = j_kv_u64(mut out, p, ",\"state_count\":", rd(catalog, rec + 10u64).to_u64())
+    p = j_kv_u64(mut out, p, ",\"transition_count\":", rd(catalog, rec + 13u64).to_u64())
+    p = j_kv_u64(mut out, p, ",\"deadline_count\":", count_wf_deadlines(catalog, rec))
+    json_write_byte(mut out, p, 125u8)
+}
+
+pub fn arena_catalog_summary_json(catalog: [u8], mut out: [u8]) -> u32 {
+    if !catalog_header_ok(catalog) || out.len == 0u64 {
+        return 0u32
+    }
+    let count = rd16(catalog, 4u64).to_u32()
+    let p = json_write_byte(mut out, 0u64, 91u8)
+    for i in 0u32..count {
+        if i > 0u32 {
+            p = json_write_byte(mut out, p, 44u8)
+        }
+        p = write_catalog_summary_entry(catalog, i, mut out, p)
+        if p > out.len {
+            return 0u32
+        }
+    }
+    p = json_write_byte(mut out, p, 93u8)
+    if p > out.len {
+        return 0u32
+    }
+    p.to_u32()
+}
+
+priv fn write_spec_policy_json(catalog: [u8], rec: u64, mut out: [u8], pos: u64) -> u64 {
+    let pf = rd16(catalog, rec + 5u64)
+    let mrev = rd(catalog, rec + 7u64)
+    let mret = rd(catalog, rec + 8u64)
+    let p = j_kv_bool(mut out, pos, ",\"policy\":{\"requires_explicit_approval\":", (pf & PF_EXPLICIT_APPROVAL) != 0u16)
+    p = j_kv_str_lit(mut out, p, ",\"on_timeout\":", timeout_str_of(rd(catalog, rec + 4u64)))
+    p = j_kv_bool(mut out, p, ",\"allow_self_approval\":", (pf & PF_ALLOW_SELF_APPROVAL) != 0u16)
+    p = j_kv_bool(mut out, p, ",\"require_second_person_appeal\":", (pf & PF_SECOND_PERSON_APPEAL) != 0u16)
+    p = j_kv_bool(mut out, p, ",\"freeze_on_payment_hold\":", (pf & PF_FREEZE_ON_HOLD) != 0u16)
+    p = j_kv_bool(mut out, p, ",\"money_gated\":", (pf & PF_MONEY_GATED) != 0u16)
+    p = json_write_raw(mut out, p, ",\"max_revisions\":")
+    p = j_opt_u64(mut out, p, mrev != 255u8, mrev.to_u64())
+    p = json_write_raw(mut out, p, ",\"max_retries\":")
+    p = j_opt_u64(mut out, p, mret != 255u8, mret.to_u64())
+    p = j_kv_bool(mut out, p, ",\"require_version_match\":", (pf & PF_REQUIRE_VERSION) != 0u16)
+    p = j_kv_bool(mut out, p, ",\"allow_cycles\":", (pf & PF_ALLOW_CYCLES) != 0u16)
+    p = j_kv_bool(mut out, p, ",\"require_single_use_token\":", (pf & PF_SINGLE_USE_TOKEN) != 0u16)
+    p = j_kv_bool(mut out, p, ",\"is_preset\":", (pf & PF_IS_PRESET) != 0u16)
+    json_write_byte(mut out, p, 125u8)
+}
+
+priv fn write_spec_states_json(catalog: [u8], rec: u64, mut out: [u8], pos: u64) -> u64 {
+    let sc = rd(catalog, rec + 10u64).to_u32()
+    let tmask = rd16(catalog, rec + 14u64)
+    let amask = rd16(catalog, rec + 16u64)
+    let p = json_write_raw(mut out, pos, ",\"states\":[")
+    for i in 0u32..sc {
+        if i > 0u32 { p = json_write_byte(mut out, p, 44u8) }
+        let soff = rec_state_off(catalog, rec, i)
+        let dl_tr = rd(catalog, soff + 2u64)
+        let bit = 1u16 << i.to_u16()
+        p = j_kv_u64(mut out, p, "{\"idx\":", i.to_u64())
+        p = json_write_raw(mut out, p, ",\"name\":")
+        p = j_pool_str(mut out, p, catalog, rec + rd16(catalog, soff).to_u64())
+        p = j_kv_bool(mut out, p, ",\"terminal\":", (tmask & bit) != 0u16)
+        p = j_kv_bool(mut out, p, ",\"approval_terminal\":", (amask & bit) != 0u16)
+        p = json_write_raw(mut out, p, ",\"deadline_after_ms\":")
+        p = j_opt_u64(mut out, p, dl_tr != 255u8, rd64(catalog, soff + 4u64))
+        p = json_write_raw(mut out, p, ",\"deadline_tr_idx\":")
+        p = j_opt_u64(mut out, p, dl_tr != 255u8, dl_tr.to_u64())
+        p = json_write_byte(mut out, p, 125u8)
+    }
+    json_write_byte(mut out, p, 93u8)
+}
+
+priv fn write_spec_transitions_json(catalog: [u8], rec: u64, mut out: [u8], pos: u64) -> u64 {
+    let tc = rd(catalog, rec + 13u64).to_u32()
+    let p = json_write_raw(mut out, pos, ",\"transitions\":[")
+    let toff = rec + rd16(catalog, rec + 30u64).to_u64()
+    for i in 0u32..tc {
+        if i > 0u32 { p = json_write_byte(mut out, p, 44u8) }
+        let aidx = rd(catalog, toff + 2u64).to_u32()
+        let tf = rd(catalog, toff + 4u64)
+        p = j_kv_u64(mut out, p, "{\"idx\":", i.to_u64())
+        p = j_kv_u64(mut out, p, ",\"from\":", rd(catalog, toff).to_u64())
+        p = j_kv_u64(mut out, p, ",\"to\":", rd(catalog, toff + 1u64).to_u64())
+        p = j_kv_u64(mut out, p, ",\"action_idx\":", aidx.to_u64())
+        p = json_write_raw(mut out, p, ",\"action\":")
+        p = j_pool_str(mut out, p, catalog, rec_action_str_off(catalog, rec, aidx))
+        p = json_write_raw(mut out, p, ",\"label\":")
+        p = j_pool_str(mut out, p, catalog, rec + rd16(catalog, toff + 6u64).to_u64())
+        p = j_kv_u64(mut out, p, ",\"allowed_roles_mask\":", rd(catalog, toff + 3u64).to_u64())
+        p = j_kv_bool(mut out, p, ",\"by_clock\":", (tf & TF_BY_CLOCK) != 0u8)
+        p = j_kv_bool(mut out, p, ",\"bumps_version\":", (tf & TF_BUMPS_VERSION) != 0u8)
+        p = j_kv_bool(mut out, p, ",\"counts_as_revision\":", (tf & TF_COUNTS_REVISION) != 0u8)
+        p = j_kv_bool(mut out, p, ",\"counts_as_retry\":", (tf & TF_COUNTS_RETRY) != 0u8)
+        p = j_kv_bool(mut out, p, ",\"allowed_while_held\":", (tf & TF_ALLOWED_WHILE_HELD) != 0u8)
+        p = j_kv_bool(mut out, p, ",\"requires_money_approval\":", (tf & TF_REQUIRES_MONEY) != 0u8)
+        p = j_kv_u64(mut out, p, ",\"forbid_same_actor_mask\":", rd32(catalog, toff + 12u64).to_u64())
+        if (tf & TF_HAS_OUTBOX) != 0u8 {
+            p = json_write_raw(mut out, p, ",\"outbox_topic\":")
+            p = j_pool_str(mut out, p, catalog, rec + rd16(catalog, toff + 8u64).to_u64())
+            p = j_kv_str_lit(mut out, p, ",\"outbox_channel\":", channel_str_of(rd(catalog, toff + 5u64)))
+            p = j_kv_bool(mut out, p, ",\"outbox_live\":", (tf & TF_OUTBOX_LIVE) != 0u8)
+        } else {
+            p = json_write_raw(mut out, p, ",\"outbox_topic\":null,\"outbox_channel\":null,\"outbox_live\":false")
+        }
+        p = json_write_byte(mut out, p, 125u8)
+        toff = toff + 16u64
+    }
+    json_write_byte(mut out, p, 93u8)
+}
+
+pub fn arena_workflow_spec_json(catalog: [u8], wf_idx: u32, mut out: [u8]) -> u32 {
+    let rec = catalog_wf_off(catalog, wf_idx)
+    if rec == 0u64 || out.len == 0u64 {
+        return 0u32
+    }
+    let p = write_wf_common_head_json(catalog, rec, wf_idx, mut out, 0u64)
+    p = json_write_raw(mut out, p, ",\"summary\":")
+    p = j_pool_str(mut out, p, catalog, rec + rd16(catalog, rec + 22u64).to_u64())
+    p = j_kv_u64(mut out, p, ",\"initial_state\":", rd(catalog, rec + 9u64).to_u64())
+    p = write_spec_policy_json(catalog, rec, mut out, p)
+    p = write_spec_states_json(catalog, rec, mut out, p)
+
+    let rc = rd(catalog, rec + 11u64).to_u32()
+    p = json_write_raw(mut out, p, ",\"roles\":[")
+    for i in 0u32..rc {
+        if i > 0u32 { p = json_write_byte(mut out, p, 44u8) }
+        p = j_pool_str(mut out, p, catalog, rec_role_str_off(catalog, rec, i))
+    }
+    p = json_write_byte(mut out, p, 93u8)
+
+    let ac = rd(catalog, rec + 12u64).to_u32()
+    p = json_write_raw(mut out, p, ",\"actions\":[")
+    for i in 0u32..ac {
+        if i > 0u32 { p = json_write_byte(mut out, p, 44u8) }
+        p = j_pool_str(mut out, p, catalog, rec_action_str_off(catalog, rec, i))
+    }
+    p = json_write_byte(mut out, p, 93u8)
+    p = write_spec_transitions_json(catalog, rec, mut out, p)
+    p = json_write_byte(mut out, p, 125u8)
+    if p > out.len {
+        return 0u32
+    }
+    p.to_u32()
+}
+
+priv fn count_actors_used(arena: [u8]) -> u64 {
+    let used = 0u64
+    for i in 0u64..ACTORS_CAP {
+        if rd(arena, ACTORS_OFF + i * ACTORS_STRIDE) > 0u8 {
+            used = used + 1u64
+        }
+    }
+    used
+}
+
+priv fn write_event_action_name(catalog: [u8], rec: u64, mut out: [u8], pos: u64, act_idx: u8) -> u64 {
+    if act_idx == ACTION_CREATE {
+        return json_write_raw(mut out, pos, "\"__create__\"")
+    }
+    if act_idx == ACTION_HOLD {
+        return json_write_raw(mut out, pos, "\"__hold__\"")
+    }
+    if act_idx == ACTION_RELEASE_HOLD {
+        return json_write_raw(mut out, pos, "\"__release_hold__\"")
+    }
+    let ac = rd(catalog, rec + 12u64)
+    if rec != 0u64 && act_idx < ac {
+        return j_pool_str(mut out, pos, catalog, rec_action_str_off(catalog, rec, act_idx.to_u32()))
+    }
+    json_write_raw(mut out, pos, "\"unknown\"")
+}
+
+priv fn write_snapshot_events_json(catalog: [u8], rec: u64, arena: [u8], mut out: [u8], pos: u64) -> u64 {
+    let cnt = rd32(arena, HDR_EVENT_COUNT)
+    let lim = if cnt > EVENTS_CAP.to_u32() { EVENTS_CAP.to_u32() } else { cnt }
+    let p = json_write_raw(mut out, pos, ",\"events\":[")
+    for i in 0u32..lim {
+        if i > 0u32 { p = json_write_byte(mut out, p, 44u8) }
+        let base = EVENTS_OFF + i.to_u64() * EVENTS_STRIDE
+        let fs = rd(arena, base + 12u64)
+        let ts = rd(arena, base + 13u64)
+        let ai = rd(arena, base + 14u64)
+        let ef = rd(arena, base + 15u64)
+        p = j_kv_u64(mut out, p, "{\"seq\":", rd32(arena, base).to_u64())
+        p = j_kv_u64(mut out, p, ",\"rev\":", rd32(arena, base + 4u64).to_u64())
+        p = j_kv_u64(mut out, p, ",\"version\":", rd32(arena, base + 8u64).to_u64())
+        p = json_write_raw(mut out, p, ",\"from_state\":")
+        p = j_opt_u64(mut out, p, fs != 255u8, fs.to_u64())
+        p = j_kv_u64(mut out, p, ",\"to_state\":", ts.to_u64())
+        p = j_kv_u64(mut out, p, ",\"action_idx\":", ai.to_u64())
+        p = json_write_raw(mut out, p, ",\"action\":")
+        p = write_event_action_name(catalog, rec, mut out, p, ai)
+        p = j_kv_u64(mut out, p, ",\"role_idx\":", (ef >> 2u8).to_u64())
+        p = j_kv_bool(mut out, p, ",\"by_clock\":", (ef & 1u8) != 0u8)
+        p = j_kv_bool(mut out, p, ",\"money_approved\":", (ef & 2u8) != 0u8)
+        p = j_kv_u64(mut out, p, ",\"at_ms\":", rd64(arena, base + 16u64))
+        p = json_write_raw(mut out, p, ",\"actor_id\":")
+        p = j_len_str(mut out, p, arena, base + 24u64, 31u64)
+        p = json_write_raw(mut out, p, ",\"idem_key\":")
+        p = j_len_str(mut out, p, arena, base + 56u64, 31u64)
+        p = json_write_raw(mut out, p, ",\"note\":")
+        p = j_len_str(mut out, p, arena, base + 88u64, 39u64)
+        p = json_write_byte(mut out, p, 125u8)
+        if p > out.len {
+            return p
+        }
+    }
+    json_write_byte(mut out, p, 93u8)
+}
+
+priv fn write_snapshot_outbox_json(arena: [u8], mut out: [u8], pos: u64) -> u64 {
+    let cnt = rd32(arena, HDR_OUTBOX_COUNT)
+    let lim = if cnt > OUTBOX_CAP.to_u32() { OUTBOX_CAP.to_u32() } else { cnt }
+    let p = json_write_raw(mut out, pos, ",\"outbox\":[")
+    for i in 0u32..lim {
+        if i > 0u32 { p = json_write_byte(mut out, p, 44u8) }
+        let base = OUTBOX_OFF + i.to_u64() * OUTBOX_STRIDE
+        let of = rd(arena, base + 6u64)
+        p = j_kv_u64(mut out, p, "{\"slot\":", i.to_u64())
+        p = j_kv_u64(mut out, p, ",\"event_seq\":", rd32(arena, base).to_u64())
+        p = j_kv_str_lit(mut out, p, ",\"channel\":", channel_str_of(rd(arena, base + 4u64)))
+        p = j_kv_str_lit(mut out, p, ",\"status\":", outbox_status_str_of(rd(arena, base + 5u64)))
+        p = j_kv_bool(mut out, p, ",\"is_test_mode\":", (of & 1u8) != 0u8)
+        p = j_kv_bool(mut out, p, ",\"live\":", (of & 2u8) != 0u8)
+        p = j_kv_u64(mut out, p, ",\"attempts\":", rd(arena, base + 7u64).to_u64())
+        p = j_kv_u64(mut out, p, ",\"max_attempts\":", 5u64)
+        p = j_kv_u64(mut out, p, ",\"created_at_ms\":", rd64(arena, base + 8u64))
+        p = j_kv_u64(mut out, p, ",\"next_attempt_at_ms\":", rd64(arena, base + 16u64))
+        p = json_write_raw(mut out, p, ",\"topic\":")
+        p = j_len_str(mut out, p, arena, base + 24u64, 63u64)
+        p = json_write_raw(mut out, p, ",\"last_error\":")
+        p = j_len_str(mut out, p, arena, base + 88u64, 39u64)
+        p = json_write_byte(mut out, p, 125u8)
+        if p > out.len {
+            return p
+        }
+    }
+    json_write_byte(mut out, p, 93u8)
+}
+
+priv fn write_snapshot_meta_sections(arena: [u8], mut out: [u8], pos: u64) -> u64 {
+    let f = rd32(arena, HDR_FLAGS)
+    let p = j_kv_bool(mut out, pos, ",\"formal\":{\"ok\":", (f & FLAG_FORMAL_OK) != 0u32)
+    p = j_kv_u64(mut out, p, ",\"explored_configs\":", rd32(arena, HDR_FORMAL_EXPLORED_CONFIGS).to_u64())
+    p = j_kv_u64(mut out, p, ",\"explored_transitions\":", rd32(arena, HDR_FORMAL_EXPLORED_TRANSITIONS).to_u64())
+    p = j_kv_u64(mut out, p, ",\"reachable_mask\":", rd32(arena, HDR_FORMAL_REACHABLE_MASK).to_u64())
+    p = j_kv_u64(mut out, p, ",\"passed_mask\":", rd32(arena, HDR_FORMAL_PASSED_MASK).to_u64())
+    p = j_kv_u64(mut out, p, "},\"arena\":{\"total_bytes\":", ARENA_SIZE)
+    p = j_kv_u64(mut out, p, ",\"header_bytes\":", 128u64)
+    p = j_kv_u64(mut out, p, ",\"identity_bytes\":", 256u64)
+    p = j_kv_u64(mut out, p, ",\"actors_used\":", count_actors_used(arena))
+    p = j_kv_u64(mut out, p, ",\"actors_cap\":", ACTORS_CAP)
+    p = j_kv_u64(mut out, p, ",\"idem_used\":", rd32(arena, HDR_IDEM_COUNT).to_u64())
+    p = j_kv_u64(mut out, p, ",\"idem_cap\":", IDEM_CAP)
+    p = j_kv_u64(mut out, p, ",\"events_used\":", rd32(arena, HDR_EVENT_COUNT).to_u64())
+    p = j_kv_u64(mut out, p, ",\"events_cap\":", EVENTS_CAP)
+    p = j_kv_u64(mut out, p, ",\"outbox_used\":", rd32(arena, HDR_OUTBOX_COUNT).to_u64())
+    p = j_kv_u64(mut out, p, ",\"outbox_cap\":", OUTBOX_CAP)
+    p = j_kv_u64(mut out, p, ",\"bfs_bytes\":", BFS_BYTES)
+    p = j_kv_u64(mut out, p, ",\"err_bytes\":", ERR_BUF_BYTES)
+    json_write_byte(mut out, p, 125u8)
+}
+
+pub fn arena_snapshot_json(catalog: [u8], arena: [u8], mut out: [u8]) -> u32 {
+    if arena.len < ARENA_SIZE || out.len == 0u64 {
+        return 0u32
+    }
+    let wf_idx = rd32(arena, HDR_WF_IDX)
+    let rec = catalog_wf_off(catalog, wf_idx)
+    let f = rd32(arena, HDR_FLAGS)
+    let p = j_kv_u64(mut out, 0u64, "{\"wf_idx\":", wf_idx.to_u64())
+    p = json_write_raw(mut out, p, ",\"project_id\":")
+    p = j_len_str(mut out, p, arena, ID_PROJECT_OFF, 63u64)
+    p = json_write_raw(mut out, p, ",\"instance_id\":")
+    p = j_len_str(mut out, p, arena, ID_INSTANCE_OFF, 63u64)
+    p = j_kv_u64(mut out, p, ",\"state_idx\":", rd32(arena, HDR_STATE_IDX).to_u64())
+    p = j_kv_u64(mut out, p, ",\"rev\":", rd32(arena, HDR_REV).to_u64())
+    p = j_kv_u64(mut out, p, ",\"version\":", rd32(arena, HDR_VERSION).to_u64())
+    p = j_kv_u64(mut out, p, ",\"revisions_used\":", rd32(arena, HDR_REVISIONS_USED).to_u64())
+    p = j_kv_u64(mut out, p, ",\"retries_used\":", rd32(arena, HDR_RETRIES_USED).to_u64())
+    p = j_kv_bool(mut out, p, ",\"is_test_mode\":", (f & FLAG_TEST_MODE) != 0u32)
+    p = j_kv_bool(mut out, p, ",\"is_held\":", (f & FLAG_HELD) != 0u32)
+    p = j_kv_bool(mut out, p, ",\"is_terminal\":", (f & FLAG_TERMINAL) != 0u32)
+    p = j_kv_bool(mut out, p, ",\"is_approval_terminal\":", (f & FLAG_APPROVAL_TERMINAL) != 0u32)
+    p = j_kv_bool(mut out, p, ",\"last_replayed\":", (f & FLAG_LAST_REPLAYED) != 0u32)
+    p = j_kv_u64(mut out, p, ",\"now_ms\":", rd64(arena, HDR_NOW_MS))
+    p = j_kv_u64(mut out, p, ",\"created_at_ms\":", rd64(arena, HDR_CREATED_AT_MS))
+    p = j_kv_u64(mut out, p, ",\"updated_at_ms\":", rd64(arena, HDR_UPDATED_AT_MS))
+    p = json_write_raw(mut out, p, ",\"due_at_ms\":")
+    p = j_opt_u64(mut out, p, (f & FLAG_HAS_DUE_AT) != 0u32, rd64(arena, HDR_DUE_AT_MS))
+    p = json_write_raw(mut out, p, ",\"held_at_ms\":")
+    p = j_opt_u64(mut out, p, (f & FLAG_HAS_HELD_AT) != 0u32, rd64(arena, HDR_HELD_AT_MS))
+    p = json_write_raw(mut out, p, ",\"hold_reason\":")
+    p = j_len_str(mut out, p, arena, ID_HOLD_REASON_OFF, 127u64)
+    p = j_kv_u64(mut out, p, ",\"last_error_code\":", rd32(arena, HDR_LAST_ERROR_CODE).to_u64())
+    p = j_kv_u64(mut out, p, ",\"last_http_status\":", rd32(arena, HDR_LAST_HTTP_STATUS).to_u64())
+    p = j_kv_u64(mut out, p, ",\"last_settled_count\":", rd32(arena, HDR_LAST_SETTLED_COUNT).to_u64())
+    p = j_kv_u64(mut out, p, ",\"step_count\":", rd32(arena, HDR_STEP_COUNT).to_u64())
+    p = j_kv_u64(mut out, p, ",\"alloc_count\":", rd32(arena, HDR_ALLOC_COUNT).to_u64())
+    p = j_kv_u64(mut out, p, ",\"checksum\":", arena_checksum(arena).to_u64())
+    p = write_snapshot_meta_sections(arena, mut out, p)
+    p = write_snapshot_events_json(catalog, rec, arena, mut out, p)
+    p = write_snapshot_outbox_json(arena, mut out, p)
+    p = json_write_byte(mut out, p, 125u8)
+    if p > out.len {
+        return 0u32
+    }
+    p.to_u32()
+}

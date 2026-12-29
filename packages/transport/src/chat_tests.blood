@@ -1,0 +1,63 @@
+namespace bloodflows.transport
+
+priv fn signed_click(ctx: ApprovalContext, actor: str, version: i64, target: str) -> bloodkit.http.HttpRequest fails { bloodflows.core.WorkflowError } {
+    let token = bloodflows.core.sign_waitpoint(bloodflows.core.WaitpointToken {
+        project_id:"acme",handle:"refund-1",action:"approve",actor_id:actor.clone(),actor_role:"founder",
+        expected_version:version,expires_at:5000i64,require_human_confirm:true,
+    },ctx.waitpoint_secret)?
+    let body = "payload={\"response_url\":\"$target\",\"type\":\"block_actions\",\"user\":{\"id\":\"$actor\"},\"team\":{\"id\":\"T1\"},\"actions\":[{\"action_id\":\"bf_approve\",\"value\":\"$token\"}]}"
+    let key: [u8] = ctx.slack_secret
+    let message = "v0:1:$body"
+    let bytes: [u8] = message
+    let sig = std.enc.hex_32(std.crypto.hmac_sha256(key,bytes))
+    bloodkit.http.HttpRequest {
+        method:"POST",body,headers:[
+            bloodkit.http.HttpHeader { name:"X-Slack-Request-Timestamp",value:"1" },
+            bloodkit.http.HttpHeader { name:"X-Slack-Signature",value:"v0=$sig" },
+        ],
+    }
+}
+
+test "signed refund review and stream resume on a temporary WAL" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("review")?
+        let path = std.path.join(dir.path(),"review.db")
+        defer std.test.TempDir.close_quiet(move dir)
+        let .Ok(c) = try bloodflows.core.compile_workflow(bloodflows.blueprints.refund_workflow()) else { assert false; return }
+        let .Ok(s) = move try bloodflows.adapters.SqliteWorkflowStore.open_wal(path) else { assert false; return }
+        defer bloodflows.adapters.SqliteWorkflowStore.close(move s)
+        assert (try bloodflows.adapters.install_workflow_bridge(mut s)) is .Ok(_)
+        let req = bloodflows.core.CreateInstanceRequest { project_id:"acme",id:"r1",actor_id:"alice",actor_role:"customer",now_ms:1000i64,idempotency_key:"init",is_test_mode:true }
+        assert (try bloodflows.adapters.sqlite_create_workflow_instance(c,mut s,req)) is .Ok(_)
+        let check = bloodflows.core.TransitionRequest { project_id:"acme",instance_id:"r1",actor_id:"worker",actor_role:"system",now_ms:1100i64,idempotency_key:"check",expected_rev:1i64,action:"check_eligibility" }
+        assert (try bloodflows.adapters.sqlite_transition_workflow(c,mut s,check)) is .Ok(_)
+        let reg = bloodflows.adapters.WaitRegistration { project_id:"acme",instance_id:"r1",handle:"refund-1",now_ms:1200i64,
+            spec:bloodflows.core.AwakeableSpec { name:"review",on_resolve_action:"approve" } }
+        let .Ok(w) = try bloodflows.adapters.sqlite_open_awakeable(c,mut s,reg) else { assert false; return }
+        let ctx = ApprovalContext { project_id:"acme",team_id:"T1",slack_secret:"local-signature-test-only-not-a-secret",waitpoint_secret:"local-waitpoint-test-only-not-a-secret" }
+        let .Ok(alice) = try signed_click(ctx,"alice",w.version,"https://hooks.slack.com/actions/test") else { assert false; return }
+        let .Ok(bob) = try signed_click(ctx,"bob",w.version,"https://hooks.slack.com/actions/test") else { assert false; return }
+        let .Ok(bad) = try signed_click(ctx,"bob",w.version,"https://hooks.slack.com.example.org/actions/1") else { assert false; return }
+        assert (try prepare_chat_approval(bad,ctx,1300i64)) is .Err(_)
+        let .Ok(ack) = try prepare_chat_approval(bob,ctx,1300i64) else { assert false; return }
+        assert ack.immediate_ack.status == 200u16
+        let .Ok(stream) = try subscribe_workflow("acme","r1","2") else { assert false; return }
+        let .Ok(empty) = try stream.drain(mut s) else { assert false; return }
+        assert empty.is_empty()
+        let denied = process_chat_approval_callback(c,mut s,alice,ctx,1300i64)
+        assert denied.status == 200u16
+        assert denied.body.contains("separation_of_duties")
+        let accepted = process_chat_approval_callback(c,mut s,bob,ctx,1400i64)
+        assert accepted.body.contains("approved")
+        assert process_chat_approval_callback(c,mut s,bob,ctx,1500i64).body.is_empty()
+        let .Ok(page) = try workflow_event_stream(mut s,"acme","r1","2") else { assert false; return }
+        let .Ok(chunk) = try stream.drain(mut s) else { assert false; return }
+        assert chunk.contains("approved")
+        assert page.body.contains(chunk)
+        assert page.body.contains("approved")
+        assert !page.body.contains("check_eligibility")
+        assert !page.body.contains("alice")
+        bob.body.push(" ")
+        assert process_chat_approval_callback(c,mut s,bob,ctx,1600i64).status == 401u16
+    }
+}

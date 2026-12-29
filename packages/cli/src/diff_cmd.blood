@@ -1,0 +1,272 @@
+namespace bloodflows.cli
+
+@derive(std.Json)
+struct FileBaseline {
+    file: str,
+    sha256: str,
+}
+
+@derive(std.Json)
+struct FlowConfig {
+    schema: str,
+    version: str,
+    out_dir: str,
+    r#namespace: str,
+    installed: Vec<str>,
+    typed: Vec<str> = [],
+    baselines: Vec<FileBaseline> = [],
+}
+
+@derive(std.Json)
+priv struct TeamItem {
+    id: str,
+    source: str,
+}
+
+@derive(std.Json)
+priv struct TeamRegistry {
+    schema: str,
+    workflows: Vec<TeamItem>,
+}
+
+priv struct PlanFlags {
+    dir: str = "./src/flows",
+    ns: str = "",
+    registry: str = "",
+    force: bool = false,
+    check: bool = false,
+    apply: bool = false,
+    ids: Vec<str> = [],
+}
+
+priv struct Candidate {
+    file: str,
+    source: str,
+}
+
+fn is_project_command(cmd: str) -> bool {
+    match cmd {
+        "init" | "add" | "codegen" | "diff" | "upgrade" => true,
+        _ => false,
+    }
+}
+
+priv fn validate_flags(cmd: str, f: PlanFlags) -> Result<(), str> {
+    if cmd == "upgrade" {
+        if f.apply == f.check { return .Err("Choose exactly one of --check or --apply") }
+    } else if f.apply || f.check {
+        return .Err("--apply and --check require upgrade")
+    }
+    if (cmd == "add" || cmd == "codegen") && f.ids.is_empty() {
+        return .Err("Expected one or more blueprint IDs")
+    }
+    if cmd == "init" && !f.ids.is_empty() { return .Err("init takes no IDs") }
+    if cmd == "codegen" && !f.registry.is_empty() { return .Err("Typed bindings require built-in blueprints") }
+    .Ok(())
+}
+
+priv fn parse_plan(cmd: str, args: [str]) -> Result<PlanFlags, str> {
+    let f = PlanFlags {}
+    let i = 0u64
+    while i < args.len {
+        let a = args[i]
+        i += 1u64
+        match a {
+            "--out" | "--namespace" | "--registry" => {
+                if i == args.len || args[i].is_empty() { return .Err("Missing value for $a") }
+                match a {
+                    "--out" => f.dir = args[i].clone(),
+                    "--namespace" => f.ns = args[i].clone(),
+                    _ => f.registry = args[i].clone(),
+                }
+                i += 1u64
+            },
+            "--force" => f.force = true,
+            "--check" => f.check = true,
+            "--apply" => f.apply = true,
+            _ => {
+                if a.starts_with("-") { return .Err("Unknown option $a") }
+                f.ids.push(a.clone())
+            },
+        }
+    }
+    validate_flags(cmd, f)?
+    .Ok(move f)
+}
+
+priv fn config_for(f: PlanFlags, path: str, required: bool) -> Result<FlowConfig, str> needs { std.sys.Fs } {
+    if !regular_or_missing(path)? {
+        if required { return .Err("No bloodflows.json found in ${f.dir}") }
+        let ns = if f.ns.is_empty() { "flows" } else { f.ns.clone() }
+        return .Ok(FlowConfig { schema: "bloodflows.config.v2", version: "0.1.0", out_dir: f.dir.clone(), r#namespace: ns, installed: [] })
+    }
+    let input: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(txt) = input else { return .Err("Cannot read $path") }
+    let .Ok(cfg) = try std.json.decode<FlowConfig>(txt) else { return .Err("Malformed bloodflows.json") }
+    if cfg.schema != "bloodflows.config.v2" && cfg.schema != "bloodflows.config.v1" {
+        return .Err("Unsupported config schema")
+    }
+    if !f.ns.is_empty() && f.ns != cfg.r#namespace { return .Err("Namespace differs from bloodflows.json") }
+    cfg.schema = "bloodflows.config.v2"
+    cfg.out_dir = f.dir.clone()
+    .Ok(move cfg)
+}
+
+priv fn read_overlay(path: str, ns: str) -> Result<Map<str, str>, str> needs { std.sys.Fs } {
+    let sources: Map<str, str> = Map.new()
+    if path.is_empty() { return .Ok(move sources) }
+    if !regular_or_missing(path)? { return .Err("Missing registry") }
+    let input: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(txt) = input else { return .Err("Cannot read registry $path") }
+    let .Ok(reg) = try std.json.decode<TeamRegistry>(txt) else { return .Err("Malformed team registry") }
+    if reg.schema != "bloodflows.overlay.v1" { return .Err("Expected bloodflows.overlay.v1") }
+    for item in reg.workflows {
+        if !is_valid_namespace(item.id) || item.id.contains(".") || item.id == "flow_runtime" || item.id.ends_with("_typed") {
+            return .Err("Unsafe registry id")
+        }
+        if sources.contains(item.id) { return .Err("Duplicate registry id") }
+        if !item.source.contains("namespace $ns\n") || !item.source.contains("pub fn ${item.id}_spec()") {
+            return .Err("Registry file does not match the namespace and ID")
+        }
+        sources.insert(item.id.clone(), item.source.clone())
+    }
+    .Ok(move sources)
+}
+
+priv fn desired_files(cmd: str, f: PlanFlags, mut cfg: FlowConfig) -> Result<Vec<Candidate>, str> needs { std.sys.Fs } {
+    let ns = cfg.r#namespace.clone()
+    if !is_valid_namespace(ns) { return .Err("Invalid namespace") }
+    let overlay = read_overlay(f.registry, ns)?
+    let items: Vec<Candidate> = []
+    let all = f.ids.is_empty() || f.ids.contains("all")
+    if all || cmd == "add" || cmd == "codegen" {
+        items.push(Candidate { file: "flow_runtime.blood", source: render_flow_runtime(ns) })
+    }
+    let inspect = cmd == "upgrade" || cmd == "diff"
+    let ids = if inspect && all { cfg.installed.clone() } else { f.ids.clone() }
+    let builtins: Vec<str> = []
+    for id in ids {
+        if inspect && !cfg.installed.contains(id) { return .Err("Workflow $id is not installed") }
+        if overlay.lookup(id) is .Some(source) {
+            if cfg.typed.contains(id) { return .Err("Cannot replace typed workflow $id with an untyped overlay") }
+            items.push(Candidate { file: "$id.blood", source: source.clone() })
+            if !cfg.installed.contains(id) { cfg.installed.push(id.clone()) }
+        } else {
+            builtins.push(id.clone())
+        }
+    }
+    append_builtin_files(mut items, mut cfg, ns, builtins.view_of(), cmd == "codegen")?
+    .Ok(move items)
+}
+
+priv fn append_builtin_files(mut items: Vec<Candidate>, mut cfg: FlowConfig, ns: str, ids: [str], typed: bool) -> Result<(), str> {
+    let entries = resolve_requested_entries(ids)?
+    for entry in entries {
+        let id = entry.canonical_id
+        if !cfg.installed.contains(id) { cfg.installed.push(id.clone()) }
+        if typed && !cfg.typed.contains(id) { cfg.typed.push(id.clone()) }
+        items.push(Candidate { file: "${entry.mode_b_stem}.blood", source: render_workflow_file(ns, entry) })
+        if cfg.typed.contains(id) {
+            items.push(Candidate { file: "${entry.mode_b_stem}_typed.blood", source: render_bindings(ns, entry) })
+        }
+    }
+    .Ok(())
+}
+
+priv fn digest(data: str) -> str {
+    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(data)))
+}
+
+priv fn known(cfg: FlowConfig, file: str, data: str) -> bool {
+    for base in cfg.baselines {
+        if base.file == file { return base.sha256 == digest(data) }
+    }
+    false
+}
+
+priv fn track(mut cfg: FlowConfig, item: Candidate) {
+    for i in 0u64..cfg.baselines.len() {
+        if cfg.baselines[i].file == item.file {
+            cfg.baselines[i].sha256 = digest(item.source)
+            return
+        }
+    }
+    cfg.baselines.push(FileBaseline { file: item.file.clone(), sha256: digest(item.source) })
+}
+
+priv fn persist_config(path: str, mut cfg: FlowConfig) -> Result<(), str> needs { std.sys.Fs } {
+    cfg.installed.sort_by { (a: str, b: str) -> Ordering => std.text.cmp(a, b) }
+    cfg.typed.sort_by { (a: str, b: str) -> Ordering => std.text.cmp(a, b) }
+    cfg.baselines.sort_by { (a: FileBaseline, b: FileBaseline) -> Ordering => std.text.cmp(a.file, b.file) }
+    let .Ok(txt) = try std.json.format_pretty(std.json.encode(cfg)) else { return .Err("Invalid config") }
+    write_text_file(path, "$txt\n")
+}
+
+priv fn inspect_candidate(item: Candidate, cfg: FlowConfig, f: PlanFlags, cmd: str, mut out: str) -> Result<bool, str> needs { std.sys.Fs } {
+    let path = std.path.join(f.dir, item.file)
+    if !regular_or_missing(path)? {
+        if cmd == "diff" { out.push(unified_diff(item.file, "", item.source)) }
+        if cmd == "upgrade" && !f.force { return .Err("Missing $path, restore with --force") }
+        return .Ok(true)
+    }
+    let input: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(local) = input else { return .Err("Cannot read $path") }
+    if local == item.source { return .Ok(false) }
+    if cmd == "diff" {
+        out.push(unified_diff(item.file, local, item.source))
+        return .Ok(false)
+    }
+    if cmd == "upgrade" {
+        if !f.force && !known(cfg, item.file, local) { return .Err("Local changes in $path, refusing overwrite. Review diff first.") }
+        out.push("update  $path\n")
+        return .Ok(true)
+    }
+    if !f.force { out.push("exists  $path (pass --force to overwrite)\n") }
+    .Ok(f.force)
+}
+
+priv fn execute_plan(cmd: str, f: PlanFlags) -> Result<str, str> needs { std.sys.Fs } {
+    if (try std.sys.Fs.lstat(f.dir)) is .Ok(meta) {
+        if meta.kind is .Symlink { return .Err("Refusing symbolic link output directory") }
+    }
+    let cfg_path = std.path.join(f.dir, "bloodflows.json")
+    let cfg = config_for(f, cfg_path, cmd == "diff" || cmd == "upgrade")?
+    let files = desired_files(cmd, f, mut cfg)?
+    let write: Vec<bool> = []
+    let seen: Set<str> = Set.new()
+    let out = ""
+    // Preflight every target before the first write.
+    for item in files {
+        if seen.contains(item.file) { return .Err("Duplicate target ${item.file}") }
+        seen.insert(item.file.clone())
+        write.push(inspect_candidate(item, cfg, f, cmd, mut out)?)
+    }
+    if cmd == "diff" || f.check { return .Ok(move out) }
+    if (try std.sys.Fs.make_dir_all(f.dir)) is .Err(_) { return .Err("Cannot create output directory") }
+    for i in 0u64..files.len() {
+        let path = std.path.join(f.dir, files[i].file)
+        if !write[i] {
+            // A matching v1 file can safely acquire a baseline. A retained,
+            // locally edited file must never be treated as clean.
+            let current: Option<str> = try std.sys.Fs.read_text(path)
+            if current is .Some(data) && data == files[i].source { track(mut cfg, files[i]) }
+            continue
+        }
+        write_text_file(path, files[i].source)?
+        track(mut cfg, files[i])
+        out.push("wrote   $path\n")
+    }
+    persist_config(cfg_path, mut cfg)?
+    out.push("updated $cfg_path (${cfg.installed.len()} installed)\n")
+    .Ok(move out)
+}
+
+fn project_command(cmd: str, args: [str]) -> CliOutput needs { std.sys.Fs } {
+    let .Ok(f) = parse_plan(cmd, args) else {
+        return err_out("Invalid $cmd arguments. See bloodflows --help.\n")
+    }
+    match execute_plan(cmd, f) {
+        .Ok(out) => ok_out(out),
+        .Err(msg) => err_out("$msg\n"),
+    }
+}

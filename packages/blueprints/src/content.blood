@@ -1,0 +1,387 @@
+namespace bloodflows.blueprints
+
+pub fn ai_generation_job_workflow() -> bloodflows.core.WorkflowSpec {
+    bloodflows.core.WorkflowSpec {
+        num: 19u64,
+        id: "ai_generation_job",
+        name: "AI Generation Job",
+        category: .ContentAsync,
+        maturity: .Proven,
+        risk_family: .Async,
+        summary: "Checks budget and reserves credits before model calls and auto-refunds on terminal failure.",
+        states: ["budget_checked", "queued", "running", "retrying", "ready", "delivered", "failed", "credits_refunded"],
+        initial_state: "budget_checked",
+        terminal_states: ["delivered", "credits_refunded"],
+        roles: ["user", "worker", "system"],
+        policy: bloodflows.core.WorkflowPolicy {
+            requires_explicit_approval: false,
+            on_timeout: .Expire,
+            max_retries: .Some(2i64),
+        },
+        transitions: [
+            bloodflows.core.WorkflowTransitionSpec {
+                from: "budget_checked",
+                action: "enqueue",
+                to: "queued",
+                allowed_roles: ["system"],
+                outbox: [ob_live("ai_job.reserve_credits", .Ledger)],
+                label: "Reserve and enqueue",
+            },
+            simple_tr("budget_checked", "reject_budget", "credits_refunded", ["system"], "Reject over budget"),
+            simple_tr("queued", "start", "running", ["worker"], "Start generation"),
+            clock_tr("queued", "timeout", "failed", ["system"], "Queue timeout"),
+            simple_tr("running", "succeed", "ready", ["worker"], "Mark ready"),
+            bloodflows.core.WorkflowTransitionSpec {
+                from: "running",
+                action: "retry",
+                to: "retrying",
+                allowed_roles: ["worker", "system"],
+                counts_as_retry: true,
+                label: "Retry generation",
+            },
+            clock_tr("running", "fail", "failed", ["worker", "system"], "Fail job"),
+            simple_tr("retrying", "start", "running", ["worker"], "Resume attempt"),
+            clock_tr("retrying", "fail", "failed", ["worker", "system"], "Abort retries"),
+            bloodflows.core.WorkflowTransitionSpec {
+                from: "ready",
+                action: "deliver",
+                to: "delivered",
+                allowed_roles: ["system", "user"],
+                outbox: [ob_live("ai_job.charge_hold", .Ledger)],
+                label: "Deliver asset",
+            },
+            bloodflows.core.WorkflowTransitionSpec {
+                from: "failed",
+                action: "refund_credits",
+                to: "credits_refunded",
+                allowed_roles: ["system"],
+                outbox: [ob_live("ai_job.refund_hold", .Ledger)],
+                label: "Refund reserved credits",
+            },
+        ],
+        deadlines: [
+            dl("queued", 15i64 * MINUTE_MS, "timeout"),
+            dl("running", 10i64 * MINUTE_MS, "fail"),
+            dl("retrying", 15i64 * MINUTE_MS, "fail"),
+        ],
+    }
+}
+
+pub fn file_processing_workflow() -> bloodflows.core.WorkflowSpec {
+    bloodflows.core.WorkflowSpec {
+        num: 20u64,
+        id: "file_processing",
+        name: "File Processing",
+        category: .ContentAsync,
+        maturity: .Proven,
+        risk_family: .Async,
+        summary: "Manages signed uploads, validation, media transforms, quarantine, and orphan cleanup.",
+        states: ["upload_signed", "uploaded", "validated", "transforming", "ready", "quarantined", "expired"],
+        initial_state: "upload_signed",
+        terminal_states: ["ready", "quarantined", "expired"],
+        roles: ["uploader", "worker", "system"],
+        policy: bloodflows.core.WorkflowPolicy {
+            requires_explicit_approval: false,
+            on_timeout: .Expire,
+        },
+        transitions: [
+            simple_tr("upload_signed", "mark_uploaded", "uploaded", ["uploader", "system"], "Complete upload"),
+            bloodflows.core.WorkflowTransitionSpec {
+                from: "upload_signed",
+                action: "expire_orphan",
+                to: "expired",
+                allowed_roles: ["system"],
+                by_clock: true,
+                outbox: [ob("storage.cleanup_orphan", .Job)],
+                label: "Expire abandoned upload",
+            },
+            simple_tr("uploaded", "validate", "validated", ["worker"], "Validate file"),
+            simple_tr("uploaded", "quarantine", "quarantined", ["worker", "system"], "Quarantine unsafe file"),
+            simple_tr("validated", "start_transform", "transforming", ["worker"], "Start transform"),
+            simple_tr("validated", "mark_ready", "ready", ["worker"], "Ready without transform"),
+            bloodflows.core.WorkflowTransitionSpec {
+                from: "transforming",
+                action: "mark_ready",
+                to: "ready",
+                allowed_roles: ["worker"],
+                outbox: [ob("file.ready", .Notification)],
+                label: "Finish transform",
+            },
+            simple_tr("transforming", "quarantine", "quarantined", ["worker"], "Quarantine corrupt output"),
+            bloodflows.core.WorkflowTransitionSpec {
+                from: "transforming",
+                action: "timeout",
+                to: "expired",
+                allowed_roles: ["system"],
+                by_clock: true,
+                outbox: [ob("storage.cleanup_orphan", .Job)],
+                label: "Expire stuck transform",
+            },
+        ],
+        deadlines: [
+            dl("upload_signed", 2i64 * HOUR_MS, "expire_orphan"),
+            dl("transforming", 1i64 * HOUR_MS, "timeout"),
+        ],
+    }
+}
+
+pub fn publishing_workflow() -> bloodflows.core.WorkflowSpec {
+    bloodflows.core.WorkflowSpec {
+        num: 21u64,
+        id: "publishing",
+        name: "Publishing",
+        category: .ContentAsync,
+        maturity: .Proven,
+        risk_family: .Async,
+        summary: "Schedules, publishes, and safely rolls back posts, carousels, and pages without double-posting.",
+        states: ["draft", "reviewed", "scheduled", "publishing", "live", "rolled_back", "archived"],
+        initial_state: "draft",
+        terminal_states: ["rolled_back", "archived"],
+        roles: ["author", "editor", "system"],
+        policy: bloodflows.core.WorkflowPolicy {
+            requires_explicit_approval: false,
+            on_timeout: .None,
+            require_version_match: true,
+        },
+        transitions: [
+            simple_tr("draft", "review", "reviewed", ["editor", "author"], "Mark reviewed"),
+            simple_tr("draft", "archive", "archived", ["author", "editor"], "Archive draft"),
+            simple_tr("reviewed", "schedule", "scheduled", ["author", "editor"], "Schedule publish"),
+            bloodflows.core.WorkflowTransitionSpec {
+                from: "reviewed",
+                action: "publish_now",
+                to: "publishing",
+                allowed_roles: ["editor"],
+                outbox: [ob("publishing.dispatch", .Webhook)],
+                label: "Publish now",
+            },
+            bloodflows.core.WorkflowTransitionSpec {
+                from: "scheduled",
+                action: "begin_publish",
+                to: "publishing",
+                allowed_roles: ["system"],
+                by_clock: true,
+                outbox: [ob("publishing.dispatch", .Webhook)],
+                label: "Trigger scheduled publish",
+            },
+            simple_tr("scheduled", "archive", "archived", ["author", "editor"], "Cancel schedule"),
+            simple_tr("publishing", "mark_live", "live", ["system"], "Confirm live"),
+            simple_tr("publishing", "rollback", "rolled_back", ["editor", "system"], "Abort and roll back"),
+            bloodflows.core.WorkflowTransitionSpec {
+                from: "live",
+                action: "rollback",
+                to: "rolled_back",
+                allowed_roles: ["editor"],
+                outbox: [ob("publishing.rollback", .Webhook)],
+                label: "Roll back live",
+            },
+            simple_tr("live", "archive", "archived", ["editor", "author"], "Archive"),
+        ],
+        deadlines: [
+            dl("scheduled", 24i64 * HOUR_MS, "begin_publish"),
+        ],
+    }
+}
+
+pub fn collaboration_workflow() -> bloodflows.core.WorkflowSpec {
+    bloodflows.core.WorkflowSpec {
+        num: 22u64,
+        id: "collaboration",
+        name: "Collaboration",
+        category: .ContentAsync,
+        maturity: .Blueprint,
+        risk_family: .Realtime,
+        summary: "Coordinates multi-device edits with conflict detection so one phone never overwrites another.",
+        states: ["open", "editing", "conflict_detected", "merged", "resolved", "locked", "archived"],
+        initial_state: "open",
+        terminal_states: ["archived"],
+        roles: ["member", "owner", "system"],
+        policy: bloodflows.core.WorkflowPolicy {
+            requires_explicit_approval: false,
+            on_timeout: .None,
+            require_version_match: true,
+            allow_cycles: true,
+        },
+        transitions: [
+            simple_tr("open", "start_edit", "editing", ["member", "owner"], "Start editing"),
+            simple_tr("open", "lock", "locked", ["owner"], "Lock item"),
+            simple_tr("open", "archive", "archived", ["owner"], "Archive"),
+            bloodflows.core.WorkflowTransitionSpec {
+                from: "editing",
+                action: "save_clean",
+                to: "merged",
+                allowed_roles: ["member", "owner"],
+                bumps_version: true,
+                label: "Save edit",
+            },
+            simple_tr("editing", "flag_conflict", "conflict_detected", ["system"], "Flag conflict"),
+            bloodflows.core.WorkflowTransitionSpec {
+                from: "conflict_detected",
+                action: "resolve_conflict",
+                to: "resolved",
+                allowed_roles: ["member", "owner"],
+                bumps_version: true,
+                label: "Resolve conflict",
+            },
+            simple_tr("merged", "reopen", "open", ["system", "member"], "Return to open"),
+            simple_tr("merged", "archive", "archived", ["owner"], "Archive"),
+            simple_tr("resolved", "reopen", "open", ["system", "member"], "Return to open"),
+            simple_tr("resolved", "archive", "archived", ["owner"], "Archive"),
+            simple_tr("locked", "unlock", "open", ["owner"], "Unlock"),
+            simple_tr("locked", "archive", "archived", ["owner"], "Archive"),
+        ],
+    }
+}
+
+pub fn support_ticket_workflow() -> bloodflows.core.WorkflowSpec {
+    bloodflows.core.WorkflowSpec {
+        num: 23u64,
+        id: "support_ticket",
+        name: "Support Ticket",
+        category: .ContentAsync,
+        maturity: .Blueprint,
+        risk_family: .Standard,
+        summary: "Tracks reply SLA targets, escalations, and clean customer-reopen cycles.",
+        states: ["opened", "triaged", "waiting_on_team", "waiting_on_customer", "escalated", "resolved", "reopened", "closed"],
+        initial_state: "opened",
+        terminal_states: ["closed"],
+        roles: ["customer", "agent", "lead", "system"],
+        policy: bloodflows.core.WorkflowPolicy {
+            requires_explicit_approval: false,
+            on_timeout: .Escalate,
+            allow_cycles: true,
+        },
+        transitions: [
+            simple_tr("opened", "triage", "triaged", ["agent", "system"], "Triage ticket"),
+            simple_tr("triaged", "assign_team", "waiting_on_team", ["agent", "lead"], "Wait on team"),
+            bloodflows.core.WorkflowTransitionSpec {
+                from: "triaged",
+                action: "ask_customer",
+                to: "waiting_on_customer",
+                allowed_roles: ["agent"],
+                outbox: [ob_live("support.reply", .Email)],
+                label: "Ask customer",
+            },
+            simple_tr("triaged", "resolve", "resolved", ["agent"], "Resolve"),
+            simple_tr("waiting_on_team", "ask_customer", "waiting_on_customer", ["agent"], "Reply to customer"),
+            clock_tr("waiting_on_team", "escalate", "escalated", ["agent", "system"], "Escalate SLA"),
+            simple_tr("waiting_on_team", "resolve", "resolved", ["agent", "lead"], "Resolve"),
+            simple_tr("waiting_on_customer", "customer_replied", "waiting_on_team", ["customer"], "Customer replied"),
+            clock_tr("waiting_on_customer", "auto_close", "closed", ["system"], "Auto-close inactive"),
+            simple_tr("escalated", "resolve", "resolved", ["lead"], "Resolve escalation"),
+            simple_tr("resolved", "reopen", "reopened", ["customer"], "Reopen ticket"),
+            clock_tr("resolved", "close", "closed", ["customer", "agent", "system"], "Close ticket"),
+            simple_tr("reopened", "assign_team", "waiting_on_team", ["agent", "lead"], "Resume handling"),
+            simple_tr("reopened", "close", "closed", ["lead"], "Close ticket"),
+        ],
+        deadlines: [
+            dl("waiting_on_team", 24i64 * HOUR_MS, "escalate"),
+            dl("waiting_on_customer", 7i64 * DAY_MS, "auto_close"),
+            dl("resolved", 3i64 * DAY_MS, "close"),
+        ],
+    }
+}
+
+pub fn application_workflow() -> bloodflows.core.WorkflowSpec {
+    bloodflows.core.WorkflowSpec {
+        num: 24u64,
+        id: "application",
+        name: "Application",
+        category: .ContentAsync,
+        maturity: .Blueprint,
+        risk_family: .Public,
+        summary: "Qualifies buyers, creators, or partners with screening, waitlisting, and info requests.",
+        states: ["draft", "submitted", "screening", "info_requested", "waitlisted", "accepted", "rejected"],
+        initial_state: "draft",
+        terminal_states: ["accepted", "rejected"],
+        approval_terminal_states: ["accepted"],
+        roles: ["applicant", "reviewer", "system"],
+        policy: bloodflows.core.WorkflowPolicy {
+            requires_explicit_approval: true,
+            on_timeout: .Expire,
+            allow_self_approval: false,
+            max_revisions: .Some(3i64),
+        },
+        transitions: [
+            simple_tr("draft", "submit", "submitted", ["applicant"], "Submit application"),
+            simple_tr("draft", "withdraw", "rejected", ["applicant"], "Withdraw"),
+            simple_tr("submitted", "start_screening", "screening", ["reviewer", "system"], "Begin screening"),
+            bloodflows.core.WorkflowTransitionSpec {
+                from: "screening",
+                action: "request_info",
+                to: "info_requested",
+                allowed_roles: ["reviewer"],
+                counts_as_revision: true,
+                outbox: [ob_live("application.info_requested", .Email)],
+                label: "Request info",
+            },
+            simple_tr("screening", "waitlist", "waitlisted", ["reviewer"], "Waitlist"),
+            bloodflows.core.WorkflowTransitionSpec {
+                from: "screening",
+                action: "accept",
+                to: "accepted",
+                allowed_roles: ["reviewer"],
+                forbid_same_actor_as: ["submit"],
+                outbox: [ob_live("application.accepted", .Email)],
+                label: "Accept",
+            },
+            simple_tr("screening", "reject", "rejected", ["reviewer"], "Reject"),
+            bloodflows.core.WorkflowTransitionSpec {
+                from: "info_requested",
+                action: "provide_info",
+                to: "screening",
+                allowed_roles: ["applicant"],
+                bumps_version: true,
+                label: "Send info",
+            },
+            clock_tr("info_requested", "expire", "rejected", ["system"], "Expire incomplete"),
+            bloodflows.core.WorkflowTransitionSpec {
+                from: "waitlisted",
+                action: "accept",
+                to: "accepted",
+                allowed_roles: ["reviewer"],
+                forbid_same_actor_as: ["submit"],
+                label: "Promote from waitlist",
+            },
+            simple_tr("waitlisted", "reject", "rejected", ["reviewer"], "Close waitlist"),
+        ],
+        deadlines: [
+            dl("info_requested", 14i64 * DAY_MS, "expire"),
+        ],
+    }
+}
+
+priv fn content_workflows() -> Vec<bloodflows.core.WorkflowSpec> {
+    [
+        ai_generation_job_workflow(),
+        file_processing_workflow(),
+        publishing_workflow(),
+        collaboration_workflow(),
+        support_ticket_workflow(),
+        application_workflow(),
+    ]
+}
+
+priv fn content_workflow_by_id(id: str) -> Option<bloodflows.core.WorkflowSpec> {
+    match id {
+        "ai_generation_job" => .Some(ai_generation_job_workflow()),
+        "file_processing" => .Some(file_processing_workflow()),
+        "publishing" => .Some(publishing_workflow()),
+        "collaboration" => .Some(collaboration_workflow()),
+        "support_ticket" => .Some(support_ticket_workflow()),
+        "application" => .Some(application_workflow()),
+        _ => .None,
+    }
+}
+
+priv fn content_workflow_by_number(num: u64) -> Option<bloodflows.core.WorkflowSpec> {
+    match num {
+        19u64 => .Some(ai_generation_job_workflow()),
+        20u64 => .Some(file_processing_workflow()),
+        21u64 => .Some(publishing_workflow()),
+        22u64 => .Some(collaboration_workflow()),
+        23u64 => .Some(support_ticket_workflow()),
+        24u64 => .Some(application_workflow()),
+        _ => .None,
+    }
+}

@@ -1,0 +1,16 @@
+Workspace {
+    members: [
+        "packages/core",
+        "packages/blueprints",
+        "packages/adapters",
+        "packages/cli",
+        "packages/wasm",
+        "packages/transport",
+        "packages/ui",
+    ]
+    grants: [
+        Grant { via: ["bloodkit.http", "tls"], caps: [.Fs] }
+        Grant { via: ["bloodkit.http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+    toolchain: "0.0.23"
+}

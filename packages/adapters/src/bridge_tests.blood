@@ -1,0 +1,169 @@
+namespace bloodflows.adapters
+
+priv fn bridge_create(c: bloodflows.core.CompiledWorkflow, mut s: SqliteWorkflowStore, id: str) needs { std.sys.Fs, std.sys.Clock } fails { bloodflows.core.WorkflowError } {
+    let meta: Map<str,str> = Map.new()
+    meta.insert("order_ref","ORD-$id")
+    let _ = sqlite_create_workflow_instance(c,mut s,bloodflows.core.CreateInstanceRequest {
+        project_id:"acme", id:id.clone(), actor_id:"alice", actor_role:"creator", now_ms:1000i64,
+        idempotency_key:"create:$id", metadata:meta,
+    })?
+}
+
+priv fn bridge_submit(id: str) -> bloodflows.core.TransitionRequest {
+    bloodflows.core.TransitionRequest {
+        project_id:"acme",instance_id:id.clone(),actor_id:"alice",actor_role:"creator",action:"submit",
+        expected_rev:1i64, expected_version:.Some(1i64),now_ms:1001i64,idempotency_key:"submit:$id",
+    }
+}
+
+test "atomic batch rollback and replay" {
+    provide { std.sys.Host } {
+        let .Ok(c) = try bloodflows.core.compile_workflow(test_money_approval_spec()) else { assert false; return }
+        let .Ok(s) = move try SqliteWorkflowStore.open_memory() else { assert false; return }
+        defer SqliteWorkflowStore.close(move s)
+        assert (try install_workflow_bridge(mut s)) is .Ok(_)
+        assert (try bridge_create(c,mut s,"parent")) is .Ok(_)
+        let specs = [c.clone()]
+        let batch = bloodflows.core.WorkflowBatch {
+            id:"review", on_success:"approve", on_failure:"reject",
+            children:[bloodflows.core.SubWorkflowSpawnSpec { success_state:"approved",workflow_id:"payout_approval" },bloodflows.core.SubWorkflowSpawnSpec { success_state:"approved",workflow_id:"missing" }],
+        }
+        let req = bridge_submit("parent")
+        assert (try sqlite_spawn_child_workflow(c,mut s,req,batch,specs)) is .Err(_)
+        let .Ok(.Some(p)) = try s.get_instance("acme","parent") else { assert false; return }
+        assert p.rev == 1i64
+        assert (try s.get_instance("acme","child:review:0")) is .Ok(.None)
+        batch.children[1u64].workflow_id = "payout_approval"
+        assert (try sqlite_spawn_child_workflow(c,mut s,req,batch,specs)) is .Ok(_)
+        let .Ok(rep) = try sqlite_spawn_child_workflow(c,mut s,req,batch,specs) else { assert false; return }
+        assert rep.replayed
+        batch.children[0u64].compensation = "modified"
+        assert (try sqlite_spawn_child_workflow(c,mut s,req,batch,specs)) is .Err(_)
+        let rows = s.db.query("SELECT child_id FROM workflow_children")?
+        assert rows.rows.len() == 2u64
+    }
+}
+
+test "delivery leases prevent concurrent sends and persist 503 503 200 with backoff" {
+    provide { std.sys.Host } {
+        let spec = test_money_approval_spec()
+        spec.transitions[0u64].outbox[0u64].channel = .Webhook
+        let .Ok(c) = try bloodflows.core.compile_workflow(spec) else { assert false; return }
+        let .Ok(s) = move try SqliteWorkflowStore.open_memory() else { assert false; return }
+        defer SqliteWorkflowStore.close(move s)
+        assert (try install_workflow_bridge(mut s)) is .Ok(_)
+        assert (try bridge_create(c,mut s,"order")) is .Ok(_)
+        assert (try sqlite_transition_workflow(c,mut s,bridge_submit("order"))) is .Ok(_)
+        for t in [1001i64,2001i64,4001i64] {
+            let .Ok(due) = try s.list_due_outbox("acme",t,1u64) else { assert false; return }
+            assert due.len() == 1u64
+            let item = due[0u64]
+            assert item.next_attempt_at == t
+            let changed = bloodflows.core.WorkflowOutboxItem { max_attempts:item.max_attempts+1i64,..item.clone() }
+            assert (try claim_webhook(mut s,"acme",changed,t)) is .Ok(false)
+            assert (try claim_webhook(mut s,"beta",item,t)) is .Ok(false)
+            assert (try claim_webhook(mut s,"acme",item,t)) is .Ok(true)
+            assert (try claim_webhook(mut s,"acme",item,t)) is .Ok(false)
+            let r = DeliveryAttempt { at:t, http_status:if t == 4001i64 { 200i64 } else { 503i64 },latency_ms:2i64 }
+            assert (try record_webhook_delivery(mut s,item,r)) is .Ok(_)
+            assert (try record_webhook_delivery(mut s,item,r)) is .Err(_)
+        }
+        let rows = s.db.query("SELECT http_status FROM workflow_outbox_deliveries ORDER BY attempt")?
+        assert rows.rows.len() == 3u64
+        assert number(rows.rows[2u64],0u64) == 200i64
+    }
+}
+
+test "25 children fan in once under one project" {
+    provide { std.sys.Host } {
+        let spec = test_money_approval_spec()
+        spec.transitions[3u64].allowed_roles.push("system")
+        let .Ok(c) = try bloodflows.core.compile_workflow(spec) else { assert false; return }
+        let .Ok(s) = move try SqliteWorkflowStore.open_memory() else { assert false; return }
+        defer SqliteWorkflowStore.close(move s)
+        assert (try install_workflow_bridge(mut s)) is .Ok(_)
+        assert (try bridge_create(c,mut s,"parent")) is .Ok(_)
+        let specs = [c.clone()]
+        let batch = bloodflows.core.WorkflowBatch { id:"x",on_success:"approve",on_failure:"reject",children:[] }
+        for i in 0u64..25u64 { batch.children.push(bloodflows.core.SubWorkflowSpawnSpec { success_state:"approved",workflow_id:"payout_approval",compensation:"release" }) }
+        assert (try sqlite_spawn_child_workflow(c,mut s,bridge_submit("parent"),batch,specs)) is .Ok(_)
+        for i in 0u64..25u64 {
+            let req = bloodflows.core.TransitionRequest {
+                project_id:"acme",instance_id:"child:x:$i",actor_id:"alice",actor_role:"creator",action:"cancel",
+                expected_rev:1i64,expected_version:.Some(1i64),now_ms:1002i64,idempotency_key:"cancel:$i",
+            }
+            assert (try sqlite_rollup_child_completion(c,c,mut s,req)) is .Ok(_)
+            let .Ok(rep) = try sqlite_rollup_child_completion(c,c,mut s,req) else { assert false; return }
+            assert rep.replayed
+            let .Ok(.Some(p)) = try s.get_instance("acme","parent") else { assert false; return }
+            assert p.rev == (if i == 24u64 { 3i64 } else { 2i64 })
+        }
+    }
+}
+
+test "a failed webhook opens one recoverable incident when attempts run out" {
+    provide { std.sys.Host } {
+        let spec = test_money_approval_spec()
+        spec.transitions[0u64].outbox[0u64].channel = .Webhook
+        let .Ok(c) = try bloodflows.core.compile_workflow(spec) else { assert false; return }
+        let .Ok(s) = move try SqliteWorkflowStore.open_memory() else { assert false; return }
+        defer SqliteWorkflowStore.close(move s)
+        assert (try install_workflow_bridge(mut s)) is .Ok(_)
+        assert (try bridge_create(c,mut s,"order")) is .Ok(_)
+        assert (try sqlite_transition_workflow(c,mut s,bridge_submit("order"))) is .Ok(_)
+        let _ = s.db.exec("UPDATE workflow_outbox SET max_attempts=1")?
+        let .Ok(due) = try s.list_due_outbox("acme",1001i64,1u64) else { assert false; return }
+        let item = due[0u64]
+        assert (try claim_webhook(mut s,"acme",item,1001i64)) is .Ok(true)
+        let attempt = DeliveryAttempt { at:1001i64,http_status:503i64,latency_ms:2i64 }
+        assert (try record_webhook_delivery(mut s,item,attempt)) is .Ok(_)
+        let .Ok(rows) = try list_open_incidents(mut s,"acme",10u64) else { assert false; return }
+        assert rows.len() == 1u64
+        assert rows[0u64].kind == "dead_letter"
+        let .Ok(other) = try list_open_incidents(mut s,"beta",10u64) else { assert false; return }
+        assert other.is_empty()
+    }
+}
+
+test "install_workflow_bridge fast path is lock-free when complete and recovers partial bridge" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bf-bridge-fast")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db_path = std.path.join(dir.path(), "bridge.db")
+        let partial_path = std.path.join(dir.path(), "partial.db")
+
+        let want_fp = ""
+        {
+            let .Ok(s) = move try SqliteWorkflowStore.open_wal(db_path.clone()) else { assert false; return }
+            defer SqliteWorkflowStore.close(move s)
+            assert (try install_workflow_bridge(mut s)) is .Ok(_)
+            want_fp = schema_fingerprint(mut s)
+        }
+
+        // Warm bridge call stays read-only under an active BEGIN IMMEDIATE WAL writer lock.
+        {
+            let holder = bsqlite.Database.open_rw(db_path.clone())?
+            defer bsqlite.Database.close(move holder)
+            let _ = holder.exec("BEGIN IMMEDIATE")?
+            let .Ok(s) = move try SqliteWorkflowStore.open_wal(db_path) else { assert false; return }
+            defer SqliteWorkflowStore.close(move s)
+            s.db.set_busy_timeout(std.time.millis(0i64))
+            assert (try install_workflow_bridge(mut s)) is .Ok(_)
+            assert s.stats.retries == 0u64
+            assert (try s.db.exec("CREATE TABLE IF NOT EXISTS __bridge_lock_probe(x INTEGER)")).is_err()
+            let _ = holder.exec("ROLLBACK")?
+        }
+
+        // Partial bridge (only 2 of 9 objects present) falls back to transactional install.
+        {
+            let .Ok(s) = move try SqliteWorkflowStore.open_wal(partial_path) else { assert false; return }
+            defer SqliteWorkflowStore.close(move s)
+            let _ = s.db.exec("CREATE TABLE IF NOT EXISTS workflow_awakeables(project_id TEXT NOT NULL,handle TEXT NOT NULL,instance_id TEXT NOT NULL,name TEXT NOT NULL,state TEXT NOT NULL,rev INTEGER NOT NULL,version INTEGER NOT NULL,accept TEXT NOT NULL,reject TEXT NOT NULL,created_at INTEGER NOT NULL,expires_at INTEGER,resolved_at INTEGER,timeout_ms INTEGER NOT NULL,PRIMARY KEY(project_id,handle))")?
+            let _ = s.db.exec("CREATE TABLE IF NOT EXISTS workflow_batches(project_id TEXT NOT NULL,id TEXT NOT NULL,parent_id TEXT NOT NULL,root_id TEXT NOT NULL,parent_rev INTEGER NOT NULL,total INTEGER NOT NULL,succeeded INTEGER NOT NULL DEFAULT 0,failed INTEGER NOT NULL DEFAULT 0,on_success TEXT NOT NULL,on_failure TEXT NOT NULL,fingerprint TEXT NOT NULL,PRIMARY KEY(project_id,id))")?
+            assert !workflow_bridge_installed(mut s)
+            assert (try install_workflow_bridge(mut s)) is .Ok(_)
+            assert workflow_bridge_installed(mut s)
+            assert schema_fingerprint(mut s) == want_fp
+        }
+    }
+}

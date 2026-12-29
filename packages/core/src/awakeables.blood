@@ -1,0 +1,58 @@
+namespace bloodflows.core
+
+@derive(Eq, Show)
+pub struct AwakeableSpec {
+    pub name: str,
+    pub on_resolve_action: str,
+    pub on_reject_action: str = "",
+    pub timeout_ms: i64 = 0i64,
+}
+
+@derive(Eq, Show)
+pub struct WorkflowAwakeable {
+    pub project_id: str,
+    pub instance_id: str,
+    pub handle: str,
+    pub name: str,
+    pub state: str,
+    pub rev: i64,
+    pub version: i64,
+    pub accept: str,
+    pub reject: str,
+    pub created_at: i64,
+    pub expires_at: Option<i64>,
+    pub resolved_at: Option<i64> = .None,
+}
+
+pub fn wait_conflict() -> WorkflowError {
+    wf_error(.TransitionNotAllowed, 409u16, "Wait no longer available", "Wrong action, expired, or instance changed.", "Reload the workflow.")
+}
+
+pub fn bind_awakeable(c: CompiledWorkflow, inst: WorkflowInstance, handle: str, spec: AwakeableSpec, now: i64) -> WorkflowAwakeable fails { WorkflowError } {
+    assert_valid_identifier("handle", handle, 120u64)?
+    assert_valid_identifier("name", spec.name, 120u64)?
+    if inst.workflow_id != c.spec.id || now < inst.updated_at { fail wait_conflict() }
+    if spec.timeout_ms < 0i64 || spec.timeout_ms > MAX_TIMEOUT_MS || now > 9223372036854775807i64 - spec.timeout_ms { fail wait_conflict() }
+    check_wait_action(c, inst.state, spec.on_resolve_action)?
+    if !spec.on_reject_action.is_empty() { check_wait_action(c, inst.state, spec.on_reject_action)? }
+    WorkflowAwakeable {
+        project_id: inst.project_id.clone(), instance_id: inst.id.clone(), handle: handle.clone(),
+        name: spec.name.clone(), state: inst.state.clone(), rev: inst.rev, version: inst.version,
+        accept: spec.on_resolve_action.clone(), reject: spec.on_reject_action.clone(), created_at: now,
+        expires_at: if spec.timeout_ms > 0i64 { .Some(now + spec.timeout_ms) } else { .None },
+    }
+}
+
+priv fn check_wait_action(c: CompiledWorkflow, state: str, action: str) fails { WorkflowError } {
+    assert_valid_action(action)?
+    let .Some(idx) = c.transitions_by_pair.lookup(make_pair_key(state, action)) else { fail wait_conflict() }
+    if c.spec.transitions[idx].by_clock { fail wait_conflict() }
+}
+
+pub fn evaluate_awakeable_resolution(w: WorkflowAwakeable, inst: WorkflowInstance, action: str, now: i64) fails { WorkflowError } {
+    if w.project_id != inst.project_id || w.instance_id != inst.id || now < w.created_at { fail wait_conflict() }
+    if action.is_empty() || (action != w.accept && action != w.reject) { fail wait_conflict() }
+    if w.resolved_at.is_some() { return }
+    if w.expires_at is .Some(end) && now >= end { fail wait_conflict() }
+    if inst.rev != w.rev || inst.version != w.version || inst.state != w.state { fail wait_conflict() }
+}

@@ -1,0 +1,166 @@
+namespace bloodflows.adapters
+
+pub struct WaitRegistration {
+    pub project_id: str,
+    pub instance_id: str,
+    pub handle: str,
+    pub spec: bloodflows.core.AwakeableSpec,
+    pub now_ms: i64,
+    pub topic: str = "",
+    pub correlation_meta_key: str = "",
+}
+
+priv fn load_wait(mut s: SqliteWorkflowStore, project: str, handle: str) -> bloodflows.core.WorkflowAwakeable needs { std.sys.Fs } fails { bloodflows.core.WorkflowError } {
+    let rows = bridge_rows(mut s, "SELECT instance_id,name,state,rev,version,accept,reject,created_at,expires_at,resolved_at FROM workflow_awakeables WHERE project_id=?1 AND handle=?2", [txt(project),txt(handle)])?
+    if rows.is_empty() { fail bloodflows.core.wait_conflict() }
+    let r = rows[0u64]
+    bloodflows.core.WorkflowAwakeable {
+        project_id: project.clone(), handle: handle.clone(), instance_id: field(r,0u64),
+        name: field(r,1u64), state: field(r,2u64), rev: number(r,3u64), version: number(r,4u64),
+        accept: field(r,5u64), reject: field(r,6u64), created_at: number(r,7u64),
+        expires_at: row_opt_i64(r,8u64), resolved_at: row_opt_i64(r,9u64),
+    }
+}
+
+priv fn subscribe_locked(mut s: SqliteWorkflowStore, reg: WaitRegistration, inst: bloodflows.core.WorkflowInstance) needs { std.sys.Fs } fails { bloodflows.core.WorkflowError } {
+    if reg.topic.is_empty() && reg.correlation_meta_key.is_empty() { return }
+    bloodflows.core.assert_valid_identifier("topic", reg.topic, 160u64)?
+    let .Some(value) = inst.metadata.lookup(reg.correlation_meta_key) else { fail bloodflows.core.wait_conflict() }
+    if value.is_empty() { fail bloodflows.core.wait_conflict() }
+    let _ = bridge_write(mut s, "INSERT INTO workflow_wait_subscriptions(project_id,handle,topic,corr_key,corr_val) VALUES(?1,?2,?3,?4,?5)",
+        [txt(reg.project_id),txt(reg.handle),txt(reg.topic),txt(reg.correlation_meta_key),txt(value)])?
+}
+
+priv fn register_locked(c: bloodflows.core.CompiledWorkflow, mut s: SqliteWorkflowStore, reg: WaitRegistration) -> bloodflows.core.WorkflowAwakeable needs { std.sys.Fs } fails { bloodflows.core.WorkflowError } {
+    let inst = sqlite_load_instance_for_wf(c, mut s, reg.project_id, reg.instance_id)?
+    let spec = reg.spec
+    let existing = bridge_rows(mut s, "SELECT a.timeout_ms,coalesce(w.topic,''),coalesce(w.corr_key,'') FROM workflow_awakeables a LEFT JOIN workflow_wait_subscriptions w ON a.project_id=w.project_id AND a.handle=w.handle WHERE a.project_id=?1 AND a.handle=?2", [txt(reg.project_id),txt(reg.handle)])?
+    if !existing.is_empty() {
+        let row = existing[0u64]
+        if number(row,0u64) != spec.timeout_ms || field(row,1u64) != reg.topic || field(row,2u64) != reg.correlation_meta_key { fail bloodflows.core.wait_conflict() }
+        let old = load_wait(mut s, reg.project_id, reg.handle)?
+        if old.instance_id != inst.id || old.name != spec.name || old.accept != spec.on_resolve_action || old.reject != spec.on_reject_action { fail bloodflows.core.wait_conflict() }
+        return old
+    }
+    let w = bloodflows.core.bind_awakeable(c, inst, reg.handle, spec, reg.now_ms)?
+    let _ = bridge_write(mut s, "INSERT INTO workflow_awakeables(project_id,handle,instance_id,name,state,rev,version,accept,reject,created_at,expires_at,timeout_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+        [txt(w.project_id),txt(w.handle),txt(w.instance_id),txt(w.name),txt(w.state),num(w.rev),num(w.version),txt(w.accept),txt(w.reject),num(w.created_at),opt_int_param(w.expires_at),num(spec.timeout_ms)])?
+    subscribe_locked(mut s, reg, inst)?
+    w
+}
+
+pub fn sqlite_open_awakeable(c: bloodflows.core.CompiledWorkflow, mut s: SqliteWorkflowStore, reg: WaitRegistration) -> bloodflows.core.WorkflowAwakeable needs { std.sys.Fs, std.sys.Clock } fails { bloodflows.core.WorkflowError } {
+    s.begin_immediate()?
+    match try register_locked(c, mut s, reg) {
+        .Ok(w) => { s.commit()?; w },
+        .Err(e) => { s.rollback(); fail e },
+    }
+}
+
+pub struct WaitResponse {
+    pub project_id: str,
+    pub handle: str,
+    pub actor_id: str,
+    pub actor_role: str,
+    pub now_ms: i64,
+    pub reject: bool = false,
+    pub money_approved: bool = false,
+    pub patch: Map<str,str> = Map.new(),
+}
+
+priv fn resolve_locked(c: bloodflows.core.CompiledWorkflow, mut s: SqliteWorkflowStore, r: WaitResponse, grant: Option<bloodflows.core.WaitpointToken>) -> bloodflows.core.TransitionResult needs { std.sys.Fs } fails { bloodflows.core.WorkflowError } {
+    let w = load_wait(mut s, r.project_id, r.handle)?
+    let action = if r.reject { w.reject.clone() } else { w.accept.clone() }
+    if grant is .Some(t) {
+        if t.action != action || t.expected_version != w.version { fail bloodflows.core.signature_error() }
+    }
+    let inst = sqlite_load_instance_for_wf(c, mut s, w.project_id, w.instance_id)?
+    bloodflows.core.evaluate_awakeable_resolution(w, inst, action, r.now_ms)?
+    let key = "wait:${r.handle}"
+    let req = bloodflows.core.TransitionRequest {
+        project_id: r.project_id.clone(), instance_id: w.instance_id.clone(), action,
+        actor_id: r.actor_id.clone(), actor_role: r.actor_role.clone(), idempotency_key: key,
+        expected_rev: w.rev, expected_version: .Some(w.version), now_ms: r.now_ms,
+        money_approved: r.money_approved, metadata_patch: r.patch.clone(),
+    }
+    let result = run_locked(c, mut s, req)?
+    if result.replayed != w.resolved_at.is_some() { fail bloodflows.core.wait_conflict() }
+    if !result.replayed {
+        let n = bridge_write(mut s, "UPDATE workflow_awakeables SET resolved_at=?3 WHERE project_id=?1 AND handle=?2 AND resolved_at IS NULL", [txt(w.project_id),txt(w.handle),num(r.now_ms)])?
+        if n != 1i64 { fail bloodflows.core.wait_conflict() }
+    }
+    result
+}
+
+pub fn sqlite_resolve_awakeable(c: bloodflows.core.CompiledWorkflow, mut s: SqliteWorkflowStore, r: WaitResponse) -> bloodflows.core.TransitionResult needs { std.sys.Fs, std.sys.Clock } fails { bloodflows.core.WorkflowError } {
+    s.begin_immediate()?
+    let result = try resolve_locked(c, mut s, r, .None)
+    finish_locked(mut s, move result)?
+}
+
+pub struct WaitpointPost {
+    pub method: str,
+    pub project_id: str,
+    pub token: str,
+    pub now_ms: i64,
+    pub confirmed: bool = false,
+    pub reject: bool = false,
+}
+
+pub fn post_waitpoint(c: bloodflows.core.CompiledWorkflow, mut s: SqliteWorkflowStore, post: WaitpointPost, key: str) -> bloodflows.core.TransitionResult needs { std.sys.Fs, std.sys.Clock } fails { bloodflows.core.WorkflowError } {
+    if post.method != "POST" { fail bloodflows.core.signature_error() }
+    let t = bloodflows.core.verify_waitpoint(post.token, key, post.project_id, post.now_ms)?
+    if (t.require_human_confirm || c.spec.policy.money_gated) && !post.confirmed { fail bloodflows.core.signature_error() }
+    let r = WaitResponse {
+        project_id: t.project_id.clone(), handle: t.handle.clone(), actor_id: t.actor_id.clone(),
+        actor_role: t.actor_role.clone(), now_ms: post.now_ms, reject: post.reject,
+        money_approved: t.require_human_confirm && post.confirmed,
+    }
+    s.begin_immediate()?
+    let result = try resolve_locked(c, mut s, r, .Some(t))
+    finish_locked(mut s, move result)?
+}
+
+pub struct InboundEvent {
+    pub project_id: str,
+    pub topic: str,
+    pub key: str,
+    pub value: str,
+    pub now_ms: i64,
+    pub payload: Map<str,str> = Map.new(),
+}
+
+priv fn correlate_locked(c: bloodflows.core.CompiledWorkflow, mut s: SqliteWorkflowStore, ev: InboundEvent) -> bloodflows.core.TransitionResult needs { std.sys.Fs } fails { bloodflows.core.WorkflowError } {
+    let rows = bridge_rows(mut s,
+        "SELECT w.handle FROM workflow_wait_subscriptions w JOIN workflow_awakeables a ON a.project_id=w.project_id AND a.handle=w.handle JOIN workflow_instances i ON i.project_id=a.project_id AND i.id=a.instance_id AND i.rev=a.rev WHERE w.project_id=?1 AND w.topic=?2 AND w.corr_key=?3 AND w.corr_val=?4 AND a.resolved_at IS NULL AND (a.expires_at IS NULL OR a.expires_at>?5) AND i.workflow_id=?6 LIMIT 2",
+        [txt(ev.project_id),txt(ev.topic),txt(ev.key),txt(ev.value),num(ev.now_ms),txt(c.spec.id)])?
+    if rows.len() != 1u64 { fail bloodflows.core.wait_conflict() }
+    let r = WaitResponse {
+        project_id: ev.project_id.clone(), handle: field(rows[0u64],0u64), actor_id: "system",
+        actor_role: "system", now_ms: ev.now_ms, patch: ev.payload.clone(),
+    }
+    resolve_locked(c, mut s, r, .None)?
+}
+
+pub fn sqlite_correlate_event(c: bloodflows.core.CompiledWorkflow, mut s: SqliteWorkflowStore, ev: InboundEvent) -> bloodflows.core.TransitionResult needs { std.sys.Fs, std.sys.Clock } fails { bloodflows.core.WorkflowError } {
+    s.begin_immediate()?
+    let result = try correlate_locked(c, mut s, ev)
+    finish_locked(mut s, move result)?
+}
+
+priv fn enter_wait_locked(c: bloodflows.core.CompiledWorkflow, mut s: SqliteWorkflowStore, req: bloodflows.core.TransitionRequest, reg: WaitRegistration) -> bloodflows.core.TransitionResult needs { std.sys.Fs } fails { bloodflows.core.WorkflowError } {
+    let result = run_locked(c,mut s,req)?
+    let prior = bridge_rows(mut s,"SELECT handle FROM workflow_awakeables WHERE project_id=?1 AND handle=?2",[txt(req.project_id),txt(reg.handle)])?
+    if result.replayed == prior.is_empty() { fail bloodflows.core.wait_conflict() }
+    let w = register_locked(c,mut s,reg)?
+    if w.rev != result.event.rev || w.created_at != result.event.at { fail bloodflows.core.wait_conflict() }
+    result
+}
+
+// No gap between the state transition and binding its external callback.
+pub fn sqlite_transition_and_wait(c: bloodflows.core.CompiledWorkflow, mut s: SqliteWorkflowStore, req: bloodflows.core.TransitionRequest, reg: WaitRegistration) -> bloodflows.core.TransitionResult needs { std.sys.Fs, std.sys.Clock } fails { bloodflows.core.WorkflowError } {
+    if req.project_id != reg.project_id || req.instance_id != reg.instance_id || req.now_ms != reg.now_ms { fail bloodflows.core.wait_conflict() }
+    s.begin_immediate()?
+    let result = try enter_wait_locked(c,mut s,req,reg)
+    finish_locked(mut s, move result)?
+}

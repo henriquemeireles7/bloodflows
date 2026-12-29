@@ -1,0 +1,59 @@
+namespace bloodflows.cli
+
+priv fn count_of(text: str, needle: str) -> u64 {
+    text.split(needle).len() - 1u64
+}
+
+test "only the cockpit page gets one CSP with wasm-unsafe-eval" {
+    let page = dev_head(bloodkit.http.html_response(200u16, "<p>page</p>")) ?? ""
+    assert count_of(page, "Content-Security-Policy:") == 1u64
+    assert count_of(page, "'wasm-unsafe-eval'") == 1u64
+    assert page.contains("script-src 'self' 'wasm-unsafe-eval';")
+    let json = dev_head(bloodkit.http.json_response(200u16, "{}")) ?? ""
+    assert count_of(json, "Content-Security-Policy:") == 1u64
+    assert !json.contains("wasm-unsafe-eval")
+    let missing = dev_head(bloodkit.http.html_response(404u16, "<p>missing</p>")) ?? ""
+    assert !missing.is_empty()
+    assert !missing.contains("wasm-unsafe-eval")
+}
+
+test "the cockpit page fails closed when the CSP has another shape" {
+    // The sandbox policy has no "script-src 'self';" to extend, like a changed bloodkit default.
+    assert dev_head(bloodkit.http.sandbox_html_response(200u16, "<p>page</p>")) is .None
+    assert DEV_CSP_DRIFT.contains("Fix:")
+}
+
+test "mcp --help lists every served tool and rejects options" {
+    provide { std.sys.Host } {
+        let help = run_cli(["mcp", "--help"])
+        assert help.exit_code == 0u8
+        let list = bloodkit.mcp.dispatch_rpc_line(workflow_server(), "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}", workflow_tool) ?? ""
+        let names = mcp_tool_names()
+        for name in names {
+            assert help.stdout.contains("  $name\n")
+            assert list.contains("\"name\":\"$name\"")
+        }
+        assert count_of(list, "\"name\":") == names.len()
+        let bad = run_cli(["mcp", "--port", "1"])
+        assert bad.exit_code != 0u8
+        assert bad.stderr.contains("mcp --help")
+    }
+}
+
+test "dev explains a missing or foreign database" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("bf-devdb-")?
+        let missing = std.path.join(temp.path(), "absent.sqlite")
+        let foreign = std.path.join(temp.path(), "foreign.sqlite")
+        defer std.test.TempDir.close_quiet(move temp)
+        assert cmd_dev([]).stderr.contains("Missing --db")
+        assert cmd_dev(["--db", missing.clone()]).stderr.contains("No database at $missing")
+        assert !std.sys.Fs.exists(missing)?
+        {
+            let w = bsqlite.Database.open_rw(foreign)?
+            defer bsqlite.Database.close(move w)
+            let _ = w.exec("CREATE TABLE notes(id TEXT)")?
+        }
+        assert cmd_dev(["--db", foreign.clone()]).stderr.contains("Cannot read workflow tables")
+    }
+}

@@ -1,0 +1,122 @@
+namespace bloodflows.cli
+
+test "every generated quotation path runs on both stores and covers all states and edges" {
+    provide { std.sys.Host } {
+        let .Ok(c) = try bloodflows.core.compile_workflow(bloodflows.blueprints.quotation_workflow()) else { assert false; return }
+        let .Ok(paths) = try bloodflows.core.generate_mbt_paths(c) else { assert false; return }
+        let .Ok(db) = move try bloodflows.adapters.SqliteWorkflowStore.open_memory() else { assert false; return }
+        defer bloodflows.adapters.SqliteWorkflowStore.close(move db)
+        let mem = bloodflows.core.MemoryWorkflowStore.new()
+        let nodes: Set<str> = Set.new()
+        let edges: Set<str> = Set.new()
+        for i in 0u64..paths.len() {
+            let path = paths[i]
+            let id = "quote$i"
+            let create = bloodflows.core.CreateInstanceRequest {
+                id: id.clone(), project_id: "tenant", actor_id: "seller", actor_role: "seller",
+                idempotency_key: "c$i", now_ms: 0i64, is_test_mode: true,
+            }
+            let .Ok(initial) = try bloodflows.core.create_workflow_instance(c, mut mem, create) else { assert false; return }
+            let .Ok(started) = try bloodflows.adapters.sqlite_create_workflow_instance(c, mut db, create) else { assert false; return }
+            let current = initial.instance.clone()
+            assert current.state == path[0u64].state && started.instance.state == current.state
+            nodes.insert(current.state.clone())
+            for j in 1u64..path.len() {
+                let step = path[j]
+                edges.insert("${current.state}:${step.action}")
+                if step.by_clock {
+                    let .Some(due) = current.due_at else { assert false; return }
+                    let .Ok(.Some(a)) = try bloodflows.core.read_and_settle_instance(c, mut mem, "tenant", id, due) else { assert false; return }
+                    let .Ok(.Some(b)) = try bloodflows.adapters.sqlite_read_and_settle_instance(c, mut db, "tenant", id, due) else { assert false; return }
+                    assert a.state == b.state && a.rev == b.rev
+                    current = a.clone()
+                } else {
+                    let role = if step.action == "accept" || step.action == "view" { "customer" } else { "seller" }
+                    let req = bloodflows.core.TransitionRequest {
+                        instance_id: id.clone(), project_id: "tenant", actor_id: role.clone(), actor_role: role.clone(),
+                        action: step.action.clone(), expected_rev: current.rev, expected_version: .Some(current.version),
+                        now_ms: j.to_i64(), idempotency_key: "s$i-$j", money_approved: true,
+                    }
+                    let .Ok(a) = try bloodflows.core.transition_workflow(c, mut mem, req) else { assert false; return }
+                    let .Ok(b) = try bloodflows.adapters.sqlite_transition_workflow(c, mut db, req) else { assert false; return }
+                    assert a.instance.state == b.instance.state && a.instance.rev == b.instance.rev
+                    current = a.instance.clone()
+                }
+                assert current.state == step.state
+                nodes.insert(current.state.clone())
+            }
+        }
+        assert nodes.len() == c.spec.states.len() && edges.len() == c.spec.transitions.len()
+    }
+}
+
+test "explicit approval sends one 24 hour reminder and pauses at 48 hours" {
+    let day = 86400000i64
+    let spec = bloodflows.core.WorkflowSpec {
+        initial_state: "in_review",
+        reminders: [bloodflows.core.WorkflowReminderSpec {
+            id: "day1", state: "in_review", after_ms: day, topic: "review.reminder",
+        }],
+        deadlines: [bloodflows.core.WorkflowDeadlineSpec {
+            state: "in_review", after_ms: day * 2i64, action: "pause_on_silence",
+        }],
+        ..bloodflows.blueprints.explicit_approval_workflow()
+    }
+    let .Ok(c) = try bloodflows.core.compile_workflow(spec) else { assert false; return }
+    let mem = bloodflows.core.MemoryWorkflowStore.new()
+    let create = bloodflows.core.CreateInstanceRequest {
+        id: "review", project_id: "tenant", actor_id: "alice", actor_role: "submitter",
+        idempotency_key: "start", now_ms: 0i64, is_test_mode: true,
+    }
+    assert (try bloodflows.core.create_workflow_instance(c, mut mem, create)).is_ok()
+    for _i in 0u64..2u64 {
+        let .Ok(.Some(a)) = try bloodflows.core.read_and_settle_instance(c, mut mem, "tenant", "review", day) else { assert false; return }
+        assert a.rev == 2i64 && a.state == "in_review"
+    }
+    let .Ok(.Some(done)) = try bloodflows.core.read_and_settle_instance(c, mut mem, "tenant", "review", 2i64 * day) else { assert false; return }
+    assert done.rev == 3i64 && done.state == "paused"
+    let items = mem.list_due_outbox("tenant", 2i64 * day, 10u64)
+    assert items.len() == 2u64 && items[0u64].topic == "review.reminder" && items[1u64].topic == "approval.paused"
+}
+
+test "tiered refund routes only to expressly authorized human approvers" {
+    let rules: Vec<bloodflows.core.DecisionRule> = []
+    for (role, bound, op) in [
+        ("support", "5000", bloodflows.core.GuardOp.Lte),
+        ("finance", "50000", bloodflows.core.GuardOp.Lte),
+        ("founder", "50000", bloodflows.core.GuardOp.Gt),
+    ] {
+        rules.push(bloodflows.core.DecisionRule {
+            id: role.clone(), predicate: bloodflows.core.GuardExpr { op, key: "amount_cents", value: bound.clone() },
+            output: bloodflows.core.DecisionColumn { required_role: role.clone(), route_action: "approve", sla_ms: .Some(60000i64) },
+        })
+    }
+    let table = bloodflows.core.DecisionTable { policy: .First, rules: move rules }
+    let spec = bloodflows.blueprints.refund_workflow()
+    let .Ok(original) = try bloodflows.core.compile_workflow(spec) else { assert false; return }
+    // A caller must explicitly opt in to delegating monetary approvals.
+    spec.roles.push("finance")
+    spec.transitions[1u64].allowed_roles = ["support", "finance", "founder"]
+    let .Ok(c) = try bloodflows.core.compile_workflow(spec) else { assert false; return }
+    for (amount, role) in [("5000", "support"), ("5001", "finance"), ("50001", "founder")] {
+        let metadata: Map<str, str> = Map.new()
+        metadata.insert("amount_cents", amount.clone())
+        let create = bloodflows.core.CreateInstanceRequest {
+            id: "refund-$amount", project_id: "tenant", actor_id: "alice", actor_role: "customer",
+            idempotency_key: "start", now_ms: 0i64, is_test_mode: true, metadata: move metadata,
+        }
+        let .Ok(started) = try bloodflows.core.evaluate_create(c, create) else { assert false; return }
+        let req = bloodflows.core.TransitionRequest {
+            instance_id: create.id.clone(), project_id: "tenant", actor_id: "bob", actor_role: "support",
+            action: "check_eligibility", expected_rev: 1i64, now_ms: 1i64, idempotency_key: "eligible",
+        }
+        let .Ok(step) = try bloodflows.core.evaluate_transition(c, started.instance, req, []) else { assert false; return }
+        let .Ok(hit) = try bloodflows.core.decide_workflow_route(c, step.instance, table) else { assert false; return }
+        assert hit.rule_id == role && hit.output.required_role == role && hit.output.money_gated
+        assert hit.output.sla_ms == .Some(60000i64) && hit.output.route_action == "approve"
+        assert (try bloodflows.core.decide_workflow_route(original, step.instance, table)).is_ok() == (role == "founder")
+        let weak = bloodflows.core.DecisionTable { money_gated: false, ..table.clone() }
+        let .Err(err) = try bloodflows.core.decide_workflow_route(c, step.instance, weak) else { assert false; return }
+        assert err.code == .PolicyContradiction
+    }
+}

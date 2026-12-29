@@ -1,0 +1,623 @@
+namespace bloodflows.adapters
+
+const SQL_GET_INSTANCE: str = "SELECT project_id, id, workflow_id, state, rev, version, revisions_used, retries_used, due_at, held_at, hold_reason, is_test_mode, actors_by_action, metadata, created_at, updated_at, spec_version, reminder_offset_ms, terminal, money_gated, forked_from_id, forked_from_seq FROM workflow_instances WHERE project_id = ?1 AND id = ?2"
+const SQL_INSERT_INSTANCE: str = "INSERT OR IGNORE INTO workflow_instances (project_id, id, workflow_id, state, rev, version, revisions_used, retries_used, due_at, held_at, hold_reason, is_test_mode, actors_by_action, metadata, created_at, updated_at, spec_version, reminder_offset_ms, terminal, money_gated, forked_from_id, forked_from_seq) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)"
+const SQL_UPDATE_INSTANCE_CAS: str = "UPDATE workflow_instances SET state = ?1, rev = ?2, version = ?3, revisions_used = ?4, retries_used = ?5, due_at = ?6, held_at = ?7, hold_reason = ?8, actors_by_action = ?9, metadata = ?10, updated_at = ?11, spec_version = ?15, reminder_offset_ms = ?16, terminal = ?17, money_gated = ?18, forked_from_id = ?19, forked_from_seq = ?20 WHERE project_id = ?12 AND id = ?13 AND rev = ?14"
+const SQL_APPEND_EVENT: str = "INSERT INTO workflow_events (project_id, instance_id, seq, workflow_id, from_state, to_state, action, actor_id, actor_role, rev, version, idempotency_key, note, by_clock, at, spec_version, replay_json, patch_diff_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)"
+const SQL_GET_EVENT: str = "SELECT project_id, instance_id, seq, workflow_id, from_state, to_state, action, actor_id, actor_role, rev, version, idempotency_key, note, by_clock, at, spec_version, replay_json, patch_diff_json FROM workflow_events WHERE project_id = ?1 AND instance_id = ?2 AND seq = ?3"
+const SQL_GET_IDEMPOTENCY: str = "SELECT instance_id, rev, event_seq, outbox_ids, request_hash FROM workflow_idempotency WHERE project_id = ?1 AND instance_id = ?2 AND idempotency_key = ?3"
+const SQL_SAVE_IDEMPOTENCY: str = "INSERT OR IGNORE INTO workflow_idempotency (project_id, instance_id, idempotency_key, rev, event_seq, outbox_ids, request_hash, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"
+const SQL_ENQUEUE_OUTBOX: str = "INSERT OR IGNORE INTO workflow_outbox (project_id, id, instance_id, workflow_id, topic, channel, mode, payload_json, status, attempts, max_attempts, next_attempt_at, last_error, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)"
+const SQL_UPDATE_OUTBOX: str = "UPDATE workflow_outbox SET status = ?1, attempts = ?2, next_attempt_at = ?3, last_error = ?4, updated_at = ?5 WHERE project_id = ?6 AND id = ?7"
+const SQL_REQUEUE_DLQ: str = "UPDATE workflow_outbox SET status = 'pending', attempts = 0, next_attempt_at = ?1, last_error = NULL, updated_at = ?2 WHERE project_id = ?3 AND id = ?4 AND status = 'dead_letter'"
+const SQL_ARCHIVE_TOP2_SEQ: str = "SELECT seq FROM workflow_events WHERE project_id = ?1 AND instance_id = ?2 ORDER BY seq DESC LIMIT 2"
+const SQL_ARCHIVE_SELECT_OLD_ROWIDS: str = "SELECT rowid FROM workflow_events WHERE project_id = ?1 AND instance_id = ?2 AND seq < ?3"
+const SQL_ARCHIVE_DELETE_OLD_BY_ROWID: str = "DELETE FROM workflow_events WHERE rowid = ?1 AND project_id = ?2 AND instance_id = ?3"
+const SQL_ARCHIVE_IDS_OLDER: str = "SELECT id, updated_at FROM workflow_instances WHERE project_id = ?1 AND state = ?2 AND updated_at < ?3 ORDER BY updated_at DESC, id ASC LIMIT ?4"
+const SQL_ARCHIVE_IDS_TIE: str = "SELECT id, updated_at FROM workflow_instances WHERE project_id = ?1 AND state = ?2 AND updated_at = ?3 AND id > ?4 ORDER BY id ASC LIMIT ?5"
+
+priv struct PreparedTxStmts {
+    st_begin: bsqlite.Statement,
+    st_commit: bsqlite.Statement,
+    st_rollback: bsqlite.Statement,
+}
+
+priv struct PreparedInstStmts {
+    st_get_inst: bsqlite.Statement,
+    st_ins_inst: bsqlite.Statement,
+    st_upd_cas: bsqlite.Statement,
+}
+
+priv struct PreparedLogStmts {
+    st_app_ev: bsqlite.Statement,
+    st_get_ev: bsqlite.Statement,
+    st_get_idem: bsqlite.Statement,
+    st_save_idem: bsqlite.Statement,
+    st_enq_ob: bsqlite.Statement,
+    st_upd_ob: bsqlite.Statement,
+    st_req_dlq: bsqlite.Statement,
+}
+
+priv fn prepare_tx_stmts(
+    mut db: bsqlite.Database,
+) -> PreparedTxStmts needs { std.sys.Fs } fails { bloodflows.core.WorkflowError } {
+    let .Ok(s1) = move try db.prepare("BEGIN IMMEDIATE") else {
+        fail storage_err("prepare", "Failed preparing BEGIN IMMEDIATE.")
+    }
+    let .Ok(s2) = move try db.prepare("COMMIT") else {
+        bloodkit.sqlite.finish_statement_quiet(move s1, mut db)
+        fail storage_err("prepare", "Failed preparing COMMIT.")
+    }
+    let .Ok(s3) = move try db.prepare("ROLLBACK") else {
+        bloodkit.sqlite.finish_statement_quiet(move s1, mut db)
+        bloodkit.sqlite.finish_statement_quiet(move s2, mut db)
+        fail storage_err("prepare", "Failed preparing ROLLBACK.")
+    }
+    PreparedTxStmts { st_begin: move s1, st_commit: move s2, st_rollback: move s3 }
+}
+
+priv fn finish_tx_stmts(move s: PreparedTxStmts, mut db: bsqlite.Database) needs { std.sys.Fs } {
+    let PreparedTxStmts { st_begin, st_commit, st_rollback } = move s
+    bloodkit.sqlite.finish_statement_quiet(move st_begin, mut db)
+    bloodkit.sqlite.finish_statement_quiet(move st_commit, mut db)
+    bloodkit.sqlite.finish_statement_quiet(move st_rollback, mut db)
+}
+
+priv fn prepare_inst_stmts(
+    mut db: bsqlite.Database,
+) -> PreparedInstStmts needs { std.sys.Fs } fails { bloodflows.core.WorkflowError } {
+    let .Ok(s1) = move try db.prepare(SQL_GET_INSTANCE) else {
+        fail storage_err("prepare", "Failed preparing get_instance.")
+    }
+    let .Ok(s2) = move try db.prepare(SQL_INSERT_INSTANCE) else {
+        bloodkit.sqlite.finish_statement_quiet(move s1, mut db)
+        fail storage_err("prepare", "Failed preparing insert_instance.")
+    }
+    let .Ok(s3) = move try db.prepare(SQL_UPDATE_INSTANCE_CAS) else {
+        bloodkit.sqlite.finish_statement_quiet(move s1, mut db)
+        bloodkit.sqlite.finish_statement_quiet(move s2, mut db)
+        fail storage_err("prepare", "Failed preparing update_instance_cas.")
+    }
+    PreparedInstStmts { st_get_inst: move s1, st_ins_inst: move s2, st_upd_cas: move s3 }
+}
+
+priv fn finish_inst_stmts(move s: PreparedInstStmts, mut db: bsqlite.Database) needs { std.sys.Fs } {
+    let PreparedInstStmts { st_get_inst, st_ins_inst, st_upd_cas } = move s
+    bloodkit.sqlite.finish_statement_quiet(move st_get_inst, mut db)
+    bloodkit.sqlite.finish_statement_quiet(move st_ins_inst, mut db)
+    bloodkit.sqlite.finish_statement_quiet(move st_upd_cas, mut db)
+}
+
+priv fn prepare_event_idem_stmts(
+    mut db: bsqlite.Database,
+) -> (bsqlite.Statement, bsqlite.Statement, bsqlite.Statement, bsqlite.Statement) needs { std.sys.Fs } fails { bloodflows.core.WorkflowError } {
+    let .Ok(s1) = move try db.prepare(SQL_APPEND_EVENT) else {
+        fail storage_err("prepare", "Failed preparing append_event.")
+    }
+    let .Ok(s2) = move try db.prepare(SQL_GET_EVENT) else {
+        bloodkit.sqlite.finish_statement_quiet(move s1, mut db)
+        fail storage_err("prepare", "Failed preparing get_event.")
+    }
+    let .Ok(s3) = move try db.prepare(SQL_GET_IDEMPOTENCY) else {
+        bloodkit.sqlite.finish_statement_quiet(move s1, mut db)
+        bloodkit.sqlite.finish_statement_quiet(move s2, mut db)
+        fail storage_err("prepare", "Failed preparing get_idempotency.")
+    }
+    let .Ok(s4) = move try db.prepare(SQL_SAVE_IDEMPOTENCY) else {
+        bloodkit.sqlite.finish_statement_quiet(move s1, mut db)
+        bloodkit.sqlite.finish_statement_quiet(move s2, mut db)
+        bloodkit.sqlite.finish_statement_quiet(move s3, mut db)
+        fail storage_err("prepare", "Failed preparing save_idempotency.")
+    }
+    (move s1, move s2, move s3, move s4)
+}
+
+priv fn prepare_outbox_stmts(
+    mut db: bsqlite.Database,
+) -> (bsqlite.Statement, bsqlite.Statement, bsqlite.Statement) needs { std.sys.Fs } fails { bloodflows.core.WorkflowError } {
+    let .Ok(s5) = move try db.prepare(SQL_ENQUEUE_OUTBOX) else {
+        fail storage_err("prepare", "Failed preparing enqueue_outbox.")
+    }
+    let .Ok(s6) = move try db.prepare(SQL_UPDATE_OUTBOX) else {
+        bloodkit.sqlite.finish_statement_quiet(move s5, mut db)
+        fail storage_err("prepare", "Failed preparing update_outbox.")
+    }
+    let .Ok(s7) = move try db.prepare(SQL_REQUEUE_DLQ) else {
+        bloodkit.sqlite.finish_statement_quiet(move s5, mut db)
+        bloodkit.sqlite.finish_statement_quiet(move s6, mut db)
+        fail storage_err("prepare", "Failed preparing requeue_dlq.")
+    }
+    (move s5, move s6, move s7)
+}
+
+priv fn prepare_log_stmts(
+    mut db: bsqlite.Database,
+) -> PreparedLogStmts needs { std.sys.Fs } fails { bloodflows.core.WorkflowError } {
+    let (s1, s2, s3, s4) = move prepare_event_idem_stmts(mut db)?
+    let outbox_res = move try prepare_outbox_stmts(mut db)
+    let (s5, s6, s7) = match move outbox_res {
+        .Ok((a, b, c)) => (move a, move b, move c),
+        .Err(e) => {
+            bloodkit.sqlite.finish_statement_quiet(move s1, mut db)
+            bloodkit.sqlite.finish_statement_quiet(move s2, mut db)
+            bloodkit.sqlite.finish_statement_quiet(move s3, mut db)
+            bloodkit.sqlite.finish_statement_quiet(move s4, mut db)
+            fail e
+        },
+    }
+    PreparedLogStmts {
+        st_app_ev: move s1,
+        st_get_ev: move s2,
+        st_get_idem: move s3,
+        st_save_idem: move s4,
+        st_enq_ob: move s5,
+        st_upd_ob: move s6,
+        st_req_dlq: move s7,
+    }
+}
+
+priv fn finish_log_stmts(move s: PreparedLogStmts, mut db: bsqlite.Database) needs { std.sys.Fs } {
+    let PreparedLogStmts { st_app_ev, st_get_ev, st_get_idem, st_save_idem, st_enq_ob, st_upd_ob, st_req_dlq } = move s
+    bloodkit.sqlite.finish_statement_quiet(move st_app_ev, mut db)
+    bloodkit.sqlite.finish_statement_quiet(move st_get_ev, mut db)
+    bloodkit.sqlite.finish_statement_quiet(move st_get_idem, mut db)
+    bloodkit.sqlite.finish_statement_quiet(move st_save_idem, mut db)
+    bloodkit.sqlite.finish_statement_quiet(move st_enq_ob, mut db)
+    bloodkit.sqlite.finish_statement_quiet(move st_upd_ob, mut db)
+    bloodkit.sqlite.finish_statement_quiet(move st_req_dlq, mut db)
+}
+
+priv fn drain_stmt(mut st: bsqlite.Statement, mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    while st.step(mut db)? is .Row { () }
+}
+
+priv fn val_to_str(v: bsqlite.OwnedVal) -> str {
+    match v {
+        .Text(bs) => std.text.from_utf8_lossy(bs.view_of()),
+        .Blob(bs) => std.text.from_utf8_lossy(bs.view_of()),
+        .Int(n) => std.text.show(n),
+        .Real(f) => std.text.show(f),
+        .Null => "",
+    }
+}
+
+priv fn val_to_i64(v: bsqlite.OwnedVal) -> i64 {
+    match v {
+        .Int(n) => n,
+        .Real(f) => f.to_i64(),
+        .Null | .Text(_) | .Blob(_) => 0i64,
+    }
+}
+
+priv fn val_to_opt_str(v: bsqlite.OwnedVal) -> Option<str> {
+    match v {
+        .Null => .None,
+        _ => .Some(val_to_str(v)),
+    }
+}
+
+priv fn val_to_opt_i64(v: bsqlite.OwnedVal) -> Option<i64> {
+    match v {
+        .Null => .None,
+        _ => .Some(val_to_i64(v)),
+    }
+}
+
+priv fn stmt_col_str(st: bsqlite.Statement, col: u32) -> str fails { bsqlite.Error } {
+    val_to_str(st.column(col)?)
+}
+
+priv fn stmt_col_i64(st: bsqlite.Statement, col: u32) -> i64 fails { bsqlite.Error } {
+    val_to_i64(st.column(col)?)
+}
+
+priv fn stmt_col_opt_str(st: bsqlite.Statement, col: u32) -> Option<str> fails { bsqlite.Error } {
+    val_to_opt_str(st.column(col)?)
+}
+
+priv fn stmt_col_opt_i64(st: bsqlite.Statement, col: u32) -> Option<i64> fails { bsqlite.Error } {
+    val_to_opt_i64(st.column(col)?)
+}
+
+priv fn stmt_to_instance(st: bsqlite.Statement) -> bloodflows.core.WorkflowInstance fails { bloodflows.core.WorkflowError } {
+    let raw_actors = match try stmt_col_str(st, 12u32) {
+        .Ok(s) => s,
+        .Err(_) => fail storage_err("get_instance", "Failed reading actors_by_action column."),
+    }
+    let raw_meta = match try stmt_col_str(st, 13u32) {
+        .Ok(s) => s,
+        .Err(_) => fail storage_err("get_instance", "Failed reading metadata column."),
+    }
+    let actors = decode_string_map(raw_actors)?
+    let meta = decode_string_map(raw_meta)?
+    let res = try {
+        bloodflows.core.WorkflowInstance {
+            project_id: stmt_col_str(st, 0u32)?,
+            id: stmt_col_str(st, 1u32)?,
+            workflow_id: stmt_col_str(st, 2u32)?,
+            state: stmt_col_str(st, 3u32)?,
+            rev: stmt_col_i64(st, 4u32)?,
+            version: stmt_col_i64(st, 5u32)?,
+            revisions_used: stmt_col_i64(st, 6u32)?,
+            retries_used: stmt_col_i64(st, 7u32)?,
+            due_at: stmt_col_opt_i64(st, 8u32)?,
+            held_at: stmt_col_opt_i64(st, 9u32)?,
+            hold_reason: stmt_col_opt_str(st, 10u32)?,
+            is_test_mode: stmt_col_i64(st, 11u32)? != 0i64,
+            actors_by_action: actors,
+            metadata: meta,
+            created_at: stmt_col_i64(st, 14u32)?,
+            updated_at: stmt_col_i64(st, 15u32)?,
+            spec_version: stmt_col_i64(st, 16u32)?.to_u32(),
+            reminder_offset_ms: stmt_col_i64(st, 17u32)?,
+            terminal: stmt_col_i64(st, 18u32)? != 0i64,
+            money_gated: stmt_col_i64(st, 19u32)? != 0i64,
+            forked_from_id: stmt_col_opt_str(st, 20u32)?,
+            forked_from_seq: stmt_col_opt_i64(st, 21u32)?,
+        }
+    }
+    match res {
+        .Ok(inst) => inst,
+        .Err(_) => fail storage_err("get_instance", "Failed decoding workflow_instances row."),
+    }
+}
+
+priv fn stmt_to_event(st: bsqlite.Statement) -> bloodflows.core.WorkflowEvent fails { bloodflows.core.WorkflowError } {
+    let res = try {
+        bloodflows.core.WorkflowEvent {
+            project_id: stmt_col_str(st, 0u32)?,
+            instance_id: stmt_col_str(st, 1u32)?,
+            seq: stmt_col_i64(st, 2u32)?,
+            workflow_id: stmt_col_str(st, 3u32)?,
+            from_state: stmt_col_opt_str(st, 4u32)?,
+            to_state: stmt_col_str(st, 5u32)?,
+            action: stmt_col_str(st, 6u32)?,
+            actor_id: stmt_col_str(st, 7u32)?,
+            actor_role: stmt_col_str(st, 8u32)?,
+            rev: stmt_col_i64(st, 9u32)?,
+            version: stmt_col_i64(st, 10u32)?,
+            idempotency_key: stmt_col_str(st, 11u32)?,
+            note: stmt_col_opt_str(st, 12u32)?,
+            by_clock: stmt_col_i64(st, 13u32)? != 0i64,
+            at: stmt_col_i64(st, 14u32)?,
+            spec_version: stmt_col_i64(st, 15u32)?.to_u32(),
+            replay_json: stmt_col_opt_str(st, 16u32)?,
+            patch_diff_json: stmt_col_opt_str(st, 17u32)?,
+        }
+    }
+    match res {
+        .Ok(ev) => ev,
+        .Err(_) => fail storage_err("get_event", "Failed decoding workflow_events row."),
+    }
+}
+
+priv fn bind_inst_mutable_cols(
+    mut st: bsqlite.Statement,
+    base: u32,
+    inst: bloodflows.core.WorkflowInstance,
+) fails { bsqlite.Error } {
+    st.bind(base, bloodkit.sqlite.sql_text(inst.state))?
+    st.bind(base + 1u32, bloodkit.sqlite.sql_int(inst.rev))?
+    st.bind(base + 2u32, bloodkit.sqlite.sql_int(inst.version))?
+    st.bind(base + 3u32, bloodkit.sqlite.sql_int(inst.revisions_used))?
+    st.bind(base + 4u32, bloodkit.sqlite.sql_int(inst.retries_used))?
+    st.bind(base + 5u32, opt_int_param(inst.due_at))?
+    st.bind(base + 6u32, opt_int_param(inst.held_at))?
+    st.bind(base + 7u32, opt_text_param(inst.hold_reason))?
+}
+
+priv fn exec_prepared_insert_instance(
+    mut db: bsqlite.Database,
+    mut st: bsqlite.Statement,
+    inst: bloodflows.core.WorkflowInstance,
+) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    st.reset(mut db)?
+    st.bind(1u32, bloodkit.sqlite.sql_text(inst.project_id))?
+    st.bind(2u32, bloodkit.sqlite.sql_text(inst.id))?
+    st.bind(3u32, bloodkit.sqlite.sql_text(inst.workflow_id))?
+    bind_inst_mutable_cols(mut st, 4u32, inst)?
+    st.bind(12u32, bloodkit.sqlite.sql_bool(inst.is_test_mode))?
+    st.bind(13u32, bloodkit.sqlite.sql_text(bloodflows.core.canonical_map_json(inst.actors_by_action)))?
+    st.bind(14u32, bloodkit.sqlite.sql_text(bloodflows.core.canonical_map_json(inst.metadata)))?
+    st.bind(15u32, bloodkit.sqlite.sql_int(inst.created_at))?
+    st.bind(16u32, bloodkit.sqlite.sql_int(inst.updated_at))?
+    st.bind(17u32, bloodkit.sqlite.sql_int(inst.spec_version.to_i64()))?
+    st.bind(18u32, bloodkit.sqlite.sql_int(inst.reminder_offset_ms))?
+    st.bind(19u32, bloodkit.sqlite.sql_bool(inst.terminal))?
+    st.bind(20u32, bloodkit.sqlite.sql_bool(inst.money_gated))?
+    st.bind(21u32, opt_text_param(inst.forked_from_id))?
+    st.bind(22u32, opt_int_param(inst.forked_from_seq))?
+    drain_stmt(mut st, mut db)?
+    db.changes()
+}
+
+priv fn exec_prepared_update_cas(
+    mut db: bsqlite.Database,
+    mut st: bsqlite.Statement,
+    inst: bloodflows.core.WorkflowInstance,
+    expected_rev: i64,
+) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    st.reset(mut db)?
+    bind_inst_mutable_cols(mut st, 1u32, inst)?
+    st.bind(9u32, bloodkit.sqlite.sql_text(bloodflows.core.canonical_map_json(inst.actors_by_action)))?
+    st.bind(10u32, bloodkit.sqlite.sql_text(bloodflows.core.canonical_map_json(inst.metadata)))?
+    st.bind(11u32, bloodkit.sqlite.sql_int(inst.updated_at))?
+    st.bind(12u32, bloodkit.sqlite.sql_text(inst.project_id))?
+    st.bind(13u32, bloodkit.sqlite.sql_text(inst.id))?
+    st.bind(14u32, bloodkit.sqlite.sql_int(expected_rev))?
+    st.bind(15u32, bloodkit.sqlite.sql_int(inst.spec_version.to_i64()))?
+    st.bind(16u32, bloodkit.sqlite.sql_int(inst.reminder_offset_ms))?
+    st.bind(17u32, bloodkit.sqlite.sql_bool(inst.terminal))?
+    st.bind(18u32, bloodkit.sqlite.sql_bool(inst.money_gated))?
+    st.bind(19u32, opt_text_param(inst.forked_from_id))?
+    st.bind(20u32, opt_int_param(inst.forked_from_seq))?
+    drain_stmt(mut st, mut db)?
+    db.changes()
+}
+
+priv fn exec_prepared_append_event(
+    mut db: bsqlite.Database,
+    mut st: bsqlite.Statement,
+    event: bloodflows.core.WorkflowEvent,
+) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    st.reset(mut db)?
+    st.bind(1u32, bloodkit.sqlite.sql_text(event.project_id))?
+    st.bind(2u32, bloodkit.sqlite.sql_text(event.instance_id))?
+    st.bind(3u32, bloodkit.sqlite.sql_int(event.seq))?
+    st.bind(4u32, bloodkit.sqlite.sql_text(event.workflow_id))?
+    st.bind(5u32, opt_text_param(event.from_state))?
+    st.bind(6u32, bloodkit.sqlite.sql_text(event.to_state))?
+    st.bind(7u32, bloodkit.sqlite.sql_text(event.action))?
+    st.bind(8u32, bloodkit.sqlite.sql_text(event.actor_id))?
+    st.bind(9u32, bloodkit.sqlite.sql_text(event.actor_role))?
+    st.bind(10u32, bloodkit.sqlite.sql_int(event.rev))?
+    st.bind(11u32, bloodkit.sqlite.sql_int(event.version))?
+    st.bind(12u32, bloodkit.sqlite.sql_text(event.idempotency_key))?
+    st.bind(13u32, opt_text_param(event.note))?
+    st.bind(14u32, bloodkit.sqlite.sql_bool(event.by_clock))?
+    st.bind(15u32, bloodkit.sqlite.sql_int(event.at))?
+    st.bind(16u32, bloodkit.sqlite.sql_int(event.spec_version.to_i64()))?
+    st.bind(17u32, opt_text_param(event.replay_json))?
+    st.bind(18u32, opt_text_param(event.patch_diff_json))?
+    drain_stmt(mut st, mut db)?
+    db.changes()
+}
+
+priv fn exec_prepared_save_idem(
+    mut db: bsqlite.Database,
+    mut st: bsqlite.Statement,
+    project_id: str,
+    instance_id: str,
+    idempotency_key: str,
+    result: bloodflows.core.StoredIdempotency,
+    created_at: i64,
+) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    st.reset(mut db)?
+    st.bind(1u32, bloodkit.sqlite.sql_text(project_id))?
+    st.bind(2u32, bloodkit.sqlite.sql_text(instance_id))?
+    st.bind(3u32, bloodkit.sqlite.sql_text(idempotency_key))?
+    st.bind(4u32, bloodkit.sqlite.sql_int(result.rev))?
+    st.bind(5u32, bloodkit.sqlite.sql_int(result.event_seq))?
+    st.bind(6u32, bloodkit.sqlite.sql_text(encode_string_vec(result.outbox_ids.view_of())))?
+    st.bind(7u32, bloodkit.sqlite.sql_text(result.request_hash))?
+    st.bind(8u32, bloodkit.sqlite.sql_int(created_at))?
+    drain_stmt(mut st, mut db)?
+    db.changes()
+}
+
+priv fn exec_prepared_enqueue_outbox_one(
+    mut db: bsqlite.Database,
+    mut st: bsqlite.Statement,
+    it: bloodflows.core.WorkflowOutboxItem,
+) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let mode_str = if it.is_test_mode { "test" } else { "live" }
+    st.reset(mut db)?
+    st.bind(1u32, bloodkit.sqlite.sql_text(it.project_id))?
+    st.bind(2u32, bloodkit.sqlite.sql_text(it.id))?
+    st.bind(3u32, bloodkit.sqlite.sql_text(it.instance_id))?
+    st.bind(4u32, bloodkit.sqlite.sql_text(it.workflow_id))?
+    st.bind(5u32, bloodkit.sqlite.sql_text(it.topic))?
+    st.bind(6u32, bloodkit.sqlite.sql_text(bloodflows.core.outbox_channel_key(it.channel)))?
+    st.bind(7u32, bloodkit.sqlite.sql_text(mode_str))?
+    st.bind(8u32, bloodkit.sqlite.sql_text(it.payload_json))?
+    st.bind(9u32, bloodkit.sqlite.sql_text(bloodflows.core.outbox_status_key(it.status)))?
+    st.bind(10u32, bloodkit.sqlite.sql_int(it.attempts))?
+    st.bind(11u32, bloodkit.sqlite.sql_int(it.max_attempts))?
+    st.bind(12u32, bloodkit.sqlite.sql_int(it.next_attempt_at))?
+    st.bind(13u32, opt_text_param(it.last_error))?
+    st.bind(14u32, bloodkit.sqlite.sql_int(it.created_at))?
+    st.bind(15u32, bloodkit.sqlite.sql_int(it.updated_at))?
+    drain_stmt(mut st, mut db)?
+    db.changes()
+}
+
+priv fn exec_prepared_update_outbox(
+    mut db: bsqlite.Database,
+    mut st: bsqlite.Statement,
+    item: bloodflows.core.WorkflowOutboxItem,
+) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    st.reset(mut db)?
+    st.bind(1u32, bloodkit.sqlite.sql_text(bloodflows.core.outbox_status_key(item.status)))?
+    st.bind(2u32, bloodkit.sqlite.sql_int(item.attempts))?
+    st.bind(3u32, bloodkit.sqlite.sql_int(item.next_attempt_at))?
+    st.bind(4u32, opt_text_param(item.last_error))?
+    st.bind(5u32, bloodkit.sqlite.sql_int(item.updated_at))?
+    st.bind(6u32, bloodkit.sqlite.sql_text(item.project_id))?
+    st.bind(7u32, bloodkit.sqlite.sql_text(item.id))?
+    drain_stmt(mut st, mut db)?
+    db.changes()
+}
+
+
+priv fn exec_prepared_requeue_dlq(
+    mut db: bsqlite.Database,
+    mut st: bsqlite.Statement,
+    project_id: str,
+    item_id: str,
+    now_ms: i64,
+) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    st.reset(mut db)?
+    st.bind(1u32, bloodkit.sqlite.sql_int(now_ms))?
+    st.bind(2u32, bloodkit.sqlite.sql_int(now_ms))?
+    st.bind(3u32, bloodkit.sqlite.sql_text(project_id))?
+    st.bind(4u32, bloodkit.sqlite.sql_text(item_id))?
+    drain_stmt(mut st, mut db)?
+    db.changes()
+}
+
+priv struct PreparedArchiveStmts {
+    st_top2: bsqlite.Statement,
+    st_old_rids: bsqlite.Statement,
+    st_del: bsqlite.Statement,
+}
+
+priv fn prepare_archive_stmts(
+    mut db: bsqlite.Database,
+) -> PreparedArchiveStmts needs { std.sys.Fs } fails { bloodflows.core.WorkflowError } {
+    let .Ok(s1) = move try db.prepare(SQL_ARCHIVE_TOP2_SEQ) else {
+        fail storage_err("archive_closed_events", "Failed preparing archive seq lookup.")
+    }
+    let .Ok(s2) = move try db.prepare(SQL_ARCHIVE_SELECT_OLD_ROWIDS) else {
+        bloodkit.sqlite.finish_statement_quiet(move s1, mut db)
+        fail storage_err("archive_closed_events", "Failed preparing archive rowid lookup.")
+    }
+    let .Ok(s3) = move try db.prepare(SQL_ARCHIVE_DELETE_OLD_BY_ROWID) else {
+        bloodkit.sqlite.finish_statement_quiet(move s1, mut db)
+        bloodkit.sqlite.finish_statement_quiet(move s2, mut db)
+        fail storage_err("archive_closed_events", "Failed preparing archive event delete.")
+    }
+    PreparedArchiveStmts { st_top2: move s1, st_old_rids: move s2, st_del: move s3 }
+}
+
+priv fn finish_archive_stmts(move s: PreparedArchiveStmts, mut db: bsqlite.Database) needs { std.sys.Fs } {
+    let PreparedArchiveStmts { st_top2, st_old_rids, st_del } = move s
+    bloodkit.sqlite.finish_statement_quiet(move st_del, mut db)
+    bloodkit.sqlite.finish_statement_quiet(move st_old_rids, mut db)
+    bloodkit.sqlite.finish_statement_quiet(move st_top2, mut db)
+}
+
+priv fn archive_collect_old_rowids(
+    mut db: bsqlite.Database,
+    mut st_old_rids: bsqlite.Statement,
+    project_id: str,
+    instance_id: str,
+    max_seq: i64,
+) -> Vec<i64> needs { std.sys.Fs } fails { bsqlite.Error } {
+    st_old_rids.reset(mut db)?
+    st_old_rids.bind(1u32, bloodkit.sqlite.sql_text(project_id))?
+    st_old_rids.bind(2u32, bloodkit.sqlite.sql_text(instance_id))?
+    st_old_rids.bind(3u32, bloodkit.sqlite.sql_int(max_seq))?
+    let rowids: Vec<i64> = []
+    while st_old_rids.step(mut db)? is .Row {
+        rowids.push(stmt_col_i64(st_old_rids, 0u32)?)
+    }
+    let _ = try st_old_rids.reset(mut db)
+    rowids
+}
+
+priv fn archive_one_instance_events(
+    mut db: bsqlite.Database,
+    mut stmts: PreparedArchiveStmts,
+    project_id: str,
+    instance_id: str,
+) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    stmts.st_top2.reset(mut db)?
+    stmts.st_top2.bind(1u32, bloodkit.sqlite.sql_text(project_id))?
+    stmts.st_top2.bind(2u32, bloodkit.sqlite.sql_text(instance_id))?
+    if !(stmts.st_top2.step(mut db)? is .Row) {
+        let _ = try stmts.st_top2.reset(mut db)
+        return 0u64
+    }
+    let max_seq = stmt_col_i64(stmts.st_top2, 0u32)?
+    let has_second = stmts.st_top2.step(mut db)? is .Row
+    let _ = try stmts.st_top2.reset(mut db)
+    if !has_second {
+        return 0u64
+    }
+    let rowids = archive_collect_old_rowids(mut db, mut stmts.st_old_rids, project_id, instance_id, max_seq)?
+    if rowids.is_empty() {
+        return 0u64
+    }
+    let deleted = 0u64
+    for rid in rowids {
+        stmts.st_del.reset(mut db)?
+        stmts.st_del.bind(1u32, bloodkit.sqlite.sql_int(rid))?
+        stmts.st_del.bind(2u32, bloodkit.sqlite.sql_text(project_id))?
+        stmts.st_del.bind(3u32, bloodkit.sqlite.sql_text(instance_id))?
+        drain_stmt(mut stmts.st_del, mut db)?
+        let changed = db.changes()
+        if changed > 0i64 { deleted = deleted + changed.to_u64() }
+    }
+    deleted
+}
+
+priv fn archive_fetch_chunk(
+    mut db: bsqlite.Database,
+    project_id: str,
+    state: str,
+    first_page: bool,
+    cur_ts: i64,
+    cur_id: str,
+    chunk_size: i64,
+) -> Vec<(str, i64)> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let out: Vec<(str, i64)> = []
+    if !first_page {
+        let p_tie: Vec<bsqlite.OwnedVal> = [
+            bloodkit.sqlite.sql_text(project_id),
+            bloodkit.sqlite.sql_text(state),
+            bloodkit.sqlite.sql_int(cur_ts),
+            bloodkit.sqlite.sql_text(cur_id),
+            bloodkit.sqlite.sql_int(chunk_size),
+        ]
+        let rs_tie = db.query_params(SQL_ARCHIVE_IDS_TIE, p_tie.view_of())?
+        for row in rs_tie.rows {
+            out.push((bloodkit.sqlite.row_str(row, 0u64), bloodkit.sqlite.row_i64(row, 1u64)))
+        }
+        if out.len().to_i64() >= chunk_size {
+            return out
+        }
+    }
+    let rem = chunk_size - out.len().to_i64()
+    let p_old: Vec<bsqlite.OwnedVal> = [
+        bloodkit.sqlite.sql_text(project_id),
+        bloodkit.sqlite.sql_text(state),
+        bloodkit.sqlite.sql_int(cur_ts),
+        bloodkit.sqlite.sql_int(rem),
+    ]
+    let rs_old = db.query_params(SQL_ARCHIVE_IDS_OLDER, p_old.view_of())?
+    for row in rs_old.rows {
+        out.push((bloodkit.sqlite.row_str(row, 0u64), bloodkit.sqlite.row_i64(row, 1u64)))
+    }
+    out
+}
+
+priv fn archive_state_events_batched(
+    mut db: bsqlite.Database,
+    mut stmts: PreparedArchiveStmts,
+    project_id: str,
+    state: str,
+    older_than_ms: i64,
+) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let deleted = 0u64
+    let first_page = true
+    let cur_ts = older_than_ms
+    let cur_id = ""
+    loop {
+        let chunk = archive_fetch_chunk(mut db, project_id, state, first_page, cur_ts, cur_id.clone(), 500i64)?
+        let n_rows = chunk.len()
+        if n_rows == 0u64 {
+            break
+        }
+        for pair in chunk {
+            let (inst_id, upd) = pair
+            cur_ts = upd
+            cur_id = inst_id.clone()
+            deleted = deleted + archive_one_instance_events(mut db, mut stmts, project_id, inst_id)?
+        }
+        first_page = false
+        if n_rows < 500u64 {
+            break
+        }
+    }
+    deleted
+}

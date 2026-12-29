@@ -1,0 +1,305 @@
+namespace bloodflows.core
+
+priv fn sign_digest(secret: str, message: str) -> str {
+    let k: [u8] = secret
+    let m: [u8] = message
+    std.enc.hex_32(std.crypto.hmac_sha256(k, m))
+}
+
+priv fn signatures_match(expected: str, actual: str) -> bool {
+    let a: [u8] = expected
+    let b: [u8] = actual
+    std.crypto.ct_eq(a, b)
+}
+
+priv fn valid_signed_time(now: i64, at: i64, tolerance: i64) -> bool {
+    if now < 0i64 || at < 0i64 || tolerance < 0i64 { return false }
+    if at > now { at - now <= tolerance } else { now - at <= tolerance }
+}
+
+pub fn sign_webhook(raw_body: str, secret: str, at_s: i64) -> str fails { WorkflowError } {
+    if secret.len() < 32u64 || at_s < 0i64 {
+        fail signature_error()
+    }
+    let mac = sign_digest(secret, "$at_s.$raw_body")
+    "t=$at_s,v1=$mac"
+}
+
+/// Limits for check_webhook_signature. The defaults fit Stripe-style headers during
+/// key rotation. max_signatures is capped at MAX_WEBHOOK_SIGNATURES. Lower
+/// min_secret_len only for providers that issue shorter secrets.
+pub struct WebhookVerifyOptions {
+    pub tolerance_s: i64 = 300i64,
+    pub min_secret_len: u64 = 32u64,
+    pub max_header_len: u64 = 4096u64,
+    pub max_signatures: u64 = 8u64,
+}
+
+/// Why a t=,v1= header was accepted or refused. Only Verified means the body is authentic.
+@derive(Eq, Show)
+pub enum WebhookSigCheck {
+    Verified,
+    MissingSecretOrHeader,
+    SecretTooShort,
+    HeaderTooLarge,
+    Malformed,
+    MissingTimestamp,
+    InvalidTimestamp,
+    MissingSignature,
+    OutsideTolerance,
+    Mismatch,
+}
+
+// One comma-separated "key=value" item that starts at `from`, blanks trimmed.
+// An item without "=" has an empty key, so it matches no scheme.
+priv struct SigItem {
+    end: u64,
+    ks: u64,
+    ke: u64,
+    vs: u64,
+    ve: u64,
+}
+
+priv fn is_blank(b: u8) -> bool { b == 32u8 || b == 9u8 }
+
+priv fn trim_start_at(h: [u8], from: u64, to: u64) -> u64 {
+    let i = from
+    while i < to && is_blank(h[i]) { i += 1u64 }
+    i
+}
+
+priv fn trim_end_at(h: [u8], from: u64, to: u64) -> u64 {
+    let i = to
+    while i > from && is_blank(h[i - 1u64]) { i -= 1u64 }
+    i
+}
+
+priv fn sig_item(h: [u8], from: u64) -> SigItem {
+    let end = std.bytes.find_byte(h, from, h.len, 44u8)
+    let eq = std.bytes.find_byte(h, from, end, 61u8)
+    let ks = trim_start_at(h, from, eq)
+    if eq == end { return SigItem { end: end, ks: ks, ke: ks, vs: end, ve: end } }
+    let vs = trim_start_at(h, eq + 1u64, end)
+    SigItem { end: end, ks: ks, ke: trim_end_at(h, ks, eq), vs: vs, ve: trim_end_at(h, vs, end) }
+}
+
+priv fn item_is_t(h: [u8], it: SigItem) -> bool { it.ke == it.ks + 1u64 && h[it.ks] == 116u8 }
+
+priv fn item_is_v1(h: [u8], it: SigItem) -> bool {
+    it.ke == it.ks + 2u64 && h[it.ks] == 118u8 && h[it.ks + 1u64] == 49u8 && it.ve > it.vs
+}
+
+// Plain decimal seconds only: no sign, at most 18 digits, so it cannot overflow.
+priv fn item_seconds(h: [u8], it: SigItem) -> Option<i64> {
+    if it.vs >= it.ve || it.ve - it.vs > 18u64 { return .None }
+    let acc = 0i64
+    for i in it.vs..it.ve {
+        let b = h[i]
+        if b < 48u8 || b > 57u8 { return .None }
+        acc = acc * 10i64 + (b - 48u8).to_i64()
+    }
+    .Some(acc)
+}
+
+/// v1 values compared per header, at most. Later ones are ignored, so work stays bounded.
+pub const MAX_WEBHOOK_SIGNATURES: u64 = 8u64
+
+priv struct SignedHeader {
+    at: i64,
+    // The t= digits exactly as sent; the MAC covers these bytes, a ".", then the body.
+    t_from: u64,
+    t_to: u64,
+    count: u64,
+    starts: [u64; 8],
+    ends: [u64; 8],
+}
+
+// Reads "t=<s>,v1=<hex>[,v1=<hex>...]" in one pass, without copying: the signed time
+// and where the first max_sigs v1 values sit. Unknown schemes such as v0 are skipped.
+priv fn signed_header(h: [u8], max_sigs: u64) -> Result<SignedHeader, WebhookSigCheck> {
+    let limit = if max_sigs < MAX_WEBHOOK_SIGNATURES { max_sigs } else { MAX_WEBHOOK_SIGNATURES }
+    let at: Option<i64> = .None
+    let t_from = 0u64
+    let t_to = 0u64
+    let count = 0u64
+    let starts: [u64; 8] = [0u64; 8]
+    let ends: [u64; 8] = [0u64; 8]
+    let pos = 0u64
+    while pos < h.len {
+        let it = sig_item(h, pos)
+        pos = it.end + 1u64
+        if item_is_t(h, it) {
+            let .Some(t) = item_seconds(h, it) else { return .Err(.InvalidTimestamp) }
+            if at is .Some(prev) {
+                if prev != t { return .Err(.Malformed) }
+                continue
+            }
+            at = .Some(t)
+            t_from = it.vs
+            t_to = it.ve
+        } else if item_is_v1(h, it) && count < limit {
+            starts[count] = it.vs
+            ends[count] = it.ve
+            count += 1u64
+        }
+    }
+    let .Some(t) = at else { return .Err(.MissingTimestamp) }
+    if count == 0u64 { return .Err(.MissingSignature) }
+    .Ok(SignedHeader { at: t, t_from: t_from, t_to: t_to, count: count, starts: starts, ends: ends })
+}
+
+priv fn lower_hex_nibble(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 { return .Some(b - 48u8) }
+    if b >= 97u8 && b <= 102u8 { return .Some(b - 87u8) }
+    .None
+}
+
+// Constant time in the MAC: every byte is compared, differences are OR-ed together.
+priv fn hex_span_is(h: [u8], from: u64, to: u64, mac: [u8; 32]) -> bool {
+    if to - from != 64u64 { return false }
+    let diff = 0u8
+    for i in 0u64..32u64 {
+        let .Some(hi) = lower_hex_nibble(h[from + 2u64 * i]) else { return false }
+        let .Some(lo) = lower_hex_nibble(h[from + 2u64 * i + 1u64]) else { return false }
+        diff = diff | (((hi << 4u8) | lo) ^ mac[i])
+    }
+    diff == 0u8
+}
+
+priv fn any_v1_is(h: [u8], signed: SignedHeader, mac: [u8; 32]) -> bool {
+    for i in 0u64..signed.count {
+        if hex_span_is(h, signed.starts[i], signed.ends[i], mac) { return true }
+    }
+    false
+}
+
+// HMAC over "<t digits>.<body>" without copying the body into a new string.
+priv fn signed_mac(secret: str, h: [u8], signed: SignedHeader, raw_body: str) -> [u8; 32] {
+    let k: [u8] = secret
+    let body: [u8] = raw_body
+    let mac = std.crypto.HmacSha256.new(k)
+    mac.update(h[signed.t_from..signed.t_to])
+    let dot: [u8; 1] = [46u8]
+    mac.update(dot)
+    mac.update(body)
+    mac.finish()
+}
+
+priv fn hmac_of(secret: str, message: str) -> [u8; 32] {
+    let k: [u8] = secret
+    let m: [u8] = message
+    std.crypto.hmac_sha256(k, m)
+}
+
+/// Verifies a "t=<unix seconds>,v1=<hex hmac_sha256(secret, t.body)>" header over the raw
+/// body. Any v1 value may match, so senders can sign with old and new secrets during rotation.
+pub fn check_webhook_signature(raw_body: str, header: str, secret: str, now_s: i64, opts: WebhookVerifyOptions) -> WebhookSigCheck {
+    if secret.is_empty() || header.is_empty() { return .MissingSecretOrHeader }
+    if secret.len() < opts.min_secret_len { return .SecretTooShort }
+    if header.len() > opts.max_header_len { return .HeaderTooLarge }
+    let h: [u8] = header
+    let signed = match signed_header(h, opts.max_signatures) {
+        .Ok(parsed) => parsed,
+        .Err(why) => return why,
+    }
+    if !valid_signed_time(now_s, signed.at, opts.tolerance_s) { return .OutsideTolerance }
+    if any_v1_is(h, signed, signed_mac(secret, h, signed, raw_body)) { .Verified } else { .Mismatch }
+}
+
+/// True when check_webhook_signature returns Verified under the default limits.
+pub fn verify_webhook_signature(raw_body: str, header: str, secret: str, now_s: i64, tolerance_s: i64) -> bool {
+    check_webhook_signature(raw_body, header, secret, now_s, WebhookVerifyOptions { tolerance_s: tolerance_s }) == .Verified
+}
+
+/// "sha256=<hex hmac_sha256(secret, body)>", the untimed scheme GitHub and many stores use.
+pub fn sign_hmac_sha256_header(raw_body: str, secret: str) -> str fails { WorkflowError } {
+    if secret.len() < 32u64 { fail signature_error() }
+    "sha256=${sign_digest(secret, raw_body)}"
+}
+
+/// Verifies "sha256=<hex>" (or bare lowercase hex) over the raw body. It carries no
+/// timestamp, so deduplicate deliveries by event id to stop replays.
+pub fn verify_hmac_sha256_header(raw_body: str, header: str, secret: str, min_secret_len: u64) -> bool {
+    if secret.is_empty() || secret.len() < min_secret_len || header.len() > 128u64 { return false }
+    let h: [u8] = header
+    let from = trim_start_at(h, 0u64, h.len)
+    let to = trim_end_at(h, from, h.len)
+    let hex_from = if header[from..to].starts_with("sha256=") { from + 7u64 } else { from }
+    hex_span_is(h, hex_from, to, hmac_of(secret, raw_body))
+}
+
+pub fn verify_slack_signature(raw_body: str, timestamp: str, signature: str, secret: str, now_s: i64) -> bool {
+    if secret.len() < 32u64 || timestamp.len() > 19u64 || signature.len() != 67u64 { return false }
+    let parsed_at: Option<i64> = try std.num.parse_i64(timestamp)
+    let .Some(at) = parsed_at else { return false }
+    if !valid_signed_time(now_s, at, 300i64) || timestamp != "$at" { return false }
+    let mac = sign_digest(secret, "v0:$timestamp:$raw_body")
+    signatures_match("v0=$mac", signature)
+}
+
+pub fn signature_error() -> WorkflowError {
+    wf_error(.RoleForbidden, 401u16, "Invalid callback", "Signature, expiry or scope mismatch.", "Request a fresh authorization.")
+}
+
+// Each grant authorizes exactly one action and principal. Alternative grants
+// for the same handle compete for one durable receipt.
+@derive(Eq, Show)
+pub struct WaitpointToken {
+    pub project_id: str,
+    pub handle: str,
+    pub action: str,
+    pub actor_id: str,
+    pub actor_role: str,
+    pub expected_version: i64,
+    pub expires_at: i64,
+    pub require_human_confirm: bool,
+}
+
+priv fn grant_payload(t: WaitpointToken) -> str fails { WorkflowError } {
+    assert_valid_project_id(t.project_id)?
+    assert_valid_identifier("handle", t.handle, 120u64)?
+    assert_valid_identifier("action", t.action, 160u64)?
+    assert_valid_identifier("actor", t.actor_id, MAX_ACTOR_ID_LENGTH)?
+    assert_valid_identifier("role", t.actor_role, 160u64)?
+    if t.expires_at <= 0i64 || t.expected_version < 0i64 { fail signature_error() }
+    let confirm = if t.require_human_confirm { "1" } else { "0" }
+    "${t.project_id}|${t.handle}|${t.action}|${t.actor_id}|${t.actor_role}|${t.expected_version}|${t.expires_at}|$confirm"
+}
+
+pub fn sign_waitpoint(t: WaitpointToken, key: str) -> str fails { WorkflowError } {
+    if key.len() < 32u64 { fail signature_error() }
+    let payload = grant_payload(t)?
+    let bytes: [u8] = payload
+    let body = std.enc.base64_str(bytes, .UrlNoPad)
+    let mac = sign_digest(key, "bf_wp_$body")
+    "bf_wp_$body.$mac"
+}
+
+priv fn decode_grant(raw: str) -> WaitpointToken fails { WorkflowError } {
+    let parts = std.text.split(raw, "|")
+    if parts.len() != 8u64 { fail signature_error() }
+    let parsed_version: Option<i64> = try std.num.parse_i64(parts[5u64])
+    let .Some(version) = parsed_version else { fail signature_error() }
+    let parsed_exp: Option<i64> = try std.num.parse_i64(parts[6u64])
+    let .Some(exp) = parsed_exp else { fail signature_error() }
+    let t = WaitpointToken {
+        project_id: parts[0u64].clone(), handle: parts[1u64].clone(), action: parts[2u64].clone(),
+        actor_id: parts[3u64].clone(), actor_role: parts[4u64].clone(),
+        expected_version: version, expires_at: exp, require_human_confirm: parts[7u64] == "1",
+    }
+    if grant_payload(t)? != raw { fail signature_error() }
+    t
+}
+
+pub fn verify_waitpoint(token: str, key: str, project: str, now_ms: i64) -> WaitpointToken fails { WorkflowError } {
+    if key.len() < 32u64 || token.len() > 2048u64 || !token.starts_with("bf_wp_") { fail signature_error() }
+    let parts = std.text.split(token, ".")
+    if parts.len() != 2u64 { fail signature_error() }
+    if !signatures_match(sign_digest(key, parts[0u64]), parts[1u64]) { fail signature_error() }
+    let payload = parts[0u64][6u64..parts[0u64].len()]
+    let bytes: [u8] = payload
+    let .Ok(raw) = try std.enc.base64_decode_vec(bytes, .UrlNoPad) else { fail signature_error() }
+    let t = decode_grant(std.text.from_utf8_lossy(raw.view_of()))?
+    if t.project_id != project || now_ms < 0i64 || now_ms >= t.expires_at { fail signature_error() }
+    t
+}

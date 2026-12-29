@@ -1,0 +1,67 @@
+namespace bloodflows.adapters
+
+priv fn schema_fingerprint(mut s: SqliteWorkflowStore) -> str needs { std.sys.Fs } {
+    let out = ""
+    let .Ok(rs) = try s.db.query("SELECT type, name, tbl_name, coalesce(sql,'') FROM sqlite_master ORDER BY type, name") else { return "query failed" }
+    for r in rs.rows {
+        out.push("${bloodkit.sqlite.row_str(r, 0u64)}|${bloodkit.sqlite.row_str(r, 1u64)}|${bloodkit.sqlite.row_str(r, 2u64)}|${bloodkit.sqlite.row_str(r, 3u64)}\n")
+    }
+    let .Ok(v) = try s.db.query("SELECT group_concat(version, ',') FROM workflow_schema") else { return "version failed" }
+    out.push("versions=${bloodkit.sqlite.row_str(v.rows[0u64], 0u64)}\n")
+    let .Ok(fk) = try s.db.query("PRAGMA foreign_keys") else { return "pragma failed" }
+    out.push("foreign_keys=${bloodkit.sqlite.row_i64(fk.rows[0u64], 0u64)}\n")
+    out
+}
+
+test "a store opened from the schema image matches a freshly migrated store" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bf-schema-img")?
+        let root = dir.path()
+        defer std.test.TempDir.close_quiet(move dir)
+        let .Some(img) = workflow_schema_image(root) else { assert false; return }
+        assert img.len() > 0u64
+        // The scratch file is deleted once the image is read.
+        let .Ok(left) = try std.sys.Fs.list(root) else { assert false; return }
+        assert left.is_empty()
+
+        let .Ok(fresh) = move try SqliteWorkflowStore.open_memory() else { assert false; return }
+        defer SqliteWorkflowStore.close(move fresh)
+        let .Ok(a) = move try SqliteWorkflowStore.open_memory_image(img) else { assert false; return }
+        defer SqliteWorkflowStore.close(move a)
+        let .Ok(b) = move try SqliteWorkflowStore.open_memory_image(img) else { assert false; return }
+        defer SqliteWorkflowStore.close(move b)
+        let want = schema_fingerprint(mut fresh)
+        assert want.contains("idx_wf_incidents_open") && want.contains("trg_wf_incidents_open_upd")
+        assert want.ends_with("foreign_keys=1\n")
+        assert schema_fingerprint(mut a) == want
+        assert schema_fingerprint(mut b) == want
+
+        // Copies are independent: a write in one is not seen by the other.
+        let .Ok(c) = try bloodflows.core.compile_workflow(test_money_approval_spec()) else { assert false; return }
+        let create = bloodflows.core.CreateInstanceRequest {
+            id: "img-1", project_id: "tenant", actor_id: "alice", actor_role: "creator",
+            idempotency_key: "img-c1", now_ms: 0i64, is_test_mode: true,
+        }
+        assert (try sqlite_create_workflow_instance(c, mut a, create)).is_ok()
+        assert (try a.get_instance("tenant", "img-1")) is .Ok(.Some(_))
+        assert (try b.get_instance("tenant", "img-1")) is .Ok(.None)
+    }
+}
+
+test "verify falls back to fresh stores when no schema image can be built" {
+    provide { std.sys.Host } {
+        assert workflow_schema_image("/nonexistent-bf-schema-dir/deeper").is_none()
+        let spec = test_money_approval_spec()
+        let fallback = verify_workflow_spec_sqlite_image(spec, .None)
+        assert fallback.ok && fallback.formal_ok && fallback.classes.len() == 8u64
+        let dir = std.r#test.TempDir.with_prefix("bf-schema-img-verify")?
+        let root = dir.path()
+        defer std.test.TempDir.close_quiet(move dir)
+        let shared = verify_workflow_spec_sqlite_image(spec, workflow_schema_image(root))
+        assert shared.ok && shared.formal_ok && shared.classes.len() == 8u64
+        for i in 0u64..8u64 {
+            assert shared.classes[i].passed == fallback.classes[i].passed
+            assert shared.classes[i].detail == fallback.classes[i].detail
+        }
+    }
+}

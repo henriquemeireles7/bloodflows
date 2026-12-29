@@ -1,0 +1,172 @@
+namespace bloodflows.cli
+
+struct DevAssets {
+    page: str,
+    script: str,
+}
+
+priv fn dev_assets(root: str) -> Result<DevAssets, str> needs { std.sys.Fs } {
+    let source: Option<str> = try std.sys.Fs.read_text(std.path.join(root, "playground/index.html"))
+    let extension: Option<str> = try std.sys.Fs.read_text(std.path.join(root, "web/dev.js"))
+    let .Some(html) = source else { return .Err("Missing playground/index.html. Pass --assets <bloodflows checkout>.") }
+    let .Some(js) = extension else { return .Err("Missing web/dev.js. Pass --assets <bloodflows checkout>.") }
+    let .Ok(start) = try html.find("<script>") else { return .Err("Missing playground script") }
+    let .Ok(end) = try html.find("</script>") else { return .Err("Incomplete playground script") }
+    if end <= start + 8u64 { return .Err("Invalid playground") }
+    // Serve scripts from the same origin. Leave the offline HTML byte-for-byte unchanged.
+    // The dev response sets CSP in HTTP headers instead of the offline meta element.
+    let .Ok(meta) = try html.find("<meta http-equiv=\"Content-Security-Policy\"") else { return .Err("Missing offline policy") }
+    let .Ok(title) = try html.find("<title>") else { return .Err("Missing title") }
+    if title <= meta || title >= start { return .Err("Invalid document header") }
+    let page = html[0u64..meta].clone()
+    page.push(html[title..start])
+    let live = bloodui.core.render_button(bloodui.core.ButtonProps { label: "Live DB", id: "inspect-db" })
+    let build = bloodui.core.render_button(bloodui.core.ButtonProps { label: "Spec Builder", id: "design-spec" })
+    page = page.replace("<div class=\"top-actions\">", "<div class=\"top-actions\">$live$build")
+    page.push("<script src=\"/cockpit.js\"></script>")
+    page.push(html[end + 9u64..html.len()])
+    let script = html[start + 8u64..end].clone()
+    script.push("\n")
+    script.push(js)
+    .Ok(DevAssets { page, script })
+}
+
+priv fn inspector_api(path: str, mut db: bsqlite.Database) -> bloodkit.http.HttpResponse needs { std.sys.Fs } {
+    match try inspect_db(mut db, path) {
+        .Ok(reply) => reply,
+        .Err(_) => bloodkit.http.error_response(503u16, "Database or table unavailable"),
+    }
+}
+
+fn dev_route(req: bloodkit.http.HttpRequest, cfg: bloodkit.http.ServerConfig, assets: DevAssets, mut db: bsqlite.Database) -> bloodkit.http.HttpResponse needs { std.sys.Fs } {
+    if bloodkit.http.check_request_security(req, cfg) is .Some(err) { return err }
+    if req.method != "GET" { return bloodkit.http.error_response(405u16, "Inspector is read-only") }
+    if req.host != "127.0.0.1:${cfg.port}" { return bloodkit.http.error_response(403u16, "Expected loopback host") }
+    if req.fetch_site == "cross-site" || req.fetch_site == "same-site" {
+        return bloodkit.http.error_response(403u16, "Only same-origin inspector requests are allowed")
+    }
+    match req.path {
+        "/" => bloodkit.http.html_response(200u16, assets.page),
+        "/api/draft" => verify_draft(req.query),
+        "/cockpit.js" => bloodkit.http.HttpResponse { body: assets.script.clone(), content_type: "text/javascript; charset=utf-8" },
+        _ => inspector_api(req.path, mut db),
+    }
+}
+
+priv const DEV_USAGE: str = "Usage: dev (--db <path> | --demo) [--port <port>] [--assets <root>]\n"
+
+priv fn dev_server(db: str, port: u16, assets: DevAssets, move stop: Option<std.sys.SignalWatcher>) -> CliOutput needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Stdio, std.sys.Signals } {
+    let .Ok((listener, actual)) = move try bloodkit.http.bind_listener("127.0.0.1", port) else {
+        dev_stop_close(move stop)
+        return err_out("Cannot bind loopback listener.\n")
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    // One read-only handle serves every request; each autocommit read sees the latest commit.
+    let .Ok(handle) = move try bsqlite.Database.open(db) else {
+        dev_stop_close(move stop)
+        return err_out("Cannot open the workflow database.\n")
+    }
+    defer bsqlite.Database.close(move handle)
+    let cfg = bloodkit.http.ServerConfig { port: actual }
+    let _ = try std.sys.Stdio.write_err_bytes(std.bytes.of_str("Read-only cockpit http://127.0.0.1:$actual/\n"))
+    if dev_loop(listener, cfg, assets, db, mut handle, move stop) {
+        return CliOutput { exit_code: 0u8, stdout: "", stderr: "Inspector stopped.\n" }
+    }
+    err_out("Inspector listener stopped.\n")
+}
+
+// What dev serves: the caller's database, or a fresh seeded demo store.
+enum DevSource {
+    Db(str),
+    Demo,
+}
+
+struct DevArgs {
+    source: DevSource,
+    root: str = ".",
+    port: u16 = 4173u16,
+}
+
+fn parse_dev_args(args: [str]) -> Result<DevArgs, str> {
+    let db = ""
+    let demo = false
+    let root = "."
+    let port = 4173u16
+    let i = 0u64
+    while i < args.len {
+        if args[i] == "--demo" {
+            demo = true
+            i += 1u64
+            continue
+        }
+        if i + 1u64 >= args.len { return .Err(DEV_USAGE) }
+        let value = args[i + 1u64]
+        match args[i] {
+            "--db" => db = value.clone(),
+            "--assets" => root = value.clone(),
+            "--port" => {
+                let parsed: Option<u64> = try std.num.parse_u64(value)
+                let n = parsed ?? 0u64
+                if n == 0u64 || n > 65535u64 { return .Err("Invalid port.\n") }
+                port = n.to_u16()
+            },
+            _ => return .Err("Unknown dev option. Only read-only inspection is supported.\n"),
+        }
+        i += 2u64
+    }
+    if demo && !db.is_empty() {
+        return .Err("Cannot combine --demo with --db: --demo serves its own fresh temporary store, not your database. Fix: drop --db to try the demo, or drop --demo to inspect $db.\n")
+    }
+    let source = if demo { DevSource.Demo } else if db.is_empty() { return .Err("Missing --db or --demo. $DEV_USAGE") } else { DevSource.Db(db) }
+    .Ok(DevArgs { source: source, root: root, port: port })
+}
+
+// Seeds a fresh store under `base`, serves it, and deletes it when the server stops.
+// The caller opens `stop` before seeding, so Ctrl+C during seeding is queued, not fatal.
+priv fn dev_demo(base: str, port: u16, assets: DevAssets, move stop: Option<std.sys.SignalWatcher>) -> CliOutput needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.sys.Random } {
+    let now_ms = std.sys.Clock.wall().ns / 1000000i64
+    let demo = match seed_demo_store(base, now_ms) {
+        .Ok(d) => d,
+        .Err(msg) => {
+            dev_stop_close(move stop)
+            return err_out("Cannot create the demo store: $msg. Fix: make XDG_RUNTIME_DIR (or, when unset, TMPDIR) a writable directory, or use --db <path>.\n")
+        },
+    }
+    let out = if dev_stop_requested(stop) {
+        dev_stop_close(move stop)
+        CliOutput { exit_code: 0u8, stdout: "", stderr: "Stopped before the inspector started.\n" }
+    } else {
+        let _ = try std.sys.Stdio.write_err_bytes(std.bytes.of_str("Demo store with fake data (deleted on Ctrl+C): ${demo.db}\n"))
+        dev_server(demo.db, port, assets, move stop)
+    }
+    if remove_demo_store(demo) {
+        out.stderr.push("Removed demo store ${demo.dir}.\n")
+    } else {
+        out.stderr.push("Could not remove demo store ${demo.dir}. Delete it by hand.\n")
+    }
+    out
+}
+
+fn cmd_dev(args: [str]) -> CliOutput needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.sys.Env, std.sys.Random } {
+    let opts = match parse_dev_args(args) {
+        .Ok(o) => o,
+        .Err(msg) => return err_out(msg),
+    }
+    if opts.source is .Db(db) {
+        let .Ok(true) = try std.sys.Fs.exists(db) else {
+            return err_out("No database at $db. Fix: pass --db <path> to the SQLite file of a bloodflows store (SqliteWorkflowStore.open_wal), or try --demo.\n")
+        }
+        if (try read_inspector(db, "/api/instances")) is .Err(_) {
+            return err_out("Cannot read workflow tables in $db. Fix: pass a database written by a bloodflows SQLite store; dev opens it read-only.\n")
+        }
+    }
+    // Resolve the page first, so a missing checkout never leaves a demo store behind.
+    let assets = match dev_assets(opts.root) {
+        .Ok(a) => a,
+        .Err(msg) => return err_out("$msg\n"),
+    }
+    match opts.source {
+        .Demo => dev_demo(demo_base(), opts.port, assets, dev_stop_watch()),
+        .Db(db) => dev_server(db, opts.port, assets, dev_stop_watch()),
+    }
+}

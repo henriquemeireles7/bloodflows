@@ -1,0 +1,576 @@
+namespace bloodflows.adapters
+
+const SQL_SELECT_SCHEDULE_COLS: str = "SELECT project_id, id, workflow_id, cron_expr, actor_id, actor_role, is_test_mode, enabled, next_fire_at_ms, last_fired_at_ms, created_at, updated_at FROM workflow_schedules"
+
+@derive(Eq, Show)
+pub struct WorkflowSchedule {
+    pub project_id: str,
+    pub id: str,
+    pub workflow_id: str,
+    pub cron_expr: str,
+    pub actor_id: str,
+    pub actor_role: str,
+    pub is_test_mode: bool,
+    pub enabled: bool,
+    pub next_fire_at_ms: i64,
+    pub last_fired_at_ms: Option<i64>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+@derive(Eq, Show)
+pub struct RegisterScheduleRequest {
+    pub project_id: str,
+    pub id: str,
+    pub workflow_id: str,
+    pub cron_expr: str,
+    pub actor_id: str,
+    pub actor_role: str,
+    pub is_test_mode: bool = false,
+    pub now_ms: i64,
+}
+
+@derive(Eq, Show)
+pub struct ScheduledFire {
+    pub schedule_id: str,
+    pub workflow_id: str,
+    pub instance_id: str,
+    pub fire_at_ms: i64,
+    pub next_fire_at_ms: i64,
+    pub replayed: bool,
+}
+
+@derive(Eq, Show)
+pub struct ScheduleTickReport {
+    pub fired: Vec<ScheduledFire>,
+    pub skipped_missing_spec: u64,
+    pub skipped_disabled: u64,
+    pub failed_count: u64,
+}
+
+priv fn decode_schedule_row(row: bsqlite.OutRow) -> WorkflowSchedule {
+    WorkflowSchedule {
+        project_id: bloodkit.sqlite.row_str(row, 0u64),
+        id: bloodkit.sqlite.row_str(row, 1u64),
+        workflow_id: bloodkit.sqlite.row_str(row, 2u64),
+        cron_expr: bloodkit.sqlite.row_str(row, 3u64),
+        actor_id: bloodkit.sqlite.row_str(row, 4u64),
+        actor_role: bloodkit.sqlite.row_str(row, 5u64),
+        is_test_mode: bloodkit.sqlite.row_i64(row, 6u64) != 0i64,
+        enabled: bloodkit.sqlite.row_i64(row, 7u64) != 0i64,
+        next_fire_at_ms: bloodkit.sqlite.row_i64(row, 8u64),
+        last_fired_at_ms: row_opt_i64(row, 9u64),
+        created_at: bloodkit.sqlite.row_i64(row, 10u64),
+        updated_at: bloodkit.sqlite.row_i64(row, 11u64),
+    }
+}
+
+priv fn validate_schedule_request(req: RegisterScheduleRequest) -> i64 fails { bloodflows.core.WorkflowError } {
+    bloodflows.core.assert_valid_project_id(req.project_id)?
+    bloodflows.core.assert_valid_identifier("schedule_id", req.id, bloodflows.core.MAX_SCHEDULE_ID_LENGTH)?
+    bloodflows.core.assert_valid_identifier("workflow_id", req.workflow_id, bloodflows.core.MAX_INSTANCE_ID_LENGTH)?
+    bloodflows.core.assert_valid_identifier("actor_id", req.actor_id, bloodflows.core.MAX_ACTOR_ID_LENGTH)?
+    bloodflows.core.assert_valid_identifier("actor_role", req.actor_role, bloodflows.core.MAX_ACTOR_ID_LENGTH)?
+    let cron = bloodflows.core.parse_cron(req.cron_expr)?
+    bloodflows.core.next_fire_after(cron, req.now_ms)?
+}
+
+priv fn schedule_matches_req(existing: WorkflowSchedule, req: RegisterScheduleRequest) -> bool {
+    existing.workflow_id == req.workflow_id
+        && existing.cron_expr == req.cron_expr
+        && existing.actor_id == req.actor_id
+        && existing.actor_role == req.actor_role
+        && existing.is_test_mode == req.is_test_mode
+}
+
+priv fn load_schedule_in_tx(
+    mut store: SqliteWorkflowStore,
+    project_id: str,
+    schedule_id: str,
+) -> Option<WorkflowSchedule> needs { std.sys.Fs } fails { bloodflows.core.WorkflowError } {
+    let sql = "$SQL_SELECT_SCHEDULE_COLS WHERE project_id = ?1 AND id = ?2"
+    let params: Vec<bsqlite.OwnedVal> = [
+        bloodkit.sqlite.sql_text(project_id),
+        bloodkit.sqlite.sql_text(schedule_id),
+    ]
+    let .Ok(rs) = try store.db.query_params(sql, params.view_of()) else {
+        fail storage_err("get_schedule", "Cannot read workflow_schedules row.")
+    }
+    if rs.rows.is_empty() { return .None }
+    .Some(decode_schedule_row(rs.rows[0u64]))
+}
+
+priv fn register_schedule_in_tx(
+    mut store: SqliteWorkflowStore,
+    req: RegisterScheduleRequest,
+    next_fire_at_ms: i64,
+) -> WorkflowSchedule needs { std.sys.Fs } fails { bloodflows.core.WorkflowError } {
+    if load_schedule_in_tx(mut store, req.project_id, req.id)? is .Some(existing) {
+        if schedule_matches_req(existing, req) {
+            return existing
+        }
+        fail bloodflows.core.wf_error(
+            .AlreadyExists,
+            409u16,
+            "Workflow schedule \"${req.id}\" already exists with different parameters",
+            "Re-registering an existing schedule_id with changed workflow, cron, or actor is refused.",
+            "Delete the schedule first or register under a new schedule_id.",
+        )
+    }
+    let test_flag = if req.is_test_mode { 1i64 } else { 0i64 }
+    let sql = "INSERT INTO workflow_schedules (project_id, id, workflow_id, cron_expr, actor_id, actor_role, is_test_mode, enabled, next_fire_at_ms, last_fired_at_ms, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8, NULL, ?9, ?9)"
+    let params: Vec<bsqlite.OwnedVal> = [
+        bloodkit.sqlite.sql_text(req.project_id),
+        bloodkit.sqlite.sql_text(req.id),
+        bloodkit.sqlite.sql_text(req.workflow_id),
+        bloodkit.sqlite.sql_text(req.cron_expr),
+        bloodkit.sqlite.sql_text(req.actor_id),
+        bloodkit.sqlite.sql_text(req.actor_role),
+        bloodkit.sqlite.sql_int(test_flag),
+        bloodkit.sqlite.sql_int(next_fire_at_ms),
+        bloodkit.sqlite.sql_int(req.now_ms),
+    ]
+    if (try store.db.exec_params(sql, params.view_of())).is_err() {
+        fail storage_err("register_schedule", "Cannot insert workflow schedule.")
+    }
+    WorkflowSchedule {
+        project_id: req.project_id.clone(),
+        id: req.id.clone(),
+        workflow_id: req.workflow_id.clone(),
+        cron_expr: req.cron_expr.clone(),
+        actor_id: req.actor_id.clone(),
+        actor_role: req.actor_role.clone(),
+        is_test_mode: req.is_test_mode,
+        enabled: true,
+        next_fire_at_ms,
+        last_fired_at_ms: .None,
+        created_at: req.now_ms,
+        updated_at: req.now_ms,
+    }
+}
+
+pub fn register_schedule(
+    mut store: SqliteWorkflowStore,
+    req: RegisterScheduleRequest,
+) -> WorkflowSchedule needs { std.sys.Fs, std.sys.Clock } fails { bloodflows.core.WorkflowError } {
+    let next_fire = validate_schedule_request(req)?
+    store.begin_immediate()?
+    match try register_schedule_in_tx(mut store, req, next_fire) {
+        .Ok(s) => {
+            store.commit()?
+            s
+        },
+        .Err(e) => {
+            store.rollback()
+            fail e
+        },
+    }
+}
+
+pub fn get_schedule(
+    mut store: SqliteWorkflowStore,
+    project_id: str,
+    schedule_id: str,
+) -> Option<WorkflowSchedule> needs { std.sys.Fs } fails { bloodflows.core.WorkflowError } {
+    bloodflows.core.assert_valid_project_id(project_id)?
+    bloodflows.core.assert_valid_identifier("schedule_id", schedule_id, bloodflows.core.MAX_SCHEDULE_ID_LENGTH)?
+    load_schedule_in_tx(mut store, project_id, schedule_id)?
+}
+
+pub fn list_schedules(
+    mut store: SqliteWorkflowStore,
+    project_id: str,
+    include_disabled: bool,
+    limit: u64,
+) -> Vec<WorkflowSchedule> needs { std.sys.Fs } fails { bloodflows.core.WorkflowError } {
+    bloodflows.core.assert_valid_project_id(project_id)?
+    let lim = clamp_adapter_limit(limit, 100u64, 500u64).to_i64()
+    let sql = if include_disabled {
+        "$SQL_SELECT_SCHEDULE_COLS WHERE project_id = ?1 ORDER BY next_fire_at_ms, id LIMIT ?2"
+    } else {
+        "$SQL_SELECT_SCHEDULE_COLS WHERE project_id = ?1 AND enabled = 1 ORDER BY next_fire_at_ms, id LIMIT ?2"
+    }
+    let params: Vec<bsqlite.OwnedVal> = [
+        bloodkit.sqlite.sql_text(project_id),
+        bloodkit.sqlite.sql_int(lim),
+    ]
+    let .Ok(rs) = try store.db.query_params(sql, params.view_of()) else {
+        fail storage_err("list_schedules", "Cannot query workflow_schedules.")
+    }
+    let out: Vec<WorkflowSchedule> = []
+    for row in rs.rows {
+        out.push(decode_schedule_row(row))
+    }
+    out
+}
+
+pub fn disable_schedule(
+    mut store: SqliteWorkflowStore,
+    project_id: str,
+    schedule_id: str,
+    now_ms: i64,
+) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bloodflows.core.WorkflowError } {
+    bloodflows.core.assert_valid_project_id(project_id)?
+    bloodflows.core.assert_valid_identifier("schedule_id", schedule_id, bloodflows.core.MAX_SCHEDULE_ID_LENGTH)?
+    bloodflows.core.assert_valid_timestamp(now_ms)?
+    let sql = "UPDATE workflow_schedules SET enabled = 0, updated_at = ?3 WHERE project_id = ?1 AND id = ?2 AND enabled = 1"
+    let params: Vec<bsqlite.OwnedVal> = [
+        bloodkit.sqlite.sql_text(project_id),
+        bloodkit.sqlite.sql_text(schedule_id),
+        bloodkit.sqlite.sql_int(now_ms),
+    ]
+    store.begin_immediate()?
+    match try store.db.exec_params(sql, params.view_of()) {
+        .Ok(changed) => {
+            store.commit()?
+            changed == 1i64
+        },
+        .Err(_) => {
+            store.rollback()
+            fail storage_err("disable_schedule", "Cannot disable workflow schedule.")
+        },
+    }
+}
+
+priv fn enable_schedule_in_tx(
+    mut store: SqliteWorkflowStore,
+    project_id: str,
+    schedule_id: str,
+    now_ms: i64,
+) -> Option<WorkflowSchedule> needs { std.sys.Fs } fails { bloodflows.core.WorkflowError } {
+    let .Some(cur) = load_schedule_in_tx(mut store, project_id, schedule_id)? else {
+        return .None
+    }
+    let cron = bloodflows.core.parse_cron(cur.cron_expr)?
+    let next_fire = bloodflows.core.next_fire_after(cron, now_ms)?
+    let sql = "UPDATE workflow_schedules SET enabled = 1, next_fire_at_ms = ?3, updated_at = ?4 WHERE project_id = ?1 AND id = ?2"
+    let params: Vec<bsqlite.OwnedVal> = [
+        bloodkit.sqlite.sql_text(project_id),
+        bloodkit.sqlite.sql_text(schedule_id),
+        bloodkit.sqlite.sql_int(next_fire),
+        bloodkit.sqlite.sql_int(now_ms),
+    ]
+    if (try store.db.exec_params(sql, params.view_of())).is_err() {
+        fail storage_err("enable_schedule", "Cannot enable workflow schedule.")
+    }
+    .Some(WorkflowSchedule {
+        enabled: true,
+        next_fire_at_ms: next_fire,
+        updated_at: now_ms,
+        ..cur
+    })
+}
+
+pub fn enable_schedule(
+    mut store: SqliteWorkflowStore,
+    project_id: str,
+    schedule_id: str,
+    now_ms: i64,
+) -> Option<WorkflowSchedule> needs { std.sys.Fs, std.sys.Clock } fails { bloodflows.core.WorkflowError } {
+    bloodflows.core.assert_valid_project_id(project_id)?
+    bloodflows.core.assert_valid_identifier("schedule_id", schedule_id, bloodflows.core.MAX_SCHEDULE_ID_LENGTH)?
+    bloodflows.core.assert_valid_timestamp(now_ms)?
+    store.begin_immediate()?
+    match try enable_schedule_in_tx(mut store, project_id, schedule_id, now_ms) {
+        .Ok(res) => {
+            store.commit()?
+            res
+        },
+        .Err(e) => {
+            store.rollback()
+            fail e
+        },
+    }
+}
+
+priv fn delete_schedule_in_tx(
+    mut store: SqliteWorkflowStore,
+    project_id: str,
+    schedule_id: str,
+) -> bool needs { std.sys.Fs } fails { bloodflows.core.WorkflowError } {
+    let sel = "SELECT rowid FROM workflow_schedules WHERE project_id = ?1 AND id = ?2 LIMIT 1"
+    let sel_params: Vec<bsqlite.OwnedVal> = [
+        bloodkit.sqlite.sql_text(project_id),
+        bloodkit.sqlite.sql_text(schedule_id),
+    ]
+    let .Ok(rs) = try store.db.query_params(sel, sel_params.view_of()) else {
+        fail storage_err("delete_schedule", "Cannot locate workflow schedule.")
+    }
+    if rs.rows.is_empty() { return false }
+    let rid = bloodkit.sqlite.row_i64(rs.rows[0u64], 0u64)
+    let del = "DELETE FROM workflow_schedules WHERE rowid = ?1 AND project_id = ?2 AND id = ?3"
+    let del_params: Vec<bsqlite.OwnedVal> = [
+        bloodkit.sqlite.sql_int(rid),
+        bloodkit.sqlite.sql_text(project_id),
+        bloodkit.sqlite.sql_text(schedule_id),
+    ]
+    match try store.db.exec_params(del, del_params.view_of()) {
+        .Ok(changed) => changed == 1i64,
+        .Err(_) => fail storage_err("delete_schedule", "Cannot delete workflow schedule."),
+    }
+}
+
+pub fn delete_schedule(
+    mut store: SqliteWorkflowStore,
+    project_id: str,
+    schedule_id: str,
+) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bloodflows.core.WorkflowError } {
+    bloodflows.core.assert_valid_project_id(project_id)?
+    bloodflows.core.assert_valid_identifier("schedule_id", schedule_id, bloodflows.core.MAX_SCHEDULE_ID_LENGTH)?
+    store.begin_immediate()?
+    match try delete_schedule_in_tx(mut store, project_id, schedule_id) {
+        .Ok(deleted) => {
+            store.commit()?
+            deleted
+        },
+        .Err(e) => {
+            store.rollback()
+            fail e
+        },
+    }
+}
+
+priv fn load_due_schedules(
+    mut store: SqliteWorkflowStore,
+    project_id: str,
+    now_ms: i64,
+    limit: u64,
+) -> Vec<WorkflowSchedule> needs { std.sys.Fs } fails { bloodflows.core.WorkflowError } {
+    let sql = "$SQL_SELECT_SCHEDULE_COLS WHERE project_id = ?1 AND enabled = 1 AND next_fire_at_ms <= ?2 ORDER BY next_fire_at_ms, id LIMIT ?3"
+    let params: Vec<bsqlite.OwnedVal> = [
+        bloodkit.sqlite.sql_text(project_id),
+        bloodkit.sqlite.sql_int(now_ms),
+        bloodkit.sqlite.sql_int(limit.to_i64()),
+    ]
+    let .Ok(rs) = try store.db.query_params(sql, params.view_of()) else {
+        fail storage_err("tick_schedules", "Cannot query due workflow schedules.")
+    }
+    let out: Vec<WorkflowSchedule> = []
+    for row in rs.rows {
+        out.push(decode_schedule_row(row))
+    }
+    out
+}
+
+priv fn build_spec_index(specs: [bloodflows.core.CompiledWorkflow]) -> Map<str, u64> {
+    let idx: Map<str, u64> = Map.new()
+    for i in 0u64..specs.len {
+        idx.insert(specs[i].spec.id.clone(), i)
+    }
+    idx
+}
+
+priv fn make_scheduled_create_req(
+    sched: WorkflowSchedule,
+    fire_key: str,
+    fire_at_ms: i64,
+) -> bloodflows.core.CreateInstanceRequest {
+    let meta: Map<str, str> = Map.new()
+    meta.insert("schedule_id", sched.id.clone())
+    meta.insert("scheduled_fire_at_ms", "$fire_at_ms")
+    bloodflows.core.CreateInstanceRequest {
+        id: fire_key.clone(),
+        project_id: sched.project_id.clone(),
+        actor_id: sched.actor_id.clone(),
+        actor_role: sched.actor_role.clone(),
+        idempotency_key: fire_key.clone(),
+        now_ms: fire_at_ms,
+        is_test_mode: sched.is_test_mode,
+        metadata: move meta,
+    }
+}
+
+priv enum FireSlotOutcome {
+    Fired(ScheduledFire),
+    SkippedDisabled,
+    Failed,
+}
+
+priv fn fire_schedule_in_savepoint(
+    compiled: bloodflows.core.CompiledWorkflow,
+    mut store: SqliteWorkflowStore,
+    sched: WorkflowSchedule,
+    next_fire_at_ms: i64,
+    now_ms: i64,
+    req: bloodflows.core.CreateInstanceRequest,
+    move computed: bloodflows.core.ComputedCreate,
+) -> FireSlotOutcome needs { std.sys.Fs } fails { bloodflows.core.WorkflowError } {
+    if (try store.db.exec("SAVEPOINT sched_fire")).is_err() {
+        fail storage_err("tick_schedules", "Cannot open schedule savepoint.")
+    }
+    let fire_at_ms = sched.next_fire_at_ms
+    let upd_sql = "UPDATE workflow_schedules SET next_fire_at_ms = ?4, last_fired_at_ms = ?3, updated_at = ?5 WHERE project_id = ?1 AND id = ?2 AND enabled = 1 AND next_fire_at_ms = ?3"
+    let upd_params: Vec<bsqlite.OwnedVal> = [
+        bloodkit.sqlite.sql_text(sched.project_id),
+        bloodkit.sqlite.sql_text(sched.id),
+        bloodkit.sqlite.sql_int(fire_at_ms),
+        bloodkit.sqlite.sql_int(next_fire_at_ms),
+        bloodkit.sqlite.sql_int(now_ms),
+    ]
+    let changed = match try store.db.exec_params(upd_sql, upd_params.view_of()) {
+        .Ok(n) => n,
+        .Err(_) => {
+            let _ = try store.db.exec("ROLLBACK TO sched_fire")
+            let _ = try store.db.exec("RELEASE sched_fire")
+            fail storage_err("tick_schedules", "Cannot advance workflow schedule.")
+        },
+    }
+    if changed != 1i64 {
+        let _ = try store.db.exec("RELEASE sched_fire")
+        return .SkippedDisabled
+    }
+    match try sqlite_create_in_tx(compiled.spec.id, mut store, req, move computed) {
+        .Ok(res) => {
+            if (try store.db.exec("RELEASE sched_fire")).is_err() {
+                fail storage_err("tick_schedules", "Cannot release schedule savepoint.")
+            }
+            .Fired(ScheduledFire {
+                schedule_id: sched.id.clone(),
+                workflow_id: sched.workflow_id.clone(),
+                instance_id: res.instance.id,
+                fire_at_ms,
+                next_fire_at_ms,
+                replayed: res.replayed,
+            })
+        },
+        .Err(_) => {
+            let _ = try store.db.exec("ROLLBACK TO sched_fire")
+            let _ = try store.db.exec("RELEASE sched_fire")
+            .Failed
+        },
+    }
+}
+
+priv fn process_one_due_schedule(
+    compiled: bloodflows.core.CompiledWorkflow,
+    mut store: SqliteWorkflowStore,
+    sched: WorkflowSchedule,
+    now_ms: i64,
+) -> FireSlotOutcome needs { std.sys.Fs } fails { bloodflows.core.WorkflowError } {
+    let .Ok(cron) = try bloodflows.core.parse_cron(sched.cron_expr) else { return .Failed }
+    let .Ok(next_fire) = try bloodflows.core.next_fire_after(cron, now_ms) else { return .Failed }
+    let .Ok(fire_key) = try bloodflows.core.schedule_fire_key(sched.id, sched.next_fire_at_ms) else { return .Failed }
+    let req = make_scheduled_create_req(sched, fire_key, sched.next_fire_at_ms)
+    let .Ok(computed) = try bloodflows.core.evaluate_create(compiled, req) else { return .Failed }
+    fire_schedule_in_savepoint(compiled, mut store, sched, next_fire, now_ms, req, move computed)?
+}
+
+priv fn tick_due_batch_in_tx(
+    mut store: SqliteWorkflowStore,
+    specs: [bloodflows.core.CompiledWorkflow],
+    due: [WorkflowSchedule],
+    now_ms: i64,
+) -> ScheduleTickReport needs { std.sys.Fs } fails { bloodflows.core.WorkflowError } {
+    let spec_idx = build_spec_index(specs)
+    let fired: Vec<ScheduledFire> = []
+    let skipped_missing = 0u64
+    let skipped_disabled = 0u64
+    let failed = 0u64
+    for sched in due {
+        let .Some(i) = spec_idx.lookup(sched.workflow_id) else {
+            skipped_missing = skipped_missing + 1u64
+            continue
+        }
+        match process_one_due_schedule(specs[i], mut store, sched, now_ms)? {
+            .Fired(f) => fired.push(move f),
+            .SkippedDisabled => { skipped_disabled = skipped_disabled + 1u64 },
+            .Failed => { failed = failed + 1u64 },
+        }
+    }
+    ScheduleTickReport {
+        fired,
+        skipped_missing_spec: skipped_missing,
+        skipped_disabled,
+        failed_count: failed,
+    }
+}
+
+priv fn has_due_schedule(
+    mut store: SqliteWorkflowStore,
+    project_id: str,
+    now_ms: i64,
+) -> bool needs { std.sys.Fs } fails { bloodflows.core.WorkflowError } {
+    let sql = "SELECT 1 FROM workflow_schedules WHERE project_id = ?1 AND enabled = 1 AND next_fire_at_ms <= ?2 LIMIT 1"
+    let params: Vec<bsqlite.OwnedVal> = [
+        bloodkit.sqlite.sql_text(project_id),
+        bloodkit.sqlite.sql_int(now_ms),
+    ]
+    let .Ok(rs) = try store.db.query_params(sql, params.view_of()) else {
+        fail storage_err("tick_schedules", "Cannot peek due workflow schedules.")
+    }
+    !rs.rows.is_empty()
+}
+
+pub fn list_due_schedule_workflow_ids(
+    mut store: SqliteWorkflowStore,
+    project_id: str,
+    now_ms: i64,
+    limit: u64,
+) -> Vec<str> needs { std.sys.Fs } fails { bloodflows.core.WorkflowError } {
+    bloodflows.core.assert_valid_project_id(project_id)?
+    bloodflows.core.assert_valid_timestamp(now_ms)?
+    let lim = clamp_adapter_limit(limit, 100u64, 500u64).to_i64()
+    let sql = "SELECT workflow_id FROM workflow_schedules WHERE project_id = ?1 AND enabled = 1 AND next_fire_at_ms <= ?2 ORDER BY next_fire_at_ms, id LIMIT ?3"
+    let params: Vec<bsqlite.OwnedVal> = [
+        bloodkit.sqlite.sql_text(project_id),
+        bloodkit.sqlite.sql_int(now_ms),
+        bloodkit.sqlite.sql_int(lim),
+    ]
+    let .Ok(rs) = try store.db.query_params(sql, params.view_of()) else {
+        fail storage_err("list_due_schedule_workflow_ids", "Cannot query due workflow ids.")
+    }
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    for row in rs.rows {
+        let wf_id = bloodkit.sqlite.row_str(row, 0u64)
+        if !seen.contains(wf_id) {
+            seen.insert(wf_id.clone())
+            out.push(move wf_id)
+        }
+    }
+    out
+}
+
+pub fn tick_schedules(
+    mut store: SqliteWorkflowStore,
+    specs: [bloodflows.core.CompiledWorkflow],
+    project_id: str,
+    now_ms: i64,
+    limit: u64,
+) -> ScheduleTickReport needs { std.sys.Fs, std.sys.Clock } fails { bloodflows.core.WorkflowError } {
+    bloodflows.core.assert_valid_project_id(project_id)?
+    bloodflows.core.assert_valid_timestamp(now_ms)?
+    if now_ms > bloodflows.core.MAX_CRON_AFTER_MS {
+        fail bloodflows.core.wf_error(
+            .InvalidInput,
+            400u16,
+            "Invalid timestamp $now_ms",
+            "Schedules support instants up to the end of year 9999 UTC.",
+            "Pass epoch milliseconds no later than ${bloodflows.core.MAX_CRON_AFTER_MS}.",
+        )
+    }
+    let lim = clamp_adapter_limit(limit, 100u64, 500u64)
+    if !has_due_schedule(mut store, project_id, now_ms)? {
+        return ScheduleTickReport {
+            fired: [],
+            skipped_missing_spec: 0u64,
+            skipped_disabled: 0u64,
+            failed_count: 0u64,
+        }
+    }
+    store.begin_immediate()?
+    let res = try {
+        let due = load_due_schedules(mut store, project_id, now_ms, lim)?
+        tick_due_batch_in_tx(mut store, specs, due.view_of(), now_ms)?
+    }
+    match res {
+        .Ok(rep) => {
+            store.commit()?
+            rep
+        },
+        .Err(e) => {
+            store.rollback()
+            fail e
+        },
+    }
+}

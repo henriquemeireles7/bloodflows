@@ -1,0 +1,347 @@
+namespace bloodflows.core
+
+priv fn days_in_month(year: i64, month: u32) -> u32 {
+    if month == 2u32 { return if is_leap_year(year) { 29u32 } else { 28u32 } }
+    max_day_of_month(month.to_u64()).to_u32()
+}
+
+priv fn weekday_of_days(days: i64) -> u32 {
+    ((days % 7i64 + 11i64) % 7i64).to_u32()
+}
+
+priv fn cron_next_day(date: CivilDate) -> CivilDate {
+    if date.day < days_in_month(date.year, date.month) {
+        return CivilDate { day: date.day + 1u32, ..date }
+    }
+    if date.month < 12u32 { return CivilDate { year: date.year, month: date.month + 1u32, day: 1u32 } }
+    CivilDate { year: date.year + 1i64, month: 1u32, day: 1u32 }
+}
+
+priv fn ms_at(y: i64, mo: u32, d: u32, h: i64, mi: i64) -> i64 {
+    days_from_civil(y, mo, d) * 86_400_000i64 + h * 3_600_000i64 + mi * 60_000i64
+}
+
+// -1 when the expression does not parse, -2 when no fire time is found.
+priv fn next_of(expr: str, after: i64) -> i64 {
+    let .Ok(spec) = try parse_cron(expr) else { return -1i64 }
+    let .Ok(t) = try next_fire_after(spec, after) else { return -2i64 }
+    t
+}
+
+priv fn cron_rejects(expr: str, needle: str) -> bool {
+    match try parse_cron(expr) {
+        .Ok(_) => false,
+        .Err(e) => e.code == .InvalidSpec && e.status == 422u16 && !e.fix.is_empty()
+            && (e.why.contains(needle) || e.violation.contains(needle)),
+    }
+}
+
+priv fn bit_set_u32(mask: u32, bit: u32) -> bool {
+    (mask >> bit) & 1u32 == 1u32
+}
+
+// Independent oracle: does the whole minute starting at t match the spec?
+priv fn brute_matches(spec: CronSpec, t: i64) -> bool {
+    let days = t / 86_400_000i64
+    let date = civil_from_days(days)
+    let minute_of_day = (t % 86_400_000i64) / 60_000i64
+    let h = (minute_of_day / 60i64).to_u32()
+    let m = (minute_of_day % 60i64).to_u64()
+    let weekday = ((days + 4i64) % 7i64).to_u8()
+    let dom_ok = bit_set_u32(spec.days_of_month, date.day)
+    let dow_ok = (spec.days_of_week >> weekday) & 1u8 == 1u8
+    let day_ok = if spec.dom_restricted && spec.dow_restricted { dom_ok || dow_ok } else { dom_ok && dow_ok }
+    (spec.minutes >> m) & 1u64 == 1u64 && bit_set_u32(spec.hours, h) && bit_set_u32(spec.months, date.month) && day_ok
+}
+
+priv fn brute_next(spec: CronSpec, after: i64, window: i64) -> Option<i64> {
+    let t = (after / 60_000i64 + 1i64) * 60_000i64
+    for _ in 0i64..window {
+        if brute_matches(spec, t) { return .Some(t) }
+        t = t + 60_000i64
+    }
+    .None
+}
+
+// Checks one next_fire_after answer against the minute-by-minute oracle.
+priv fn agrees_with_brute(spec: CronSpec, after: i64, window: i64) -> Option<i64> {
+    let .Ok(r) = try next_fire_after(spec, after) else { return .None }
+    if r <= after || r % 60_000i64 != 0i64 || !brute_matches(spec, r) { return .None }
+    let start = (after / 60_000i64 + 1i64) * 60_000i64
+    let ok = match brute_next(spec, after, window) {
+        .Some(b) => b == r,
+        .None => r >= start + window * 60_000i64,
+    }
+    if ok { .Some(r) } else { .None }
+}
+
+test "civil date math matches known anchors and round-trips" {
+    assert days_from_civil(1970i64, 1u32, 1u32) == 0i64
+    assert days_from_civil(1969i64, 12u32, 31u32) == -1i64
+    assert days_from_civil(2000i64, 1u32, 1u32) == 10957i64
+    assert days_from_civil(2024i64, 1u32, 1u32) == 19723i64
+    assert days_from_civil(2024i64, 2u32, 29u32) == 19782i64
+    assert civil_from_days(19782i64) == CivilDate { year: 2024i64, month: 2u32, day: 29u32 }
+    assert civil_from_days(-1i64) == CivilDate { year: 1969i64, month: 12u32, day: 31u32 }
+    assert weekday_of_days(0i64) == 4u32
+    assert weekday_of_days(days_from_civil(2026i64, 1u32, 2u32)) == 5u32
+    assert ms_at(9999i64, 12u32, 31u32, 23i64, 59i64) + 59_999i64 == MAX_CRON_AFTER_MS
+    let prev = civil_from_days(-800_001i64)
+    for z in -800_000i64..800_000i64 {
+        let d = civil_from_days(z)
+        assert days_from_civil(d.year, d.month, d.day) == z
+        assert d == cron_next_day(prev)
+        prev = d
+    }
+    assert is_leap_year(2000i64) && is_leap_year(2028i64) && !is_leap_year(2100i64) && !is_leap_year(2026i64)
+    assert days_in_month(2028i64, 2u32) == 29u32 && days_in_month(2100i64, 2u32) == 28u32 && days_in_month(2026i64, 4u32) == 30u32
+}
+
+test "parse_cron builds bitmasks for stars, lists, ranges and steps" {
+    let .Ok(q) = try parse_cron("*/15 * * * *") else { assert false; return }
+    assert q.minutes == (1u64 | (1u64 << 15u64) | (1u64 << 30u64) | (1u64 << 45u64))
+    assert q.hours == 0xFF_FFFFu32 && q.months == 0x1FFEu32 && q.days_of_month == 0xFFFF_FFFEu32
+    assert q.days_of_week == 0x7Fu8 && !q.dom_restricted && !q.dow_restricted
+    let .Ok(w) = try parse_cron("  0\t9  * *   1-5 ") else { assert false; return }
+    assert w.minutes == 1u64 && w.hours == (1u32 << 9u32) && w.days_of_week == 0x3Eu8
+    assert !w.dom_restricted && w.dow_restricted
+    let .Ok(s) = try parse_cron("10-20/5,59 0-23/12 1,15 1-12/6 5-7") else { assert false; return }
+    assert s.minutes == ((1u64 << 10u64) | (1u64 << 15u64) | (1u64 << 20u64) | (1u64 << 59u64))
+    assert s.hours == (1u32 | (1u32 << 12u32)) && s.months == ((1u32 << 1u32) | (1u32 << 7u32))
+    assert s.days_of_month == ((1u32 << 1u32) | (1u32 << 15u32))
+    // 5-7 is Friday, Saturday and Sunday; 7 folds onto 0.
+    assert s.days_of_week == 0x61u8 && s.dom_restricted && s.dow_restricted
+    let .Ok(sun) = try parse_cron("0 0 * * 0,7") else { assert false; return }
+    assert sun.days_of_week == 1u8
+    assert (try parse_cron("0 0 31 2,3 *")).is_ok()
+    assert (try parse_cron("0 0 30 2 1")).is_ok()
+    assert (try parse_cron("0-59/59 */23 */31 */12 */7")).is_ok()
+}
+
+test "parse_cron rejects every unsupported form with what, why and fix" {
+    assert cron_rejects("", "Got 0 fields")
+    assert cron_rejects("* * * *", "Got 4 fields")
+    assert cron_rejects("0 * * * * *", "Got 6 fields")
+    assert cron_rejects("0 0 * * MON", "Names (MON, JAN)")
+    assert cron_rejects("0 0 * JAN *", "Names (MON, JAN)")
+    assert cron_rejects("0 0 ? * *", "`?` is not supported")
+    assert cron_rejects("0 0 L * *", "letters L and W")
+    assert cron_rejects("0 0 15W * *", "letters L and W")
+    assert cron_rejects("0 0 * * 5#3", "`#`")
+    assert cron_rejects("0 0 * * 5L", "letters L and W")
+    assert cron_rejects("60 * * * *", "Value 60 is outside 0-59")
+    assert cron_rejects("0 24 * * *", "Value 24 is outside 0-23")
+    assert cron_rejects("0 0 0 * *", "Value 0 is outside 1-31")
+    assert cron_rejects("0 0 32 * *", "Value 32 is outside 1-31")
+    assert cron_rejects("0 0 1 0 *", "Value 0 is outside 1-12")
+    assert cron_rejects("0 0 1 13 *", "Value 13 is outside 1-12")
+    assert cron_rejects("0 0 * * 8", "Value 8 is outside 0-7")
+    assert cron_rejects("99999999999999999999 * * * *", "outside 0-59")
+    assert cron_rejects("0,,5 * * * *", "is empty")
+    assert cron_rejects("0, * * * *", "is empty")
+    assert cron_rejects("1- * * * *", "is empty")
+    assert cron_rejects("-5 * * * *", "is empty")
+    assert cron_rejects("*/ * * * *", "is empty")
+    assert cron_rejects("*/0 * * * *", "Step 0 is outside 1-59")
+    assert cron_rejects("*/60 * * * *", "Step 60 is outside 1-59")
+    assert cron_rejects("0 0 1-31/0 * *", "Step 0 is outside 1-31")
+    assert cron_rejects("30-10 * * * *", "Range 30-10 is reversed")
+    assert cron_rejects("0 0 * * 6-1", "Range 6-1 is reversed")
+    assert cron_rejects("5/10 * * * *", "needs `*` or a range")
+    assert cron_rejects("*/15/2 * * * *", "Only digits")
+    assert cron_rejects("1-2-3 * * * *", "Only digits")
+    assert cron_rejects("** * * * *", "Only digits")
+    assert cron_rejects("0 0 30 2 *", "never fire")
+    assert cron_rejects("0 0 31 4 *", "never fire")
+    assert cron_rejects("0 0 31 2,4,6,9,11 *", "never fire")
+    let long = "0"
+    for _ in 0u64..300u64 { long.push(" ") }
+    long.push("* * * *")
+    assert cron_rejects(long, "limited to 256 bytes")
+    let .Err(e) = try parse_cron("0 25 * * *") else { assert false; return }
+    assert e.violation == "Invalid cron hour field `25`"
+    assert e.fix.contains("between 0 and 23") && e.why.contains("0 and 7 = Sunday")
+}
+
+test "every minute and */15 fire on the next whole minute strictly after" {
+    let t = ms_at(2026i64, 1u32, 1u32, 10i64, 30i64)
+    assert next_of("* * * * *", t) == t + 60_000i64
+    assert next_of("* * * * *", t - 1i64) == t
+    assert next_of("* * * * *", t + 59_999i64) == t + 60_000i64
+    assert next_of("* * * * *", 0i64) == 60_000i64
+    let q = ms_at(2026i64, 1u32, 1u32, 10i64, 15i64)
+    assert next_of("*/15 * * * *", q - 60_000i64) == q
+    assert next_of("*/15 * * * *", q) == ms_at(2026i64, 1u32, 1u32, 10i64, 30i64)
+    assert next_of("*/15 * * * *", ms_at(2026i64, 1u32, 1u32, 10i64, 46i64)) == ms_at(2026i64, 1u32, 1u32, 11i64, 0i64)
+    assert next_of("*/15 * * * *", ms_at(2025i64, 12u32, 31u32, 23i64, 50i64)) == ms_at(2026i64, 1u32, 1u32, 0i64, 0i64)
+}
+
+test "weekday 9am schedule skips the weekend" {
+    let e = "0 9 * * 1-5"
+    // 2026-01-02 is a Friday.
+    assert next_of(e, ms_at(2026i64, 1u32, 2u32, 8i64, 59i64)) == ms_at(2026i64, 1u32, 2u32, 9i64, 0i64)
+    assert next_of(e, ms_at(2026i64, 1u32, 2u32, 9i64, 0i64)) == ms_at(2026i64, 1u32, 5u32, 9i64, 0i64)
+    assert next_of(e, ms_at(2026i64, 1u32, 3u32, 12i64, 0i64)) == ms_at(2026i64, 1u32, 5u32, 9i64, 0i64)
+    assert next_of(e, ms_at(2026i64, 1u32, 5u32, 9i64, 0i64)) == ms_at(2026i64, 1u32, 6u32, 9i64, 0i64)
+    assert next_of("0 0 * * 7", ms_at(2026i64, 1u32, 1u32, 0i64, 0i64)) == ms_at(2026i64, 1u32, 4u32, 0i64, 0i64)
+    assert next_of("0 0 * * 0", ms_at(2026i64, 1u32, 1u32, 0i64, 0i64)) == ms_at(2026i64, 1u32, 4u32, 0i64, 0i64)
+}
+
+test "month ends, leap years and year rollover" {
+    assert next_of("0 12 * * *", ms_at(2026i64, 1u32, 31u32, 12i64, 0i64)) == ms_at(2026i64, 2u32, 1u32, 12i64, 0i64)
+    assert next_of("0 0 31 * *", ms_at(2026i64, 1u32, 31u32, 0i64, 0i64)) == ms_at(2026i64, 3u32, 31u32, 0i64, 0i64)
+    assert next_of("0 0 31 * *", ms_at(2026i64, 4u32, 15u32, 0i64, 0i64)) == ms_at(2026i64, 5u32, 31u32, 0i64, 0i64)
+    assert next_of("0 0 29 * *", ms_at(2026i64, 1u32, 29u32, 0i64, 0i64)) == ms_at(2026i64, 3u32, 29u32, 0i64, 0i64)
+    assert next_of("0 0 1 * *", ms_at(2026i64, 2u32, 28u32, 0i64, 0i64)) == ms_at(2026i64, 3u32, 1u32, 0i64, 0i64)
+    assert next_of("0 0 29 2 *", ms_at(2025i64, 1u32, 1u32, 0i64, 0i64)) == ms_at(2028i64, 2u32, 29u32, 0i64, 0i64)
+    assert next_of("0 0 29 2 *", ms_at(2028i64, 2u32, 29u32, 0i64, 0i64)) == ms_at(2032i64, 2u32, 29u32, 0i64, 0i64)
+    // 2100 is not a leap year: the longest Feb 29 gap is 8 years.
+    assert next_of("0 0 29 2 *", ms_at(2096i64, 3u32, 1u32, 0i64, 0i64)) == ms_at(2104i64, 2u32, 29u32, 0i64, 0i64)
+    assert next_of("* * * * *", ms_at(2025i64, 12u32, 31u32, 23i64, 59i64)) == ms_at(2026i64, 1u32, 1u32, 0i64, 0i64)
+    assert next_of("59 23 31 12 *", ms_at(2025i64, 12u32, 31u32, 23i64, 59i64)) == ms_at(2026i64, 12u32, 31u32, 23i64, 59i64)
+    assert next_of("0 0 1 1 *", ms_at(2025i64, 12u32, 31u32, 23i64, 59i64) + 30_500i64) == ms_at(2026i64, 1u32, 1u32, 0i64, 0i64)
+}
+
+test "day-of-month and day-of-week use Vixie OR semantics when both are restricted" {
+    let start = ms_at(2026i64, 1u32, 1u32, 0i64, 0i64)
+    // Friday the 2nd matches day-of-week; Tuesday the 13th matches day-of-month.
+    assert next_of("0 0 13 * 5", start) == ms_at(2026i64, 1u32, 2u32, 0i64, 0i64)
+    assert next_of("0 0 13 * 5", ms_at(2026i64, 1u32, 9u32, 0i64, 0i64)) == ms_at(2026i64, 1u32, 13u32, 0i64, 0i64)
+    assert next_of("0 0 13 * *", start) == ms_at(2026i64, 1u32, 13u32, 0i64, 0i64)
+    assert next_of("0 0 * * 5", ms_at(2026i64, 1u32, 2u32, 0i64, 0i64)) == ms_at(2026i64, 1u32, 9u32, 0i64, 0i64)
+    // A field starting with `*` counts as unrestricted, so `*/2` ANDs: odd-day Fridays.
+    assert next_of("0 0 */2 * 5", start) == ms_at(2026i64, 1u32, 9u32, 0i64, 0i64)
+    // `1-31` is restricted, so it ORs with Friday and fires every day.
+    assert next_of("0 0 1-31 * 5", ms_at(2026i64, 1u32, 2u32, 0i64, 0i64)) == ms_at(2026i64, 1u32, 3u32, 0i64, 0i64)
+    // Feb 30 never exists, but OR with Monday still fires (2026-02-02).
+    assert next_of("0 0 30 2 1", ms_at(2026i64, 1u32, 31u32, 0i64, 0i64)) == ms_at(2026i64, 2u32, 2u32, 0i64, 0i64)
+}
+
+test "next_fire_after rejects out-of-range instants and impossible specs" {
+    let .Ok(every) = try parse_cron("* * * * *") else { assert false; return }
+    assert_err_code(try next_fire_after(every, -1i64), .InvalidInput)
+    assert_err_code(try next_fire_after(every, std.i64.MIN), .InvalidInput)
+    assert_err_code(try next_fire_after(every, std.i64.MAX), .InvalidInput)
+    assert_err_code(try next_fire_after(every, MAX_CRON_AFTER_MS + 1i64), .InvalidInput)
+    assert next_of("* * * * *", MAX_CRON_AFTER_MS) == MAX_CRON_AFTER_MS + 1i64
+    let never = CronSpec {
+        minutes: 1u64, hours: 1u32, days_of_month: 1u32 << 30u32, months: 1u32 << 2u32,
+        days_of_week: 0x7Fu8, dom_restricted: true, dow_restricted: false,
+    }
+    let .Err(e) = try next_fire_after(never, 0i64) else { assert false; return }
+    assert e.code == .InvalidSpec && e.violation == "Cron schedule never fires" && e.fix.contains("0 0 28 2 *")
+}
+
+test "next_fire_after agrees with a minute-by-minute brute force scan" {
+    let exprs: Vec<str> = [
+        "* * * * *", "*/15 * * * *", "0 9 * * 1-5", "30 2 1,15 * 0", "5-10/2 */3 * 1-6 *",
+        "0 0 13 * 5", "59 23 31 12 *", "0 */6 */2 * *", "15 10 * 2 *", "0 0 29 2 *",
+    ]
+    let base = ms_at(2020i64, 1u32, 1u32, 0i64, 0i64)
+    let window = 4320i64
+    let x = 12345u64
+    let checked = 0u64
+    for expr in exprs {
+        let .Ok(spec) = try parse_cron(expr) else { assert false; return }
+        for _ in 0u64..30u64 {
+            x = (x * 1103515245u64 + 12345u64) % 2147483648u64
+            let after = base + x.to_i64() * 147i64
+            // Chain from each answer too, so exact fire instants are covered.
+            let cursor = after
+            for _ in 0u64..3u64 {
+                let .Some(r) = agrees_with_brute(spec, cursor, window) else { assert false; return }
+                assert agrees_with_brute(spec, r - 1i64, window) == .Some(r)
+                cursor = r
+                checked = checked + 1u64
+            }
+        }
+    }
+    assert checked == 900u64
+}
+
+test "schedule_fire_key is deterministic, bounded and validated" {
+    let t = ms_at(2026i64, 1u32, 1u32, 0i64, 0i64)
+    let .Ok(k) = try schedule_fire_key("daily-report", t) else { assert false; return }
+    assert k == "sched:daily-report:1767225600000"
+    assert (try schedule_fire_key("daily-report", t)) == .Ok(k.clone())
+    assert (try schedule_fire_key("daily-report", t + 60_000i64)) != .Ok(k)
+    let max_id = "s"
+    for _ in 1u64..MAX_SCHEDULE_ID_LENGTH { max_id.push("x") }
+    let .Ok(long_key) = try schedule_fire_key(max_id, MAX_CRON_AFTER_MS + 1i64) else { assert false; return }
+    assert long_key.len() <= MAX_IDEMPOTENCY_KEY_LENGTH
+    assert (try assert_valid_identifier("idempotency_key", long_key, MAX_IDEMPOTENCY_KEY_LENGTH)).is_ok()
+    let too_long = max_id.clone()
+    too_long.push("x")
+    assert_err_code(try schedule_fire_key(too_long, t), .InvalidInput)
+    assert_err_code(try schedule_fire_key("", t), .InvalidInput)
+    assert_err_code(try schedule_fire_key("has space", t), .InvalidInput)
+    assert_err_code(try schedule_fire_key("daily", -60_000i64), .InvalidInput)
+    assert_err_code(try schedule_fire_key("daily", t + 1i64), .InvalidInput)
+}
+
+test "a double scheduler tick replays the same instance through idempotency" {
+    let .Ok(compiled) = try compile_workflow(sample_approval_spec()) else { assert false; return }
+    let .Ok(spec) = try parse_cron("0 9 * * 1-5") else { assert false; return }
+    let .Ok(fire) = try next_fire_after(spec, ms_at(2026i64, 1u32, 2u32, 10i64, 0i64)) else { assert false; return }
+    let .Ok(key) = try schedule_fire_key("weekday-digest", fire) else { assert false; return }
+    let store = MemoryWorkflowStore.new()
+    let req = make_create_req("digest-1", "proj-alpha", key, fire, false)
+    let .Ok(first) = try create_workflow_instance(compiled, mut store, req.clone()) else { assert false; return }
+    let .Ok(second) = try create_workflow_instance(compiled, mut store, req) else { assert false; return }
+    assert !first.replayed && second.replayed
+    assert second.instance.id == first.instance.id && second.instance.rev == first.instance.rev
+    assert store.list_events(ListEventsQuery { project_id: "proj-alpha", instance_id: "digest-1" }).len() == 1u64
+}
+
+test "per-month day mask matches brute oracle across months, leap years, weekdays and OR/AND modes" {
+    let exprs: Vec<str> = [
+        "0 0 29 2 *",
+        "0 0 29 2 5",
+        "0 0 */2 2 5",
+        "0 0 31 * *",
+        "0 0 30 4,6,9,11 *",
+        "0 0 13 * 5",
+        "0 0 1-31 * 5",
+        "0 0 * * 0-6",
+        "0 0 * * 0",
+        "0 0 * * 6",
+        "0 9 * * 1-5",
+        "*/15 * * * *",
+    ]
+    let years: Vec<i64> = [2000i64, 2024i64, 2026i64, 2100i64]
+    for expr in exprs {
+        let .Ok(spec) = try parse_cron(expr) else { assert false; return }
+        for year in years {
+            for month in 1u32..=12u32 {
+                let m_days = days_from_civil(year, month, 1u32)
+                let mask = cron_month_day_mask(spec, year, month, m_days)
+                let dim = days_in_month(year, month)
+                assert mask & 1u32 == 0u32
+                for day in 1u32..=31u32 {
+                    let bit = (mask >> day) & 1u32 == 1u32
+                    if day > dim {
+                        assert !bit
+                    } else {
+                        let t = ms_at(year, month, day, spec.hours.trailing_zeros().to_i64(), spec.minutes.trailing_zeros().to_i64())
+                        let want = if bit_set_u32(spec.months, month) {
+                            brute_matches(spec, t)
+                        } else {
+                            let w = weekday_of_days(m_days + (day - 1u32).to_i64()).to_u8()
+                            let dom_ok = bit_set_u32(spec.days_of_month, day)
+                            let dow_ok = (spec.days_of_week >> w) & 1u8 == 1u8
+                            if spec.dom_restricted && spec.dow_restricted { dom_ok || dow_ok } else { dom_ok && dow_ok }
+                        }
+                        assert bit == want
+                    }
+                }
+            }
+        }
+    }
+    // Saturday (2026-01-03) -> Sunday (2026-01-04) and Saturday -> next Saturday (2026-01-10).
+    assert next_of("0 0 * * 0", ms_at(2026i64, 1u32, 3u32, 0i64, 0i64)) == ms_at(2026i64, 1u32, 4u32, 0i64, 0i64)
+    assert next_of("0 0 * * 6", ms_at(2026i64, 1u32, 3u32, 0i64, 0i64)) == ms_at(2026i64, 1u32, 10u32, 0i64, 0i64)
+    assert next_of("0 0 * * 0-6", ms_at(2026i64, 1u32, 3u32, 0i64, 0i64)) == ms_at(2026i64, 1u32, 4u32, 0i64, 0i64)
+    assert next_of("0 0 29 2 *", ms_at(2096i64, 2u32, 29u32, 0i64, 0i64)) == ms_at(2104i64, 2u32, 29u32, 0i64, 0i64)
+    assert next_of("0 0 29 2 5", ms_at(2026i64, 1u32, 31u32, 0i64, 0i64)) == ms_at(2026i64, 2u32, 6u32, 0i64, 0i64)
+    assert next_of("0 0 */2 2 5", ms_at(2026i64, 1u32, 31u32, 0i64, 0i64)) == ms_at(2026i64, 2u32, 13u32, 0i64, 0i64)
+}

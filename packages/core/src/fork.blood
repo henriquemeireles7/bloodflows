@@ -1,0 +1,95 @@
+namespace bloodflows.core
+
+pub struct ForkRequest {
+    pub project_id: str,
+    pub source_id: str,
+    pub from_seq: i64,
+    pub expected_rev: i64,
+    pub new_id: str,
+    pub actor_id: str,
+    pub actor_role: str,
+    pub idempotency_key: str,
+    pub now_ms: i64,
+    pub money_approved: bool = false,
+    pub sandbox: bool = false,
+}
+
+pub struct ForkResult {
+    pub instance: WorkflowInstance,
+    pub event: WorkflowEvent,
+    pub replayed: bool = false,
+}
+
+pub fn fork_request_hash(workflow_id: str, req: ForkRequest) -> str {
+    let buf = std.bytes.Bytes.with_capacity(128u64)
+    buf.push_bytes(std.bytes.of_str("fork:${req.from_seq}:${req.expected_rev}:${req.money_approved}:${req.sandbox}:"))
+    push_len_bytes(mut buf, workflow_id)
+    push_len_bytes(mut buf, req.source_id)
+    push_len_bytes(mut buf, req.new_id)
+    push_len_bytes(mut buf, req.actor_id)
+    push_len_bytes(mut buf, req.actor_role)
+    (try buf.to_str()).ok() ?? ""
+}
+
+pub fn validate_fork_request(req: ForkRequest) fails { WorkflowError } {
+    validate_common_actor_inputs(req.project_id, req.source_id, req.actor_id, req.idempotency_key, req.now_ms, req.expected_rev)?
+    assert_valid_identifier("new_id", req.new_id, MAX_INSTANCE_ID_LENGTH)?
+    if req.actor_role == "system" || !is_hold_authorized_role(req.actor_role) {
+        fail wf_error(.RoleForbidden, 403u16, "Recovery requires a human operator.", "Insufficient access.", "Use an authorized recovery account.")
+    }
+    if req.from_seq < 1i64 || req.from_seq > req.expected_rev { fail bad_history() }
+}
+
+pub fn has_sensitive_effects(c: CompiledWorkflow) -> bool {
+    if c.spec.policy.money_gated { return true }
+    for tr in c.spec.transitions {
+        for effect in tr.outbox {
+            if effect.channel == .Ledger || effect.live_money_or_comms { return true }
+        }
+    }
+    false
+}
+
+priv fn check_recovery_authority(c: CompiledWorkflow, current: WorkflowInstance, req: ForkRequest) fails { WorkflowError } {
+    if current.is_test_mode || req.sandbox || !has_sensitive_effects(c) { return }
+    if !req.money_approved || (req.actor_role != "finance" && req.actor_role != "founder") {
+        fail wf_error(.MoneyGateBlocked, 403u16, "Sensitive live fork blocked.", "A new branch could repeat a prior payment or message.", "Fork in sandbox mode or obtain independent finance approval.")
+    }
+    for key in current.actors_by_action.keys_view() {
+        let prior = current.actors_by_action.lookup(key) ?? ""
+        if ascii_lower_str(prior) == ascii_lower_str(req.actor_id) {
+            fail wf_error(.SeparationOfDuties, 403u16, "An independent reviewer is required.", "The reviewer participated in this instance.", "Use another authorized reviewer.")
+        }
+    }
+}
+
+pub fn evaluate_fork_from_seq(
+    compiled: CompiledWorkflow, current: WorkflowInstance, events: [WorkflowEvent], req: ForkRequest,
+) -> ForkResult fails { WorkflowError } {
+    validate_fork_request(req)?
+    check_spec_version(compiled, current)?
+    if current.project_id != req.project_id || current.id != req.source_id { fail bad_history() }
+    if current.rev != req.expected_rev || req.now_ms < current.updated_at {
+        fail wf_error(.StaleRevision, 409u16, "Recovery source changed.", "Revision or timestamp is stale.", "Reload the source before forking.")
+    }
+    let rewind = req.source_id == req.new_id
+    if rewind && !current.is_test_mode {
+        fail wf_error(.TestLiveMismatch, 403u16, "Cannot rewind live workflows.", "Live state is immutable.", "Fork into a new test instance.")
+    }
+    check_recovery_authority(compiled, current, req)?
+    let past = replay_instance_from_events(compiled, events, .Some(req.from_seq))?
+    if past.project_id != req.project_id || past.id != req.source_id || current.is_test_mode != past.is_test_mode { fail bad_history() }
+    let inst = WorkflowInstance {
+        id: req.new_id.clone(), rev: if rewind { sat_add_i64(current.rev, 1i64) } else { 1i64 },
+        version: if rewind { sat_add_i64(current.version, 1i64) } else { past.version },
+        is_test_mode: past.is_test_mode || req.sandbox,
+        forked_from_id: .Some(req.source_id.clone()), forked_from_seq: .Some(req.from_seq),
+        updated_at: req.now_ms,
+        ..past.clone()
+    }
+    let action = if rewind { "__rewind__" } else { "__fork__" }
+    let event = make_step_event(compiled.spec.id, inst, current.state, action, req.actor_id, req.actor_role, req.idempotency_key, .None, req.now_ms)
+    if !rewind { event.from_state = .None }
+    event.replay_json = .Some(encode_checkpoint(inst))
+    ForkResult { instance: inst, event }
+}

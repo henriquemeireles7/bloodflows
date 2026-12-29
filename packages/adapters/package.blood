@@ -1,0 +1,15 @@
+Package {
+    name: "bloodflows.adapters"
+    version: "0.1.0"
+    caps: [.Fs, .Clock, .Random, .Stdio]
+    test_caps: [.Fs, .Env, .Stdio, .Clock, .Random]
+    deps: [
+        Dep { name: "bloodflows.core", caps: [] }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep {
+            name: "bloodkit.sqlite"
+            source: .Git { url: "https://github.com/henriquemeireles7/bloodkit.git", rev: "ac4aa1082b2e6df3fb6619c9e24ca6871a911a90", path: "packages/sqlite" }
+            caps: [.Fs, .Clock, .Random, .Stdio]
+        }
+    ]
+}

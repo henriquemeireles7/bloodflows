@@ -1,0 +1,112 @@
+namespace bloodflows.adapters
+
+@derive(Eq, Show)
+pub struct WorkflowIncident {
+    pub project_id: str,
+    pub id: str,
+    pub instance_id: str,
+    pub kind: str,
+    pub opened_at: i64,
+    pub item_id: Option<str>,
+}
+
+// workflow_incidents and its indexes are created by migrations v29-v35.
+// is_open mirrors resolved_at IS NULL: bsqlite cannot seek an IS NULL partial
+// index, so open incidents are read through idx_wf_incidents_open instead.
+// Triggers from v36-v37 keep is_open in step when an older build sets only resolved_at.
+priv fn record_incident(mut store: SqliteWorkflowStore, incident: WorkflowIncident) needs { std.sys.Fs } fails { bloodflows.core.WorkflowError } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        bloodkit.sqlite.sql_text(incident.project_id), bloodkit.sqlite.sql_text(incident.id),
+        bloodkit.sqlite.sql_text(incident.instance_id), bloodkit.sqlite.sql_text(incident.kind),
+        bloodkit.sqlite.sql_int(incident.opened_at), opt_text_param(incident.item_id),
+    ]
+    let sql = "INSERT INTO workflow_incidents (project_id,id,instance_id,kind,opened_at,item_id) VALUES (?1,?2,?3,?4,?5,?6) ON CONFLICT(project_id,id) DO NOTHING"
+    if (try store.db.exec_params(sql, params.view_of())).is_err() {
+        fail storage_err("incidents", "Cannot record incident.")
+    }
+}
+
+priv fn record_timer_incident(
+    mut store: SqliteWorkflowStore, instance: bloodflows.core.WorkflowInstance, kind: str, now_ms: i64,
+) needs { std.sys.Fs } fails { bloodflows.core.WorkflowError } {
+    record_incident(mut store, WorkflowIncident {
+        project_id: instance.project_id.clone(), id: "$kind:${instance.id}:${instance.rev}",
+        instance_id: instance.id.clone(), kind: kind.clone(), opened_at: now_ms, item_id: .None,
+    })?
+}
+
+priv fn persist_delivery_result(
+    mut store: SqliteWorkflowStore, item: bloodflows.core.WorkflowOutboxItem,
+) needs { std.sys.Fs } fails { bloodflows.core.WorkflowError } {
+    store.update_outbox(item)?
+    if item.status == .DeadLetter {
+        record_incident(mut store, WorkflowIncident {
+            project_id: item.project_id.clone(), id: "dlq:${item.id}:${item.updated_at}",
+            instance_id: item.instance_id.clone(), kind: "dead_letter", opened_at: item.updated_at,
+            item_id: .Some(item.id.clone()),
+        })?
+    }
+}
+
+pub fn list_open_incidents(
+    mut store: SqliteWorkflowStore, project_id: str, limit: u64,
+) -> Vec<WorkflowIncident> needs { std.sys.Fs } fails { bloodflows.core.WorkflowError } {
+    bloodflows.core.assert_valid_project_id(project_id)?
+    let params: Vec<bsqlite.OwnedVal> = [
+        bloodkit.sqlite.sql_text(project_id), bloodkit.sqlite.sql_int(clamp_adapter_limit(limit, 50u64, 500u64).to_i64()),
+    ]
+    let sql = "SELECT id,instance_id,kind,opened_at,item_id FROM workflow_incidents WHERE project_id=?1 AND is_open=1 ORDER BY opened_at,id LIMIT ?2"
+    let .Ok(rs) = try store.db.query_params(sql, params.view_of()) else {
+        fail storage_err("incidents", "Cannot list incidents.")
+    }
+    let out: Vec<WorkflowIncident> = []
+    for row in rs.rows {
+        out.push(WorkflowIncident {
+            project_id: project_id.clone(), id: bloodkit.sqlite.row_str(row, 0u64),
+            instance_id: bloodkit.sqlite.row_str(row, 1u64), kind: bloodkit.sqlite.row_str(row, 2u64),
+            opened_at: bloodkit.sqlite.row_i64(row, 3u64), item_id: row_opt_str(row, 4u64),
+        })
+    }
+    out
+}
+
+priv fn resolve_incident_tx(
+    mut store: SqliteWorkflowStore, project_id: str, id: str, actor: str, now_ms: i64, retry: bool,
+) -> bool needs { std.sys.Fs } fails { bloodflows.core.WorkflowError } {
+    let resolution = if retry { "requeued" } else { "resolved" }
+    let params: Vec<bsqlite.OwnedVal> = [
+        bloodkit.sqlite.sql_text(project_id), bloodkit.sqlite.sql_text(id),
+        bloodkit.sqlite.sql_int(now_ms), bloodkit.sqlite.sql_text(actor), bloodkit.sqlite.sql_text(resolution),
+    ]
+    let sql = "UPDATE workflow_incidents SET resolved_at=?3,actor_id=?4,resolution=?5,is_open=0 WHERE project_id=?1 AND id=?2 AND opened_at<=?3 AND is_open=1 AND resolved_at IS NULL"
+    let .Ok(changed) = try store.db.exec_params(sql, params.view_of()) else {
+        fail storage_err("incidents", "Cannot update incident.")
+    }
+    if changed != 1i64 { return false }
+    if retry {
+        let find = "SELECT item_id,opened_at FROM workflow_incidents WHERE project_id=?1 AND id=?2"
+        let .Ok(rs) = try store.db.query_params(find, [bloodkit.sqlite.sql_text(project_id), bloodkit.sqlite.sql_text(id)]) else {
+            fail storage_err("incidents", "Cannot load retry target.")
+        }
+        if rs.rows.is_empty() { return false }
+        let .Some(item) = row_opt_str(rs.rows[0u64], 0u64) else { return false }
+        let prior = store.get_outbox_by_ids(project_id, [item.clone()])?
+        if prior.is_empty() || prior[0u64].updated_at != bloodkit.sqlite.row_i64(rs.rows[0u64], 1u64) { return false }
+        return requeue_dead_letter_sqlite_in_tx(mut store, project_id, item, now_ms)?.is_some()
+    }
+    true
+}
+
+pub fn resolve_incident(
+    mut store: SqliteWorkflowStore, project_id: str, id: str, actor: str, now_ms: i64, retry: bool,
+) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bloodflows.core.WorkflowError } {
+    bloodflows.core.assert_valid_project_id(project_id)?
+    bloodflows.core.assert_valid_identifier("actor", actor, bloodflows.core.MAX_ACTOR_ID_LENGTH)?
+    bloodflows.core.assert_valid_timestamp(now_ms)?
+    store.begin_immediate()?
+    match try resolve_incident_tx(mut store, project_id, id, actor, now_ms, retry) {
+        .Ok(true) => { store.commit()?; true },
+        .Ok(false) => { store.rollback(); false },
+        .Err(e) => { store.rollback(); fail e.clone() },
+    }
+}

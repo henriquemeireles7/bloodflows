@@ -1,0 +1,78 @@
+namespace bloodflows.core
+
+@derive(Eq, Show)
+pub struct WorkflowReminderSpec {
+    pub id: str,
+    pub state: str,
+    pub after_ms: i64,
+    pub topic: str,
+}
+
+priv fn validate_reminders(spec: WorkflowSpec, mut issues: Vec<PolicyValidationIssue>) {
+    if spec.reminders.is_empty() { return }
+    let ids: Set<str> = Set.new()
+    let offsets: Set<str> = Set.new()
+    for r in spec.reminders {
+        let key = make_pair_key(r.state, "${r.after_ms}")
+        if !is_valid_meta_key(r.id) || !is_valid_meta_key(r.topic) || ids.contains(r.id) || offsets.contains(key) {
+            policy_shape_issue(mut issues, "invalid_reminder", "Invalid reminder identifier, topic or duplicate offset: ${r.id}")
+        }
+        ids.insert(r.id.clone())
+        offsets.insert(move key)
+        if !spec.states.contains(r.state) || spec.terminal_states.contains(r.state) || r.after_ms <= 0i64 || r.after_ms > MAX_TIMEOUT_MS {
+            policy_shape_issue(mut issues, "invalid_reminder_state", "Invalid reminder state or offset for ${r.id}")
+        }
+        for d in spec.deadlines {
+            if d.state == r.state && r.after_ms >= d.after_ms {
+                policy_shape_issue(mut issues, "late_reminder", "Reminder ${r.id} must precede the deadline")
+            }
+        }
+    }
+}
+
+// One monotonic cursor per state visit replaces an unbounded set of fired IDs.
+// The next wake is always relative to the previous scheduled instant, never
+// the late reader's time, so payment holds shift the entire remaining schedule.
+priv fn next_reminder(spec: WorkflowSpec, state: str, offset: i64) -> Option<u64> {
+    let best = MAX_TIMEOUT_MS + 1i64
+    let index: Option<u64> = .None
+    for i in 0u64..spec.reminders.len() {
+        let r = spec.reminders[i]
+        if r.state == state && r.after_ms > offset && r.after_ms < best {
+            index = .Some(i)
+            best = r.after_ms
+        }
+    }
+    index
+}
+
+priv fn timer_after(compiled: CompiledWorkflow, state: str, at: i64, offset: i64) -> Option<i64> {
+    if next_reminder(compiled.spec, state, offset) is .Some(i) {
+        return .Some(sat_add_i64(at, compiled.spec.reminders[i].after_ms - offset))
+    }
+    let .Some(idx) = compiled.deadlines_by_state.lookup(state) else { return .None }
+    .Some(sat_add_i64(at, compiled.spec.deadlines[idx].after_ms - offset))
+}
+
+priv fn reminder_step(
+    compiled: CompiledWorkflow, current: WorkflowInstance, due: i64, r: WorkflowReminderSpec,
+) -> ComputedClockStep {
+    let rev = sat_add_i64(current.rev, 1i64)
+    let next = WorkflowInstance {
+        rev, reminder_offset_ms: r.after_ms,
+        due_at: timer_after(compiled, current.state, due, r.after_ms),
+        updated_at: std.num.max(due, current.updated_at),
+        ..current.clone()
+    }
+    let action = "__reminder__:${r.id}"
+    let tr = WorkflowTransitionSpec {
+        from: current.state.clone(), to: current.state.clone(), action: action.clone(),
+        allowed_roles: ["system"], by_clock: true,
+        outbox: [WorkflowOutboxSpec { topic: r.topic.clone(), channel: .Notification }],
+    }
+    let ev = make_step_event(compiled.spec.id, next, current.state, action, "system:clock",
+        "system", "rem:${current.id}:${current.rev}:${r.id}", .None, due)
+    let event = WorkflowEvent { by_clock: true, ..ev.clone() }
+    let outbox = build_outbox_items(compiled, tr, next, event)
+    ComputedClockStep { instance: move next, event: move event, outbox: move outbox }
+}

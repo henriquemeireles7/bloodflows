@@ -1,0 +1,81 @@
+namespace bloodflows.cli
+
+test "agent budget interrupt enforces second person, editable keys, ceiling, exact audit and replay" {
+    provide { std.sys.Host } {
+        let .Some(spec) = bloodflows.blueprints.get_workflow_preset("ai_generation_job:agent_approval") else { assert false; return }
+        assert bloodflows.core.formally_verify_workflow(spec, 100000u64).ok
+        assert bloodflows.adapters.verify_workflow_spec_memory(spec).ok
+        assert bloodflows.adapters.verify_workflow_spec_sqlite(spec).ok
+        let .Ok(c) = try bloodflows.core.compile_workflow(spec) else { assert false; return }
+        let .Ok(store) = move try bloodflows.adapters.SqliteWorkflowStore.open_memory() else { assert false; return }
+        defer bloodflows.adapters.SqliteWorkflowStore.close(move store)
+        let meta: Map<str, str> = Map.new()
+        meta.insert("approved_budget_cents", "100")
+        let create = bloodflows.core.CreateInstanceRequest {
+            project_id: "storage-test", id: "agent", actor_id: "owner", actor_role: "agent",
+            idempotency_key: "create", now_ms: 10i64, metadata: meta,
+        }
+        assert (try bloodflows.adapters.sqlite_create_workflow_instance(c, mut store, create)).is_ok()
+        let req = bloodflows.core.TransitionRequest {
+            project_id: "storage-test", instance_id: "agent", action: "interrupt", actor_id: "agent", actor_role: "agent",
+            expected_rev: 1i64, expected_version: .Some(1i64), now_ms: 11i64, idempotency_key: "stop",
+        }
+        req.metadata_patch.insert("cumulative_cost_cents", "120")
+        let .Ok(stopped) = try bloodflows.adapters.sqlite_transition_workflow(c, mut store, req) else { assert false; return }
+        assert stopped.instance.state == "awaiting_human_review"
+        let model = bloodflows.adapters.to_approval_panel_model(c, stopped.instance, "reviewer", "reviewer", 12i64)
+        assert model.editable_fields.len() == 1u64 && model.editable_fields[0u64].value == .Some("100")
+        let review = bloodflows.core.TransitionRequest {
+            project_id: "storage-test", instance_id: "agent", action: "resume_with_patch", actor_id: "owner", actor_role: "reviewer",
+            expected_rev: 2i64, expected_version: .Some(2i64), now_ms: 12i64, idempotency_key: "review",
+            money_approved: true,
+        }
+        review.metadata_patch.insert("approved_budget_cents", "250")
+        let .Err(same_person) = try bloodflows.adapters.sqlite_transition_workflow(c, mut store, review) else { assert false; return }
+        assert same_person.code == .SeparationOfDuties
+        review.actor_id = "reviewer"
+        review.metadata_patch.insert("actor_role", "finance")
+        let .Err(denied) = try bloodflows.adapters.sqlite_transition_workflow(c, mut store, review) else { assert false; return }
+        assert denied.status == 422u16 && denied.code == .InvalidInput
+        let _ = review.metadata_patch.remove("actor_role")
+        review.metadata_patch.insert("approved_budget_cents", "110")
+        assert (try bloodflows.adapters.sqlite_transition_workflow(c, mut store, review)).is_err()
+        review.metadata_patch.insert("approved_budget_cents", "250")
+        let .Ok(done) = try bloodflows.adapters.sqlite_transition_workflow(c, mut store, review) else { assert false; return }
+        assert done.instance.version == 3i64 && done.instance.state == "approved"
+        let .Ok(log) = try store.list_events(bloodflows.core.ListEventsQuery { project_id: "storage-test", instance_id: "agent" }) else { assert false; return }
+        let raw = log[2u64].patch_diff_json ?? ""
+        assert raw.contains("\"before\":\"100\"") && raw.contains("\"after\":\"250\"")
+        let .Ok(replayed) = try bloodflows.core.replay_instance_from_events(c, log.view_of(), .None) else { assert false; return }
+        assert replayed.metadata.lookup("approved_budget_cents") == .Some("250")
+        log[1u64].rev = 9i64
+        assert (try bloodflows.core.replay_instance_from_events(c, log.view_of(), .None)).is_err()
+    }
+}
+
+test "annual clock skips idle months, rolls back a step limit and ignores live rows" {
+    let .Ok(a) = try bloodflows.core.compile_workflow(bloodflows.blueprints.subscription_workflow()) else { assert false; return }
+    let .Ok(b) = try bloodflows.core.compile_workflow(bloodflows.blueprints.recurring_task_workflow()) else { assert false; return }
+    let store = bloodflows.core.MemoryWorkflowStore.new()
+    let req = bloodflows.core.CreateInstanceRequest {
+        id: "sub", project_id: "calendar", actor_id: "alice", actor_role: "customer",
+        now_ms: 100i64, idempotency_key: "create", is_test_mode: true,
+    }
+    assert (try bloodflows.core.create_workflow_instance(a, mut store, req)).is_ok()
+    req.id = "task"
+    req.actor_role = "member"
+    assert (try bloodflows.core.create_workflow_instance(b, mut store, req)).is_ok()
+    req.id = "live-task"
+    req.is_test_mode = false
+    assert (try bloodflows.core.create_workflow_instance(b, mut store, req)).is_ok()
+    let driver = bloodflows.core.TestClockDriver { now_ms: 100i64, max_steps: 1u64 }
+    let target = 31536000100i64
+    let graphs: Vec<bloodflows.core.CompiledWorkflow> = [a, b]
+    assert (try driver.advance_to(mut store, graphs.view_of(), "calendar", target)).is_err()
+    assert driver.now_ms == 100i64
+    driver.max_steps = 10u64
+    let .Ok(n) = try driver.advance_to(mut store, graphs.view_of(), "calendar", target) else { assert false; return }
+    assert n == 3u64 && driver.now_ms == target
+    let .Some(live) = store.get_instance("calendar", "live-task") else { assert false; return }
+    assert live.rev == 1i64
+}

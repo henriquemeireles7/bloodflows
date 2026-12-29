@@ -1,0 +1,12 @@
+Package {
+    name: "bloodflows.wasm"
+    version: "0.1.0"
+    entry: "bloodflows.wasm.main"
+    caps: []
+    test_caps: []
+    ffi: Ffi { symbols: ["bf_*"] }
+    deps: [
+        Dep { name: "bloodflows.core", caps: [] }
+        Dep { name: "bloodflows.blueprints", caps: [] }
+    ]
+}

@@ -1,0 +1,69 @@
+namespace bloodflows.cli
+
+priv fn billing_fixture() -> bloodflows.adapters.BillingTestClock fails { bloodflows.core.WorkflowError } {
+    bloodflows.adapters.BillingTestClock {
+        subscription: bloodflows.core.compile_workflow(bloodflows.blueprints.subscription_workflow())?,
+        payment: bloodflows.core.compile_workflow(bloodflows.blueprints.payment_workflow())?,
+        refund: bloodflows.core.compile_workflow(bloodflows.blueprints.refund_workflow())?,
+        dispute: bloodflows.core.compile_workflow(bloodflows.blueprints.dispute_chargeback_workflow())?,
+    }
+}
+
+priv fn bench_billing() -> CliOutput needs { std.sys.Clock } {
+    let .Ok(clock) = try billing_fixture() else { return err_out("Cannot compile billing workflows.\n") }
+    let times: Vec<u64> = []
+    let events = 0u64
+    let effects = 0u64
+    for _i in 0u64..11u64 {
+        let start = std.perf.now_ns()
+        let .Ok(outcome) = try clock.run_90_days() else { return err_out("Billing simulation failed.\n") }
+        times.push(std.perf.now_ns() - start)
+        if outcome.retries != 3i64 || outcome.elapsed_ms != 7776000000i64 { return err_out("Unexpected billing outcome.\n") }
+        events = outcome.events.len()
+        effects = outcome.test_effects
+    }
+    times.sort()
+    ok_out("billing_90_days runs=11 median_ns=${times[5u64]} events=$events test_effects=$effects\n")
+}
+
+priv fn recovery_number(s: str) -> Option<i64> {
+    if s.len() > 18u64 { return .None }
+    let .Some(n) = parse_u64_pos(s) else { return .None }
+    .Some(n.to_i64())
+}
+
+priv fn fork_sandbox(c: bloodflows.core.CompiledWorkflow, args: [str]) -> CliOutput needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if args.len != 11u64 || args[10u64] != "--sandbox" { return err_out("Fork requires all fields and --sandbox. See help.\n") }
+    let .Some(seq) = recovery_number(args[4u64]) else { return err_out("Invalid sequence.\n") }
+    let .Some(rev) = recovery_number(args[5u64]) else { return err_out("Invalid revision.\n") }
+    let .Some(now) = recovery_number(args[9u64]) else { return err_out("Invalid timestamp.\n") }
+    let req = bloodflows.core.ForkRequest {
+        project_id: args[2u64].clone(), source_id: args[3u64].clone(), from_seq: seq, expected_rev: rev,
+        new_id: args[6u64].clone(), actor_id: args[7u64].clone(), actor_role: "operator",
+        idempotency_key: args[8u64].clone(), now_ms: now, sandbox: true,
+    }
+    if (try bloodflows.core.validate_fork_request(req)).is_err() { return err_out("Invalid fork request.\n") }
+    let .Ok(store) = move try bloodflows.adapters.SqliteWorkflowStore.open_wal(args[1u64]) else { return err_out("Cannot open workflow database.\n") }
+    defer bloodflows.adapters.SqliteWorkflowStore.close(move store)
+    match try bloodflows.adapters.fork_workflow_instance(c, mut store, req) {
+        .Ok(r) => ok_out("Sandbox ${r.instance.id} at ${r.instance.state}, replayed=${r.replayed}\n"),
+        .Err(e) => err_out("${e.violation}\n"),
+    }
+}
+
+pub fn cmd_recovery(cmd: str, args: [str]) -> CliOutput needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if cmd == "bench-billing" { return bench_billing() }
+    if args.is_empty() { return err_out("Expected workflow id. See help.\n") }
+    let .Some(entry) = resolve_catalog_entry(args[0u64]) else { return err_out("Unknown workflow.\n") }
+    let .Ok(c) = try bloodflows.core.compile_workflow(entry.spec) else { return err_out("Invalid workflow.\n") }
+    if cmd == "fork" { return fork_sandbox(c, args) }
+    if args.len != 6u64 || args[5u64] != "--dry-run" { return err_out("Bulk preview requires --dry-run. See help.\n") }
+    let .Some(before) = recovery_number(args[4u64]) else { return err_out("Invalid cutoff.\n") }
+    let filter = bloodflows.adapters.BulkFilter {
+        project_id: args[2u64].clone(), state: args[3u64].clone(), updated_before_ms: before,
+    }
+    match try bloodflows.adapters.preview_bulk_count(c, args[1u64], filter) {
+        .Ok(n) => ok_out("Dry run matched $n instances (limit 500).\n"),
+        .Err(e) => err_out("${e.violation}\n"),
+    }
+}

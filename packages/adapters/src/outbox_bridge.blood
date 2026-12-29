@@ -1,0 +1,168 @@
+namespace bloodflows.adapters
+
+@derive(Eq, Show)
+pub struct OutboxRunnerConfig {
+    pub batch_limit: u64 = 50u64,
+    pub base_backoff_ms: i64 = 1000i64,
+    pub allow_test_mode: bool = false,
+}
+
+@derive(Eq, Show)
+pub struct OutboxRunReport {
+    pub project_id: str,
+    pub delivered: u64,
+    pub retried: u64,
+    pub dead_lettered: u64,
+    pub remaining_due: u64,
+    pub dead_letter_total: u64,
+}
+
+pub fn run_memory_outbox_batch(
+    mut store: bloodflows.core.MemoryWorkflowStore,
+    project_id: str,
+    now_ms: i64,
+    cfg: OutboxRunnerConfig,
+    deliver: bloodflows.core.WorkflowOutboxItem -> Result<(), str>,
+) -> OutboxRunReport fails { bloodflows.core.WorkflowError } {
+    let lim = clamp_adapter_limit(cfg.batch_limit, 50u64, 500u64)
+    let backoff = std.num.max(cfg.base_backoff_ms, 1i64)
+    let outcome = bloodflows.core.drain_workflow_outbox(
+        mut store,
+        project_id,
+        now_ms,
+        lim,
+        backoff,
+        cfg.allow_test_mode,
+        deliver,
+    )?
+    let remaining_due = store.list_due_outbox(project_id, now_ms, 500u64).len()
+    let dead_letter_total = store.list_dead_letter_outbox(project_id, 500u64).len()
+    OutboxRunReport {
+        project_id: project_id.clone(),
+        delivered: outcome.delivered,
+        retried: outcome.retried,
+        dead_lettered: outcome.dead_lettered,
+        remaining_due,
+        dead_letter_total,
+    }
+}
+
+pub fn run_sqlite_outbox_batch(
+    mut store: SqliteWorkflowStore,
+    project_id: str,
+    now_ms: i64,
+    cfg: OutboxRunnerConfig,
+    deliver: bloodflows.core.WorkflowOutboxItem -> Result<(), str>,
+) -> OutboxRunReport needs { std.sys.Fs, std.sys.Clock } fails { bloodflows.core.WorkflowError } {
+    let lim = clamp_adapter_limit(cfg.batch_limit, 50u64, 500u64)
+    let backoff = std.num.max(cfg.base_backoff_ms, 1i64)
+    let outcome = sqlite_drain_workflow_outbox(
+        mut store,
+        project_id,
+        now_ms,
+        lim,
+        backoff,
+        cfg.allow_test_mode,
+        deliver,
+    )?
+    let remaining_due = store.list_due_outbox(project_id, now_ms, 500u64)?.len()
+    let dead_letter_total = store.list_dead_letter_outbox(project_id, 500u64)?.len()
+    OutboxRunReport {
+        project_id: project_id.clone(),
+        delivered: outcome.delivered,
+        retried: outcome.retried,
+        dead_lettered: outcome.dead_lettered,
+        remaining_due,
+        dead_letter_total,
+    }
+}
+
+priv fn build_requeued_outbox_item(
+    item: bloodflows.core.WorkflowOutboxItem,
+    project_id: str,
+    now_ms: i64,
+) -> Option<bloodflows.core.WorkflowOutboxItem> fails { bloodflows.core.WorkflowError } {
+    if item.status != .DeadLetter {
+        return .None
+    }
+    if bloodflows.core.is_outbox_tampered(item, project_id) {
+        fail bloodflows.core.wf_error(
+            .GuardFailed,
+            409u16,
+            "Refusing to requeue tampered dead-letter outbox item \"${item.id}\"",
+            "Payload integrity check failed against project_id and mode.",
+            "Inspect the stored payload and audit trail before manual remediation.",
+        )
+    }
+    .Some(bloodflows.core.WorkflowOutboxItem {
+        status: .Pending,
+        attempts: 0i64,
+        next_attempt_at: now_ms,
+        last_error: .None,
+        updated_at: now_ms,
+        ..item.clone()
+    })
+}
+
+pub fn requeue_dead_letter_memory(
+    mut store: bloodflows.core.MemoryWorkflowStore,
+    project_id: str,
+    item_id: str,
+    now_ms: i64,
+) -> Option<bloodflows.core.WorkflowOutboxItem> fails { bloodflows.core.WorkflowError } {
+    bloodflows.core.assert_valid_project_id(project_id)?
+    bloodflows.core.assert_valid_timestamp(now_ms)?
+    let ids: Vec<str> = [item_id.clone()]
+    let found = store.get_outbox_by_ids(project_id, ids.view_of())
+    if found.is_empty() {
+        return .None
+    }
+    let .Some(requeued) = build_requeued_outbox_item(found[0u64], project_id, now_ms)? else {
+        return .None
+    }
+    store.begin_tx()
+    store.update_outbox(requeued.clone())
+    store.commit_tx()
+    .Some(requeued)
+}
+
+priv fn requeue_dead_letter_sqlite_in_tx(
+    mut store: SqliteWorkflowStore,
+    project_id: str,
+    item_id: str,
+    now_ms: i64,
+) -> Option<bloodflows.core.WorkflowOutboxItem> needs { std.sys.Fs } fails { bloodflows.core.WorkflowError } {
+    let ids: Vec<str> = [item_id.clone()]
+    let found = store.get_outbox_by_ids(project_id, ids.view_of())?
+    if found.is_empty() {
+        return .None
+    }
+    let .Some(requeued) = build_requeued_outbox_item(found[0u64], project_id, now_ms)? else {
+        return .None
+    }
+    if !store.requeue_dead_letter_conditional(project_id, item_id, now_ms)? {
+        return .None
+    }
+    .Some(requeued)
+}
+
+pub fn requeue_dead_letter_sqlite(
+    mut store: SqliteWorkflowStore,
+    project_id: str,
+    item_id: str,
+    now_ms: i64,
+) -> Option<bloodflows.core.WorkflowOutboxItem> needs { std.sys.Fs, std.sys.Clock } fails { bloodflows.core.WorkflowError } {
+    bloodflows.core.assert_valid_project_id(project_id)?
+    bloodflows.core.assert_valid_timestamp(now_ms)?
+    store.begin_immediate()?
+    match try requeue_dead_letter_sqlite_in_tx(mut store, project_id, item_id, now_ms) {
+        .Ok(opt) => {
+            store.commit()?
+            opt
+        },
+        .Err(e) => {
+            store.rollback()
+            fail e
+        },
+    }
+}

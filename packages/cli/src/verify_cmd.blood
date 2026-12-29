@@ -1,0 +1,250 @@
+namespace bloodflows.cli
+
+priv struct VerifySummaryRow {
+    id: str,
+    ok: bool,
+    formal_ok: bool,
+    classes_passed: u64,
+    classes_total: u64,
+}
+
+priv fn count_passed_classes(classes: [bloodflows.adapters.FailureClassResult]) -> u64 {
+    let n = 0u64
+    for c in classes {
+        if c.passed { n = n + 1u64 }
+    }
+    n
+}
+
+priv fn verify_entry_row(
+    entry: CatalogEntry,
+    use_sqlite: bool,
+    image: Option<bloodflows.adapters.WorkflowSchemaImage>,
+) -> VerifySummaryRow needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let rep = if use_sqlite {
+        bloodflows.adapters.verify_workflow_spec_sqlite_image(entry.spec, image)
+    } else {
+        bloodflows.adapters.verify_workflow_spec_memory(entry.spec)
+    }
+    VerifySummaryRow {
+        id: entry.canonical_id.clone(),
+        ok: rep.ok,
+        formal_ok: rep.formal_ok,
+        classes_passed: count_passed_classes(rep.classes.view_of()),
+        classes_total: rep.classes.len(),
+    }
+}
+
+priv fn render_verify_rows(rows: [VerifySummaryRow], use_sqlite: bool, as_json: bool) -> CliOutput {
+    let store_mode = if use_sqlite { "sqlite" } else { "memory" }
+    let all_ok = true
+    let passed_wfs = 0u64
+    for r in rows {
+        if r.ok { passed_wfs = passed_wfs + 1u64 } else { all_ok = false }
+    }
+    let code = if all_ok { 0u8 } else { 1u8 }
+    if as_json {
+        let ok_s = if all_ok { "true" } else { "false" }
+        let out = "{\"ok\":$ok_s,\"store_mode\":${std.json.encode(store_mode)},\"passed\":$passed_wfs,\"total\":${rows.len},\"results\":["
+        for i in 0u64..rows.len {
+            let r = rows[i]
+            if i > 0u64 { out.push(",") }
+            let rok = if r.ok { "true" } else { "false" }
+            let fok = if r.formal_ok { "true" } else { "false" }
+            out.push("{\"id\":${std.json.encode(r.id)},\"ok\":$rok,\"formal_ok\":$fok,\"classes_passed\":${r.classes_passed},\"classes_total\":${r.classes_total}}")
+        }
+        out.push("]}\n")
+        return CliOutput { exit_code: code, stdout: out, stderr: "" }
+    }
+    let out = ""
+    for r in rows {
+        let tag = if r.ok { "PASS" } else { "FAIL" }
+        let ft = if r.formal_ok { "formal=ok" } else { "formal=fail" }
+        out.push("[$tag] ${r.id} — ${r.classes_passed}/${r.classes_total} chaos classes | $ft ($store_mode)\n")
+    }
+    out.push("Verify summary ($store_mode): $passed_wfs/${rows.len} workflows passed\n")
+    CliOutput { exit_code: code, stdout: out, stderr: "" }
+}
+
+pub fn cmd_verify(args: [str]) -> CliOutput needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let as_json = false
+    let use_sqlite = false
+    let run_all = false
+    let target_id: Option<str> = .None
+    for a in args {
+        if a == "--json" {
+            as_json = true
+        } else if a == "--sqlite" {
+            use_sqlite = true
+        } else if a == "--all" {
+            run_all = true
+        } else if !a.starts_with("-") {
+            target_id = .Some(a.clone())
+        } else {
+            return err_out("Unknown option for 'verify': \"$a\"\n")
+        }
+    }
+    let entries: Vec<CatalogEntry> = if run_all || target_id.is_none() {
+        all_catalog_entries()
+    } else {
+        let tid = target_id ?? ""
+        let .Some(e) = resolve_catalog_entry(tid) else {
+            return err_out("Unknown workflow id \"$tid\". Run 'bloodflows list' to see valid IDs.\n")
+        }
+        [e]
+    }
+    // One migrated schema image serves every in-memory SQLite store in this run.
+    let image: Option<bloodflows.adapters.WorkflowSchemaImage> = if use_sqlite { bloodflows.adapters.workflow_schema_image("/tmp") } else { .None }
+    let rows: Vec<VerifySummaryRow> = []
+    for e in entries {
+        rows.push(verify_entry_row(e, use_sqlite, image))
+    }
+    render_verify_rows(rows.view_of(), use_sqlite, as_json)
+}
+
+priv fn doctor_check_engine_and_money_gate() -> (bool, bool) {
+    let .Ok(spec) = try bloodflows.blueprints.get_workflow_spec("quotation") else {
+        return (false, false)
+    }
+    let .Ok(compiled) = try bloodflows.core.compile_workflow(spec) else {
+        return (false, false)
+    }
+    let store = bloodflows.core.MemoryWorkflowStore.new()
+    let now_ms = 1_700_000_000_000i64
+    let create_req = bloodflows.core.CreateInstanceRequest {
+        id: "doc-q1",
+        project_id: "proj-doctor",
+        actor_id: "seller_1",
+        actor_role: "seller",
+        idempotency_key: "doc_create",
+        now_ms,
+    }
+    let .Ok(cr) = try bloodflows.core.create_workflow_instance(compiled, mut store, create_req) else {
+        return (false, false)
+    }
+    let send_req = bloodflows.core.TransitionRequest {
+        instance_id: "doc-q1",
+        project_id: "proj-doctor",
+        action: "send",
+        actor_id: "seller_1",
+        actor_role: "seller",
+        idempotency_key: "doc_send",
+        expected_rev: cr.instance.rev,
+        expected_version: .Some(cr.instance.version),
+        now_ms: now_ms + 10i64,
+    }
+    let .Ok(sent) = try bloodflows.core.transition_workflow(compiled, mut store, send_req) else {
+        return (false, false)
+    }
+    let .Ok(replayed) = try bloodflows.core.transition_workflow(compiled, mut store, send_req) else {
+        return (false, false)
+    }
+    let engine_ok = sent.instance.state == "sent" && replayed.replayed && !sent.outbox_enqueued.is_empty()
+    let accept_unapproved = bloodflows.core.TransitionRequest {
+        instance_id: "doc-q1",
+        project_id: "proj-doctor",
+        action: "accept",
+        actor_id: "buyer_1",
+        actor_role: "customer",
+        idempotency_key: "doc_accept_blocked",
+        expected_rev: sent.instance.rev,
+        expected_version: .Some(sent.instance.version),
+        now_ms: now_ms + 20i64,
+        money_approved: false,
+    }
+    let money_gate_ok = match try bloodflows.core.transition_workflow(compiled, mut store, accept_unapproved) {
+        .Err(e) => e.code == .MoneyGateBlocked,
+        .Ok(_) => false,
+    }
+    (engine_ok, money_gate_ok)
+}
+
+priv fn doctor_check_sqlite() -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let .Ok(spec) = try bloodflows.blueprints.get_workflow_spec("quotation") else { return false }
+    let .Ok(compiled) = try bloodflows.core.compile_workflow(spec) else { return false }
+    let .Ok(store) = move try bloodflows.adapters.SqliteWorkflowStore.open_memory() else { return false }
+    defer bloodflows.adapters.SqliteWorkflowStore.close(move store)
+    let now_ms = 1_700_000_000_000i64
+    let create_req = bloodflows.core.CreateInstanceRequest {
+        id: "doc-sql-1",
+        project_id: "proj-doctor",
+        actor_id: "seller_1",
+        actor_role: "seller",
+        idempotency_key: "doc_sql_create",
+        now_ms,
+    }
+    let .Ok(cr) = try bloodflows.adapters.sqlite_create_workflow_instance(compiled, mut store, create_req) else {
+        return false
+    }
+    let send_req = bloodflows.core.TransitionRequest {
+        instance_id: "doc-sql-1",
+        project_id: "proj-doctor",
+        action: "send",
+        actor_id: "seller_1",
+        actor_role: "seller",
+        idempotency_key: "doc_sql_send",
+        expected_rev: cr.instance.rev,
+        expected_version: .Some(cr.instance.version),
+        now_ms: now_ms + 10i64,
+    }
+    let .Ok(sent) = try bloodflows.adapters.sqlite_transition_workflow(compiled, mut store, send_req) else {
+        return false
+    }
+    let .Ok(replayed) = try bloodflows.adapters.sqlite_transition_workflow(compiled, mut store, send_req) else {
+        return false
+    }
+    let .Ok(events) = try store.list_events(bloodflows.core.ListEventsQuery {
+        project_id: "proj-doctor",
+        instance_id: "doc-sql-1",
+    }) else {
+        return false
+    }
+    sent.instance.state == "sent" && replayed.replayed && events.len() == 2u64
+}
+
+pub fn cmd_doctor(args: [str]) -> CliOutput needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let as_json = false
+    for a in args {
+        if a == "--json" {
+            as_json = true
+        } else {
+            return err_out("Unknown option for 'doctor': \"$a\"\n")
+        }
+    }
+    let (engine_ok, money_gate_ok) = doctor_check_engine_and_money_gate()
+    let sqlite_ok = doctor_check_sqlite()
+    let entries = all_catalog_entries()
+    let formal_passed = 0u64
+    for e in entries {
+        if bloodflows.core.formally_verify_workflow(e.spec, 25000u64).ok {
+            formal_passed = formal_passed + 1u64
+        }
+    }
+    let formal_ok = formal_passed == entries.len()
+    let reg = generate_registry_json()
+    let registry_ok = reg.starts_with("{")
+        && reg.contains("\"bloodflows.registry.v1\"")
+        && reg.contains("\"quotation\"")
+        && reg.contains("\"approval:explicit\"")
+        && reg.contains("\"challenge_streak\"")
+    let all_ok = engine_ok && money_gate_ok && sqlite_ok && formal_ok && registry_ok
+    let code = if all_ok { 0u8 } else { 1u8 }
+    if as_json {
+        let s_ok = if all_ok { "true" } else { "false" }
+        let s_eng = if engine_ok { "true" } else { "false" }
+        let s_mg = if money_gate_ok { "true" } else { "false" }
+        let s_sql = if sqlite_ok { "true" } else { "false" }
+        let s_fm = if formal_ok { "true" } else { "false" }
+        let s_reg = if registry_ok { "true" } else { "false" }
+        let out = "{\"ok\":$s_ok,\"name\":\"bloodflows\",\"version\":\"0.1.0\",\"engine_ok\":$s_eng,\"money_gate_fail_closed\":$s_mg,\"sqlite_ok\":$s_sql,\"formal_ok\":$s_fm,\"formal_passed\":$formal_passed,\"formal_total\":${entries.len()},\"registry_ok\":$s_reg}\n"
+        return CliOutput { exit_code: code, stdout: out, stderr: "" }
+    }
+    let out = "bloodflows doctor (0.1.0)\n"
+    out.push("  engine_lifecycle:       ${if engine_ok { "PASS" } else { "FAIL" }}\n")
+    out.push("  money_gate_fail_closed: ${if money_gate_ok { "PASS" } else { "FAIL" }}\n")
+    out.push("  sqlite_store_roundtrip: ${if sqlite_ok { "PASS" } else { "FAIL" }}\n")
+    out.push("  formal_bfs_all:         ${if formal_ok { "PASS" } else { "FAIL" }} ($formal_passed/${entries.len()} workflows)\n")
+    out.push("  registry_json_sync:     ${if registry_ok { "PASS" } else { "FAIL" }} (${reg.len()} bytes)\n")
+    out.push("Status: ${if all_ok { "HEALTHY" } else { "UNHEALTHY" }}\n")
+    CliOutput { exit_code: code, stdout: out, stderr: "" }
+}

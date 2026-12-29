@@ -1,0 +1,41 @@
+namespace bloodflows.transport
+
+// Keep one cursor per authorized connection. The host can drain it again
+// after each commit notification without polling the database.
+pub struct WorkflowStream {
+    pub project_id: str,
+    pub instance_id: str,
+    pub after_seq: i64,
+}
+
+pub fn subscribe_workflow(project: str, id: str, last_event_id: str) -> WorkflowStream fails { bloodflows.core.WorkflowError } {
+    bloodflows.core.assert_valid_project_id(project)?
+    bloodflows.core.assert_valid_identifier("instance",id,bloodflows.core.MAX_INSTANCE_ID_LENGTH)?
+    let cursor = if last_event_id.is_empty() { "0" } else { last_event_id.clone() }
+    let parsed: Option<i64> = try std.num.parse_i64(cursor)
+    let .Some(seq) = parsed else { fail bloodflows.core.wait_conflict() }
+    if seq < 0i64 { fail bloodflows.core.wait_conflict() }
+    WorkflowStream { project_id:project.clone(),instance_id:id.clone(),after_seq:seq }
+}
+
+pub fn WorkflowStream.drain(mut sub: WorkflowStream, mut store: bloodflows.adapters.SqliteWorkflowStore) -> str needs { std.sys.Fs } fails { bloodflows.core.WorkflowError } {
+    let page = store.list_events(bloodflows.core.ListEventsQuery { project_id:sub.project_id.clone(), instance_id:sub.instance_id.clone(), after_seq:.Some(sub.after_seq), limit:100u64 })?
+    let body = ""
+    for ev in page {
+        let kind = if ev.action == "__hold__" || ev.action == "__release_hold__" { "hold_toggled" }
+            else if ev.action.starts_with("__reminder") { "reminder_fired" } else { "state_changed" }
+        let state = std.json.encode(ev.to_state)
+        let action = std.json.encode(ev.action)
+        let data = "{\"state\":$state,\"action\":$action,\"rev\":${ev.rev},\"version\":${ev.version}}"
+        body.push(bloodkit.http.encode_sse_event(kind,data,"${ev.seq}"))
+        sub.after_seq = ev.seq
+    }
+    body
+}
+
+pub fn workflow_event_stream(mut store: bloodflows.adapters.SqliteWorkflowStore, project: str, id: str, last_event_id: str) -> bloodkit.http.HttpResponse needs { std.sys.Fs } fails { bloodflows.core.WorkflowError } {
+    let sub = subscribe_workflow(project,id,last_event_id)?
+    let body = "retry: 1000\n\n"
+    body.push(sub.drain(mut store)?)
+    bloodkit.http.HttpResponse { content_type:"text/event-stream; charset=utf-8", body, cache_control:"no-store", is_sse:true }
+}

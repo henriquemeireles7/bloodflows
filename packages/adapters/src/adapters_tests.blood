@@ -1,0 +1,505 @@
+namespace bloodflows.adapters
+
+priv fn test_money_approval_spec() -> bloodflows.core.WorkflowSpec {
+    bloodflows.core.WorkflowSpec {
+        num: 1u64,
+        id: "payout_approval",
+        name: "Payout Approval",
+        category: .MoneyCommerce,
+        maturity: .Proven,
+        risk_family: .Money,
+        summary: "Money-gated approval workflow with revisions, hold, deadline, and outbox.",
+        states: ["draft", "in_review", "approved", "rejected", "expired", "cancelled"],
+        initial_state: "draft",
+        terminal_states: ["approved", "rejected", "expired", "cancelled"],
+        approval_terminal_states: ["approved"],
+        roles: ["creator", "approver", "finance", "system"],
+        transitions: [
+            bloodflows.core.WorkflowTransitionSpec {
+                from: "draft",
+                action: "submit",
+                to: "in_review",
+                allowed_roles: ["creator"],
+                bumps_version: true,
+                outbox: [
+                    bloodflows.core.WorkflowOutboxSpec {
+                        topic: "payout.submitted",
+                        channel: .Notification,
+                    },
+                ],
+                label: "Submit for review",
+            },
+            bloodflows.core.WorkflowTransitionSpec {
+                from: "in_review",
+                action: "request_changes",
+                to: "draft",
+                allowed_roles: ["approver"],
+                counts_as_revision: true,
+                label: "Request changes",
+            },
+            bloodflows.core.WorkflowTransitionSpec {
+                from: "in_review",
+                action: "approve",
+                to: "approved",
+                allowed_roles: ["approver", "finance", "system"],
+                forbid_same_actor_as: ["submit"],
+                requires_money_approval: true,
+                outbox: [
+                    bloodflows.core.WorkflowOutboxSpec {
+                        topic: "payout.approved",
+                        channel: .Ledger,
+                        live_money_or_comms: true,
+                    },
+                ],
+                label: "Approve payout",
+            },
+            bloodflows.core.WorkflowTransitionSpec {
+                from: "in_review",
+                action: "reject",
+                to: "rejected",
+                allowed_roles: ["approver"],
+                allowed_while_held: true,
+                label: "Reject payout",
+            },
+            bloodflows.core.WorkflowTransitionSpec {
+                from: "in_review",
+                action: "expire",
+                to: "expired",
+                allowed_roles: ["system"],
+                by_clock: true,
+                outbox: [
+                    bloodflows.core.WorkflowOutboxSpec {
+                        topic: "payout.expired",
+                        channel: .Email,
+                    },
+                ],
+            },
+            bloodflows.core.WorkflowTransitionSpec {
+                from: "draft",
+                action: "cancel",
+                to: "cancelled",
+                allowed_roles: ["creator", "finance"],
+                allowed_while_held: true,
+            },
+        ],
+        deadlines: [
+            bloodflows.core.WorkflowDeadlineSpec {
+                state: "in_review",
+                after_ms: 5000i64,
+                action: "expire",
+            },
+        ],
+        policy: bloodflows.core.WorkflowPolicy {
+            requires_explicit_approval: true,
+            on_timeout: .Expire,
+            allow_self_approval: false,
+            freeze_on_payment_hold: true,
+            money_gated: true,
+            max_revisions: .Some(2i64),
+            require_version_match: true,
+        },
+    }
+}
+
+priv fn test_direct_money_start_spec() -> bloodflows.core.WorkflowSpec {
+    bloodflows.core.WorkflowSpec {
+        num: 2u64,
+        id: "instant_refund",
+        name: "Instant Refund",
+        category: .MoneyCommerce,
+        maturity: .Proven,
+        risk_family: .Money,
+        summary: "Starts directly with a money-gated approval edge.",
+        states: ["pending", "refunded", "denied"],
+        initial_state: "pending",
+        terminal_states: ["refunded", "denied"],
+        approval_terminal_states: ["refunded"],
+        roles: ["finance", "requester"],
+        transitions: [
+            bloodflows.core.WorkflowTransitionSpec {
+                from: "pending",
+                action: "approve",
+                to: "refunded",
+                allowed_roles: ["finance"],
+                requires_money_approval: true,
+                outbox: [
+                    bloodflows.core.WorkflowOutboxSpec {
+                        topic: "refund.issued",
+                        channel: .Ledger,
+                        live_money_or_comms: true,
+                    },
+                ],
+            },
+            bloodflows.core.WorkflowTransitionSpec {
+                from: "pending",
+                action: "reject",
+                to: "denied",
+                allowed_roles: ["finance"],
+            },
+        ],
+        policy: bloodflows.core.WorkflowPolicy {
+            requires_explicit_approval: true,
+            money_gated: true,
+            require_version_match: true,
+        },
+    }
+}
+
+test "adapters metadata and migration definitions" {
+    assert package_name() == "bloodflows.adapters"
+    assert version() == "0.1.0"
+    let migs = workflow_migrations()
+    assert migs.len() == 43u64
+    assert migs[38u64].sql == "DROP INDEX IF EXISTS idx_wf_instances_due"
+    assert migs[39u64].sql == "DROP INDEX IF EXISTS idx_wf_outbox_pending"
+    assert migs[40u64].sql.contains("CREATE TABLE IF NOT EXISTS workflow_schedules")
+    assert migs[41u64].sql.contains("idx_wf_schedules_due")
+    assert migs[42u64].sql.contains("idx_wf_schedules_proj_next")
+    assert migs[42u64].sql.contains("(project_id, next_fire_at_ms, id)")
+    for i in 0u64..migs.len() { assert migs[i].version == (i + 1u64).to_i64() }
+    assert migs[29u64].sql.contains("is_open INTEGER NOT NULL DEFAULT 1")
+    assert migs[31u64].sql.contains("(project_id, is_open, opened_at, id)")
+    assert migs[32u64].sql.contains("DROP INDEX IF EXISTS workflow_incidents_open")
+    assert migs[0u64].version == 1i64
+    assert migs[9u64].version == 10i64
+    assert migs[10u64].sql.contains("status, updated_at DESC, id)")
+    assert migs[11u64].sql.contains("status, next_attempt_at, created_at, id)")
+    assert migs[12u64].version == 13i64
+    assert migs[12u64].sql.contains("workflow_id, due_at, id)")
+    assert migs[25u64].version == 26i64
+    assert migs[25u64].sql.contains("idx_wf_outbox_inst_dlq")
+    assert migs[25u64].sql.contains("(project_id, instance_id, status, updated_at, id)")
+    assert migs[26u64].version == 27i64
+    assert migs[26u64].sql.contains("idx_wf_outbox_inst")
+    assert migs[26u64].sql.contains("(project_id, instance_id, created_at, id)")
+    assert migs[27u64].version == 28i64
+    assert migs[27u64].sql.contains("idx_wf_instances_updated")
+    assert migs[27u64].sql.contains("(updated_at DESC, project_id, id)")
+}
+
+test "sqlite WAL temp-DB persistence, reopen durability, rollback atomicity, pagination, overdue sweep and archival" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bf-sqlite")?
+        let root = dir.path()
+        defer std.test.TempDir.close_quiet(move dir)
+        let db_path = std.path.join(root, "workflows.db")
+
+        let .Ok(compiled) = try bloodflows.core.compile_workflow(test_money_approval_spec()) else { assert false; return }
+
+        // Phase 1: open WAL DB, verify WAL mode, write state + metadata + outbox + rollback check
+        {
+            let .Ok(store) = move try SqliteWorkflowStore.open_wal(db_path) else { assert false; return }
+            defer SqliteWorkflowStore.close(move store)
+
+            let jm = store.db.query("PRAGMA journal_mode")?
+            let mode = bloodkit.sqlite.row_str(jm.rows[0u64], 0u64)
+            assert mode == "wal" || mode == "WAL"
+
+            let meta: Map<str, str> = Map.new()
+            meta.insert("invoice_ref", "inv-100")
+            let .Ok(created) = try sqlite_create_workflow_instance(
+                compiled,
+                mut store,
+                bloodflows.core.CreateInstanceRequest {
+                    id: "wf-wal-1",
+                    project_id: "proj-wal",
+                    actor_id: "Alice",
+                    actor_role: "creator",
+                    idempotency_key: "c-1",
+                    now_ms: 1000i64,
+                    metadata: meta,
+                },
+            ) else { assert false; return }
+            assert created.instance.rev == 1i64
+
+            let patch: Map<str, str> = Map.new()
+            patch.insert("stage", "review")
+            let .Ok(sub) = try sqlite_transition_workflow(
+                compiled,
+                mut store,
+                bloodflows.core.TransitionRequest {
+                    instance_id: "wf-wal-1",
+                    project_id: "proj-wal",
+                    action: "submit",
+                    actor_id: "Alice",
+                    actor_role: "creator",
+                    idempotency_key: "s-1",
+                    expected_rev: 1i64,
+                    expected_version: .Some(1i64),
+                    now_ms: 1100i64,
+                    metadata_patch: patch,
+                },
+            ) else { assert false; return }
+            assert sub.instance.state == "in_review"
+            assert sub.instance.rev == 2i64
+            assert sub.outbox_enqueued.len() == 1u64
+
+            // Rollback atomicity: failed transition after clock due_at must roll back clock settlement too!
+            let rollbacks_before = store.stats.rollbacks
+            let bad_after_due = try sqlite_transition_workflow(
+                compiled,
+                mut store,
+                bloodflows.core.TransitionRequest {
+                    instance_id: "wf-wal-1",
+                    project_id: "proj-wal",
+                    action: "approve",
+                    actor_id: "Bob",
+                    actor_role: "approver",
+                    idempotency_key: "bad-after-due",
+                    expected_rev: 2i64,
+                    expected_version: .Some(2i64),
+                    now_ms: 9000i64,
+                    money_approved: true,
+                },
+            )
+            assert is_wf_err_code(bad_after_due, .StaleRevision)
+            assert store.stats.rollbacks == rollbacks_before + 1u64
+            let .Ok(.Some(still_in_review)) = try store.get_instance("proj-wal", "wf-wal-1") else { assert false; return }
+            assert still_in_review.state == "in_review" && still_in_review.rev == 2i64
+
+            // Requests skip the 1000-frame checkpoint stall; a background tick copies the WAL instead.
+            let ac = store.db.query("PRAGMA wal_autocheckpoint")?
+            assert bloodkit.sqlite.row_i64(ac.rows[0u64], 0u64) == WAL_AUTOCHECKPOINT_FRAMES
+            let .Ok(copied) = try store.checkpoint() else { assert false; return }
+            assert copied > 0i64
+            let .Ok(again) = try store.checkpoint() else { assert false; return }
+            assert again >= 0i64
+            let dropped = store.db.query("SELECT COUNT(*) FROM sqlite_master WHERE name IN ('idx_wf_instances_due', 'idx_wf_outbox_pending')")?
+            assert bloodkit.sqlite.row_i64(dropped.rows[0u64], 0u64) == 0i64
+        }
+
+        // Phase 2: Reopen SAME WAL file and verify durability, idempotency replay, pagination, sweep, and archival
+        {
+            let .Ok(store) = move try SqliteWorkflowStore.open_wal(db_path) else { assert false; return }
+            defer SqliteWorkflowStore.close(move store)
+
+            let .Ok(.Some(loaded)) = try store.get_instance("proj-wal", "wf-wal-1") else { assert false; return }
+            assert loaded.state == "in_review"
+            assert loaded.rev == 2i64
+            assert loaded.version == 2i64
+            assert loaded.metadata.lookup("invoice_ref") == .Some("inv-100")
+            assert loaded.metadata.lookup("stage") == .Some("review")
+            assert loaded.actors_by_action.lookup("submit") == .Some("Alice")
+
+            // Idempotency replay survives restart when payload matches
+            let replay_patch: Map<str, str> = Map.new()
+            replay_patch.insert("stage", "review")
+            let .Ok(replayed) = try sqlite_transition_workflow(
+                compiled,
+                mut store,
+                bloodflows.core.TransitionRequest {
+                    instance_id: "wf-wal-1",
+                    project_id: "proj-wal",
+                    action: "submit",
+                    actor_id: "Alice",
+                    actor_role: "creator",
+                    idempotency_key: "s-1",
+                    expected_rev: 1i64,
+                    expected_version: .Some(1i64),
+                    now_ms: 1200i64,
+                    metadata_patch: replay_patch,
+                },
+            ) else { assert false; return }
+            assert replayed.replayed && replayed.outbox_enqueued.len() == 1u64
+
+            // Replaying same idempotency_key with different metadata_patch fails with IdempotencyConflict
+            let bad_replay = try sqlite_transition_workflow(
+                compiled,
+                mut store,
+                bloodflows.core.TransitionRequest {
+                    instance_id: "wf-wal-1",
+                    project_id: "proj-wal",
+                    action: "submit",
+                    actor_id: "Alice",
+                    actor_role: "creator",
+                    idempotency_key: "s-1",
+                    expected_rev: 1i64,
+                    expected_version: .Some(1i64),
+                    now_ms: 1200i64,
+                },
+            )
+            assert is_wf_err_code(bad_replay, .IdempotencyConflict)
+
+            // Create two more instances for keyset pagination and count_by_state
+            let _ = try sqlite_create_workflow_instance(compiled, mut store, bloodflows.core.CreateInstanceRequest { id: "wf-wal-2", project_id: "proj-wal", actor_id: "Alice", actor_role: "creator", idempotency_key: "c-2", now_ms: 1050i64 })
+            let _ = try sqlite_create_workflow_instance(compiled, mut store, bloodflows.core.CreateInstanceRequest { id: "wf-wal-3", project_id: "proj-wal", actor_id: "Alice", actor_role: "creator", idempotency_key: "c-3", now_ms: 1050i64 })
+
+            let .Ok(page1) = try store.list_instances(bloodflows.core.ListInstancesQuery { project_id: "proj-wal", limit: 2u64 }) else { assert false; return }
+            assert page1.len() == 2u64
+            assert page1[0u64].id == "wf-wal-1"
+            assert page1[1u64].id == "wf-wal-2"
+
+            let .Ok(page2) = try store.list_instances(bloodflows.core.ListInstancesQuery {
+                project_id: "proj-wal",
+                cursor_updated_at: .Some(page1[1u64].updated_at),
+                cursor_id: .Some(page1[1u64].id.clone()),
+                limit: 2u64,
+            }) else { assert false; return }
+            assert page2.len() == 1u64
+            assert page2[0u64].id == "wf-wal-3"
+
+            let .Ok(counts) = try store.count_by_state("proj-wal", .Some("payout_approval")) else { assert false; return }
+            assert counts.lookup("in_review") == .Some(1u64)
+            assert counts.lookup("draft") == .Some(2u64)
+
+            // Overdue sweep settles wf-wal-1 at 6100ms (1100 + 5000)
+            let .Ok(swept) = try sqlite_sweep_overdue_workflows(compiled, mut store, "proj-wal", 6100i64, 10u64) else { assert false; return }
+            assert swept.len() == 1u64 && swept[0u64].state == "expired" && swept[0u64].rev == 3i64
+
+            // Archive closed events keeps latest event (seq=3) and removes seq 1..2
+            let .Ok(archived) = try store.archive_closed_events("proj-wal", ["expired"], 7000i64) else { assert false; return }
+            assert archived == 2u64
+            let .Ok(remaining_evs) = try store.list_events(bloodflows.core.ListEventsQuery { project_id: "proj-wal", instance_id: "wf-wal-1" }) else { assert false; return }
+            assert remaining_evs.len() == 1u64 && remaining_evs[0u64].seq == 3i64
+        }
+    }
+}
+
+test "outbox bridge: retry backoff, DLQ requeue, test-mode guard, and tamper protection on memory and sqlite" {
+    provide { std.sys.Host } {
+        let .Ok(compiled) = try bloodflows.core.compile_workflow(test_money_approval_spec()) else { assert false; return }
+
+        // SQLite outbox DLQ + requeue + test-mode guard
+        let .Ok(store) = move try SqliteWorkflowStore.open_memory() else { assert false; return }
+        defer SqliteWorkflowStore.close(move store)
+
+        let _ = try sqlite_create_workflow_instance(compiled, mut store, bloodflows.core.CreateInstanceRequest { id: "ob-live", project_id: "proj-ob", actor_id: "Alice", actor_role: "creator", idempotency_key: "c1", now_ms: 1000i64, is_test_mode: false })
+        let .Ok(sub_live) = try sqlite_transition_workflow(compiled, mut store, bloodflows.core.TransitionRequest { instance_id: "ob-live", project_id: "proj-ob", action: "submit", actor_id: "Alice", actor_role: "creator", idempotency_key: "s1", expected_rev: 1i64, expected_version: .Some(1i64), now_ms: 1100i64 }) else { assert false; return }
+        let live_ob_id = sub_live.outbox_enqueued[0u64].id.clone()
+
+        let cfg = OutboxRunnerConfig { batch_limit: 20u64, base_backoff_ms: 100i64, allow_test_mode: false }
+        let t = 1100i64
+        for _attempt in 0u64..5u64 {
+            let .Ok(rep) = try run_sqlite_outbox_batch(mut store, "proj-ob", t, cfg, { (_item: bloodflows.core.WorkflowOutboxItem) -> Result<(), str> => .Err("downstream_503") }) else { assert false; return }
+            t = t + 100_000i64
+            let _ = rep
+        }
+        let .Ok(dlq) = try store.list_dead_letter_outbox("proj-ob", 20u64) else { assert false; return }
+        assert dlq.len() == 1u64 && dlq[0u64].id == live_ob_id
+
+        // Requeue from DLQ and deliver cleanly
+        let .Ok(.Some(rq)) = try requeue_dead_letter_sqlite(mut store, "proj-ob", live_ob_id, t) else { assert false; return }
+        assert rq.status == .Pending && rq.attempts == 0i64
+        let .Ok(ok_rep) = try run_sqlite_outbox_batch(mut store, "proj-ob", t, cfg, { (_item: bloodflows.core.WorkflowOutboxItem) -> Result<(), str> => .Ok(()) }) else { assert false; return }
+        assert ok_rep.delivered == 1u64 && ok_rep.dead_letter_total == 0u64
+
+        // Test-mode safety guard: allow_test_mode=false auto-delivers without calling handler
+        let _ = try sqlite_create_workflow_instance(compiled, mut store, bloodflows.core.CreateInstanceRequest { id: "ob-test", project_id: "proj-ob", actor_id: "Alice", actor_role: "creator", idempotency_key: "ct", now_ms: t, is_test_mode: true })
+        let _ = try sqlite_transition_workflow(compiled, mut store, bloodflows.core.TransitionRequest { instance_id: "ob-test", project_id: "proj-ob", action: "submit", actor_id: "Alice", actor_role: "creator", idempotency_key: "st", expected_rev: 1i64, expected_version: .Some(1i64), now_ms: t + 10i64 })
+        let .Ok(test_rep) = try run_sqlite_outbox_batch(mut store, "proj-ob", t + 10i64, cfg, { (_item: bloodflows.core.WorkflowOutboxItem) -> Result<(), str> => .Err("must_not_be_called") }) else { assert false; return }
+        assert test_rep.delivered == 1u64 && test_rep.retried == 0u64
+
+        // Memory outbox tamper -> DLQ & refused requeue
+        let mstore = bloodflows.core.MemoryWorkflowStore.new()
+        let tampered = bloodflows.core.WorkflowOutboxItem {
+            id: "tampered-1",
+            project_id: "proj-ob",
+            instance_id: "x",
+            workflow_id: "payout_approval",
+            topic: "payout.approved",
+            channel: .Ledger,
+            is_test_mode: false,
+            payload_json: "{\"projectId\":\"other-proj\",\"mode\":\"live\"}",
+            status: .Pending,
+            attempts: 0i64,
+            max_attempts: 5i64,
+            next_attempt_at: 100i64,
+            last_error: .None,
+            created_at: 100i64,
+            updated_at: 100i64,
+        }
+        mstore.enqueue_outbox([tampered])
+        let .Ok(mrep) = try run_memory_outbox_batch(mut mstore, "proj-ob", 200i64, cfg, { (_item: bloodflows.core.WorkflowOutboxItem) -> Result<(), str> => .Ok(()) }) else { assert false; return }
+        assert mrep.dead_lettered == 1u64 && mrep.dead_letter_total == 1u64
+        assert is_wf_err_code(try requeue_dead_letter_memory(mut mstore, "proj-ob", "tampered-1", 300i64), .GuardFailed)
+    }
+}
+
+test "ui view-model adapters: ApprovalPanel, Stepper, Timeline, and InboxCard" {
+    let .Ok(compiled) = try bloodflows.core.compile_workflow(test_money_approval_spec()) else { assert false; return }
+    let store = bloodflows.core.MemoryWorkflowStore.new()
+    let _ = try bloodflows.core.create_workflow_instance(compiled, mut store, bloodflows.core.CreateInstanceRequest { id: "ui-1", project_id: "proj-ui", actor_id: "Alice", actor_role: "creator", idempotency_key: "c1", now_ms: 1000i64 })
+    let .Ok(sub) = try bloodflows.core.transition_workflow(compiled, mut store, bloodflows.core.TransitionRequest { instance_id: "ui-1", project_id: "proj-ui", action: "submit", actor_id: "Alice", actor_role: "creator", idempotency_key: "s1", expected_rev: 1i64, expected_version: .Some(1i64), now_ms: 2000i64, note: .Some("ready") }) else { assert false; return }
+
+    // Separation of duties hides approve for submitter Alice even if she has approver role
+    let panel_alice = to_approval_panel_model(compiled, sub.instance, "Alice", "approver", 3000i64)
+    assert panel_alice.status == .Waiting
+    assert !panel_alice.can_approve
+    assert panel_alice.can_reject && panel_alice.can_request_changes
+    assert panel_alice.remaining_ms == .Some(4000i64)
+
+    // Bob sees approve with requires_money_approval=true
+    let panel_bob = to_approval_panel_model(compiled, sub.instance, "Bob", "approver", 3000i64)
+    assert panel_bob.can_approve && panel_bob.approve_action == .Some("approve")
+    let found_money_flag = false
+    for btn in panel_bob.actions {
+        if btn.action == "approve" && btn.requires_money_approval {
+            found_money_flag = true
+        }
+    }
+    assert found_money_flag
+
+    // InboxCard overdue calculation
+    let card_ok = to_workflow_inbox_card(compiled, sub.instance, "Bob", "approver", 3000i64)
+    assert !card_ok.is_overdue && card_ok.action_count == 3u64
+    let card_late = to_workflow_inbox_card(compiled, sub.instance, "Bob", "approver", 7000i64)
+    assert card_late.is_overdue && card_late.action_count == 0u64
+
+    // Held state reflects in Stepper and ApprovalPanel
+    let .Ok(held) = try bloodflows.core.set_workflow_hold(compiled, mut store, bloodflows.core.HoldRequest { instance_id: "ui-1", project_id: "proj-ui", actor_id: "fin", actor_role: "finance", idempotency_key: "h1", expected_rev: 2i64, hold: true, reason: .Some("dispute"), now_ms: 3500i64 }) else { assert false; return }
+    let panel_held = to_approval_panel_model(compiled, held, "Bob", "approver", 3600i64)
+    assert panel_held.is_held && !panel_held.can_approve && panel_held.can_reject
+    let evs_held = store.list_events(bloodflows.core.ListEventsQuery { project_id: "proj-ui", instance_id: "ui-1" })
+    let stepper_held = to_stepper_model(compiled, held, evs_held.view_of())
+    assert stepper_held.is_held && !stepper_held.is_terminal
+    assert stepper_held.steps[0u64].status == .Completed
+    assert stepper_held.steps[1u64].status == .Held
+    assert stepper_held.steps[2u64].status == .Upcoming
+
+    // Reject while held -> TerminalEnded + ApprovalStatus.Rejected + Timeline
+    let .Ok(rej) = try bloodflows.core.transition_workflow(compiled, mut store, bloodflows.core.TransitionRequest { instance_id: "ui-1", project_id: "proj-ui", action: "reject", actor_id: "Bob", actor_role: "approver", idempotency_key: "r1", expected_rev: 3i64, expected_version: .Some(2i64), now_ms: 4000i64 }) else { assert false; return }
+    let panel_rej = to_approval_panel_model(compiled, rej.instance, "Bob", "approver", 4100i64)
+    assert panel_rej.status == .Rejected
+    let evs_final = store.list_events(bloodflows.core.ListEventsQuery { project_id: "proj-ui", instance_id: "ui-1" })
+    let stepper_rej = to_stepper_model(compiled, rej.instance, evs_final.view_of())
+    assert stepper_rej.is_terminal && stepper_rej.steps[3u64].status == .TerminalEnded
+    let tl = to_timeline_model(rej.instance, evs_final.view_of())
+    assert tl.total_events == 4u64 && tl.entries[1u64].note == .Some("ready")
+}
+
+test "8-class chaos suite, 200-step property fuzz, and 20-way concurrency race on memory and real SQLite WAL" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bf-chaos-wal")?
+        let root = dir.path()
+        defer std.test.TempDir.close_quiet(move dir)
+
+        let spec = test_money_approval_spec()
+        let direct_money = test_direct_money_start_spec()
+
+        // 8-class chaos on Memory
+        let mem_rep = verify_workflow_spec_memory(spec)
+        assert mem_rep.ok && mem_rep.formal_ok && mem_rep.classes.len() == 8u64
+        let mem_direct = verify_workflow_spec_memory(direct_money)
+        assert mem_direct.ok && mem_direct.formal_ok
+
+        // 8-class chaos on SQLite (in-memory AND real WAL file DBs)
+        let sql_mem_rep = verify_workflow_spec_sqlite(spec)
+        assert sql_mem_rep.ok && sql_mem_rep.formal_ok && sql_mem_rep.classes.len() == 8u64
+        let sql_wal_rep = verify_workflow_spec_sqlite_wal(direct_money, root)
+        assert sql_wal_rep.ok && sql_wal_rep.formal_ok && sql_wal_rep.classes.len() == 8u64
+
+        // Property fuzzing: 200 steps, 0 invariant violations
+        let fuzz = run_workflow_property_fuzz(spec, 42u64, 200u64)
+        assert fuzz.ok && fuzz.invariant_violations.is_empty() && fuzz.steps_attempted == 200u64
+
+        // 20-way concurrency race on Memory AND real SQLite WAL
+        let race_mem = run_workflow_concurrency_race_memory(spec, 20u64)
+        assert race_mem.ok && race_mem.succeeded == 1u64 && race_mem.conflict_rejected == 19u64 && race_mem.final_rev == 2i64
+
+        let race_sql = run_workflow_concurrency_race_sqlite(direct_money, 20u64)
+        assert race_sql.ok && race_sql.succeeded == 1u64 && race_sql.conflict_rejected == 19u64 && race_sql.final_rev == 2i64
+
+        let race_wal = run_workflow_concurrency_race_sqlite_wal(spec, std.path.join(root, "race.db"), 20u64)
+        assert race_wal.ok && race_wal.succeeded == 1u64 && race_wal.conflict_rejected == 19u64 && race_wal.final_rev == 2i64
+    }
+}

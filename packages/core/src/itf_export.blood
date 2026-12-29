@@ -1,0 +1,179 @@
+namespace bloodflows.core
+
+@derive(Eq, Show)
+pub struct CustomInvariantSpec {
+    pub id: str,
+    pub description: str = "",
+    pub state: str,
+    pub required_prior_actions: Vec<str> = [],
+    pub forbidden_prior_actions: Vec<str> = [],
+    pub held: Option<bool> = .None,
+    pub max_revisions: Option<u64> = .None,
+    pub max_retries: Option<u64> = .None,
+    pub metadata_guard: Option<GuardExpr> = .None,
+}
+
+@derive(Eq, Show)
+pub struct TraceStep {
+    pub step: u64,
+    pub state: str,
+    pub action: str,
+    pub by_clock: bool,
+    pub held: bool,
+    pub revisions: u64,
+    pub retries: u64,
+}
+
+priv fn action_bits(spec: WorkflowSpec) -> Map<str, u64> {
+    let bits: Map<str, u64> = Map.new()
+    for inv in spec.custom_invariants {
+        for action in inv.required_prior_actions {
+            if !bits.contains(action) && bits.len() < 33u64 { bits.insert(action.clone(), 1u64 << bits.len()) }
+        }
+        for action in inv.forbidden_prior_actions {
+            if !bits.contains(action) && bits.len() < 33u64 { bits.insert(action.clone(), 1u64 << bits.len()) }
+        }
+    }
+    bits
+}
+
+priv fn validate_invariants(spec: WorkflowSpec, mut issues: Vec<PolicyValidationIssue>) {
+    if spec.custom_invariants.is_empty() { return }
+    let ids: Set<str> = Set.new()
+    let actions: Set<str> = Set.new()
+    for tr in spec.transitions { actions.insert(tr.action.clone()) }
+    let bits = action_bits(spec)
+    if bits.len() > 32u64 || spec.states.len() > 262144u64 {
+        policy_shape_issue(mut issues, "history_limit", "Track at most 32 distinct actions across all invariants.")
+    }
+    for a in bits.keys_view() {
+        if !actions.contains(a) { policy_shape_issue(mut issues, "unknown_action", "Unknown tracked action $a") }
+    }
+    for inv in spec.custom_invariants {
+        if ids.contains(inv.id) || !is_valid_meta_key(inv.id) || !spec.states.contains(inv.state) {
+            policy_shape_issue(mut issues, "invalid_invariant", "Invalid invariant ID or state: ${inv.id}")
+        }
+        ids.insert(inv.id.clone())
+        if inv.metadata_guard is .Some(g) && (!valid_guard(g) || spec.formal_metadata.is_none()) {
+            policy_shape_issue(mut issues, "invalid_fixture", "Metadata invariants require a valid guard and a concrete metadata fixture.")
+        }
+        if (inv.max_revisions ?? 0u64) > 62u64 || (inv.max_retries ?? 0u64) > 62u64 {
+            policy_shape_issue(mut issues, "counter_limit", "Invariant counter thresholds must be at most 62.")
+        }
+    }
+}
+
+priv fn action_history_mask(actions: [str], bits: Map<str, u64>) -> u64 {
+    let mask = 0u64
+    for action in actions { mask = mask | (bits.lookup(action) ?? 0u64) }
+    mask
+}
+
+priv fn invariant_holds(inv: CustomInvariantSpec, spec: WorkflowSpec, node: ConfigNode, required: u64, forbidden: u64) -> bool {
+    if inv.held is .Some(held) && held != node.held { return false }
+    if inv.max_revisions is .Some(max) && node.revisions_used > max { return false }
+    if inv.max_retries is .Some(max) && node.retries_used > max { return false }
+    if (node.history & required) != required || (node.history & forbidden) != 0u64 { return false }
+    if inv.metadata_guard is .Some(g) {
+        let .Some(meta) = spec.formal_metadata else { return false }
+        return guard_match(g, meta) ?? false
+    }
+    true
+}
+
+priv fn trace_to(spec: WorkflowSpec, ex: ExplorationState, end: u64) -> Vec<TraceStep> {
+    let route: Vec<u64> = []
+    let cur = end.to_i64()
+    while cur >= 0i64 {
+        route.push(cur.to_u64())
+        cur = ex.parent_dense[cur.to_u64()]
+    }
+    route.reverse()
+    let steps: Vec<TraceStep> = []
+    for idx in route {
+        let node = ex.queue[idx]
+        let edge = ex.parent_edge[idx]
+        let action = if edge == PARENT_INIT { "__create__" } else if edge < 0i64 {
+            format_parent_label(spec, edge)
+        } else { spec.transitions[edge.to_u64()].action.clone() }
+        steps.push(TraceStep {
+            step: steps.len(), state: spec.states[node.state_idx].clone(), action,
+            by_clock: edge >= 0i64 && spec.transitions[edge.to_u64()].by_clock,
+            held: node.held, revisions: node.revisions_used, retries: node.retries_used,
+        })
+    }
+    steps
+}
+
+priv fn check_invariants(spec: WorkflowSpec, ex: ExplorationState, graph: DenseGraph) -> Vec<FormalTheoremResult> {
+    let results: Vec<FormalTheoremResult> = []
+    for inv in spec.custom_invariants {
+        let required = action_history_mask(inv.required_prior_actions.view_of(), ex.bits)
+        let forbidden = action_history_mask(inv.forbidden_prior_actions.view_of(), ex.bits)
+        let target = graph.state_to_idx.lookup(inv.state) ?? spec.states.len()
+        let ce: Option<FormalCounterexample> = .None
+        for i in 0u64..ex.queue.len() {
+            let node = ex.queue[i]
+            if node.state_idx != target || invariant_holds(inv, spec, node, required, forbidden) { continue }
+            ce = .Some(FormalCounterexample {
+                theorem: .CustomInvariant, summary: inv.description.clone(),
+                trace: rebuild_trace_dense(spec, i, ex.parent_dense.view_of(), ex.parent_edge.view_of()),
+                steps: trace_to(spec, ex, i),
+            })
+            break
+        }
+        results.push(FormalTheoremResult {
+            theorem: .CustomInvariant, detail: inv.id.clone(),
+            passed: ce.is_none() && !ex.truncated, counterexample: move ce,
+        })
+    }
+    results
+}
+
+pub fn export_itf_trace(workflow_id: str, steps: [TraceStep]) -> str {
+    let out = "{\"#meta\":{\"workflow_id\":"
+    push_json_str(mut out, workflow_id)
+    out.push("},\"vars\":[\"step\",\"state\",\"action\",\"by_clock\",\"held\",\"revisions\",\"retries\"],\"states\":[")
+    for i in 0u64..steps.len {
+        let s = steps[i]
+        if i > 0u64 { out.push(",") }
+        out.push("{\"step\":${s.step},\"state\":")
+        push_json_str(mut out, s.state)
+        out.push(",\"action\":")
+        push_json_str(mut out, s.action)
+        out.push(",\"by_clock\":${s.by_clock},\"held\":${s.held},\"revisions\":${s.revisions},\"retries\":${s.retries}}")
+    }
+    out.push("]}")
+    out
+}
+
+pub fn generate_mbt_paths(compiled: CompiledWorkflow) -> Vec<Vec<TraceStep>> fails { WorkflowError } {
+    let spec = compiled.spec
+    let graph = build_dense_graph(spec, compiled)
+    let ex = explore_state_space(spec, graph, 25000u64)
+    if ex.truncated { fail wf_error(.InvalidSpec, 422u16, "Path exploration limit reached", "Coverage is incomplete.", "Reduce the model.") }
+    let paths: Vec<Vec<TraceStep>> = []
+    let seen_states: Set<u64> = Set.new()
+    let seen_edges: Set<u64> = Set.new()
+    for i in 0u64..ex.queue.len() {
+        let cur = ex.queue[i]
+        if !seen_states.contains(cur.state_idx) {
+            seen_states.insert(cur.state_idx)
+            paths.push(trace_to(spec, ex, i))
+        }
+        for idx in graph.edges_by_state[cur.state_idx] {
+            let tr = spec.transitions[idx]
+            if seen_edges.contains(idx) || is_edge_blocked(spec, cur, tr, ex.can_hold) { continue }
+            seen_edges.insert(idx)
+            let path = trace_to(spec, ex, i)
+            path.push(TraceStep {
+                step: path.len(), state: tr.to.clone(), action: tr.action.clone(),
+                by_clock: tr.by_clock, held: cur.held,
+                revisions: cur.revisions_used + (if tr.counts_as_revision { 1u64 } else { 0u64 }),
+                retries: cur.retries_used + (if tr.counts_as_retry { 1u64 } else { 0u64 }),
+            })
+            paths.push(move path)
+        }
+    }
+    paths
+}

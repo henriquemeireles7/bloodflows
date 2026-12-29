@@ -1,0 +1,437 @@
+namespace bloodflows.core
+
+pub const MAX_TIMEOUT_MS: i64 = 31_536_000_000i64
+pub const MAX_NOTE_LENGTH: u64 = 2000u64
+pub const MAX_PAYLOAD_BYTES: u64 = 16384u64
+pub const MAX_CLOCK_HOPS: u64 = 16u64
+pub const MAX_IDEMPOTENCY_KEY_LENGTH: u64 = 160u64
+pub const MAX_ACTOR_ID_LENGTH: u64 = 160u64
+pub const MAX_INSTANCE_ID_LENGTH: u64 = 160u64
+
+pub fn package_name() -> str {
+    "bloodflows.core"
+}
+
+pub fn version() -> str {
+    "0.1.0"
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum WorkflowCategory {
+    MoneyCommerce,
+    DecisionsDelivery,
+    PeopleTrust,
+    ContentAsync,
+    GrowthRetention,
+}
+
+pub fn category_key(c: WorkflowCategory) -> str {
+    match c {
+        .MoneyCommerce => "money_commerce",
+        .DecisionsDelivery => "decisions_delivery",
+        .PeopleTrust => "people_trust",
+        .ContentAsync => "content_async",
+        .GrowthRetention => "growth_retention",
+    }
+}
+
+pub fn category_label(c: WorkflowCategory) -> str {
+    match c {
+        .MoneyCommerce => "Money & Commerce",
+        .DecisionsDelivery => "Decisions & Delivery",
+        .PeopleTrust => "People & Trust",
+        .ContentAsync => "Content & Async",
+        .GrowthRetention => "Growth & Retention",
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum WorkflowMaturity {
+    Proven,
+    Blueprint,
+}
+
+pub fn maturity_key(m: WorkflowMaturity) -> str {
+    match m {
+        .Proven => "proven",
+        .Blueprint => "blueprint",
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum WorkflowRiskFamily {
+    Money,
+    Async,
+    Public,
+    Realtime,
+    Standard,
+}
+
+pub fn risk_family_key(r: WorkflowRiskFamily) -> str {
+    match r {
+        .Money => "money",
+        .Async => "async",
+        .Public => "public",
+        .Realtime => "realtime",
+        .Standard => "standard",
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum TimeoutBehavior {
+    None,
+    AutoApprove,
+    Expire,
+    Pause,
+    Escalate,
+    Cancel,
+    Release,
+}
+
+pub fn timeout_behavior_key(t: TimeoutBehavior) -> str {
+    match t {
+        .None => "none",
+        .AutoApprove => "auto_approve",
+        .Expire => "expire",
+        .Pause => "pause",
+        .Escalate => "escalate",
+        .Cancel => "cancel",
+        .Release => "release",
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum OutboxChannel {
+    Email,
+    Webhook,
+    Notification,
+    Ledger,
+    Job,
+    Internal,
+}
+
+pub fn outbox_channel_key(c: OutboxChannel) -> str {
+    match c {
+        .Email => "email",
+        .Webhook => "webhook",
+        .Notification => "notification",
+        .Ledger => "ledger",
+        .Job => "job",
+        .Internal => "internal",
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum OutboxStatus {
+    Pending,
+    Delivered,
+    DeadLetter,
+}
+
+pub fn outbox_status_key(s: OutboxStatus) -> str {
+    match s {
+        .Pending => "pending",
+        .Delivered => "delivered",
+        .DeadLetter => "dead_letter",
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum WorkflowErrorCode {
+    InvalidSpec,
+    PolicyContradiction,
+    InvalidInput,
+    PiiOrSecretDetected,
+    NotFound,
+    AlreadyExists,
+    StaleRevision,
+    StaleVersion,
+    TransitionNotAllowed,
+    RoleForbidden,
+    SeparationOfDuties,
+    PaymentHeld,
+    MoneyGateBlocked,
+    GuardFailed,
+    TestLiveMismatch,
+    RateLimited,
+    ClockHopLimit,
+    ClockRegression,
+    IdempotencyConflict,
+    StorageError,
+}
+
+pub fn error_code_key(c: WorkflowErrorCode) -> str {
+    match c {
+        .InvalidSpec => "invalid_spec",
+        .PolicyContradiction => "policy_contradiction",
+        .InvalidInput => "invalid_input",
+        .PiiOrSecretDetected => "pii_or_secret_detected",
+        .NotFound => "not_found",
+        .AlreadyExists => "already_exists",
+        .StaleRevision => "stale_revision",
+        .StaleVersion => "stale_version",
+        .TransitionNotAllowed => "transition_not_allowed",
+        .RoleForbidden => "role_forbidden",
+        .SeparationOfDuties => "separation_of_duties",
+        .PaymentHeld => "payment_held",
+        .MoneyGateBlocked => "money_gate_blocked",
+        .GuardFailed => "guard_failed",
+        .TestLiveMismatch => "test_live_mismatch",
+        .RateLimited => "rate_limited",
+        .ClockHopLimit => "clock_hop_limit",
+        .ClockRegression => "clock_regression",
+        .IdempotencyConflict => "idempotency_conflict",
+        .StorageError => "storage_error",
+    }
+}
+
+@derive(Eq, Show)
+pub struct WorkflowError {
+    pub code: WorkflowErrorCode,
+    pub status: u16,
+    pub violation: str,
+    pub why: str,
+    pub fix: str,
+}
+
+pub fn wf_error(
+    code: WorkflowErrorCode,
+    status: u16,
+    violation: str,
+    why: str,
+    fix: str,
+) -> WorkflowError {
+    WorkflowError {
+        code,
+        status,
+        violation: violation.clone(),
+        why: why.clone(),
+        fix: fix.clone(),
+    }
+}
+
+@derive(Eq, Show)
+pub struct WorkflowPolicy {
+    pub requires_explicit_approval: bool = false,
+    pub on_timeout: TimeoutBehavior = .None,
+    pub allow_self_approval: bool = true,
+    pub require_second_person_appeal: bool = false,
+    pub freeze_on_payment_hold: bool = false,
+    pub money_gated: bool = false,
+    pub max_revisions: Option<i64> = .None,
+    pub max_retries: Option<i64> = .None,
+    pub require_version_match: bool = false,
+    pub allow_cycles: bool = false,
+    pub require_single_use_token: bool = false,
+}
+
+@derive(Eq, Show)
+pub struct WorkflowOutboxSpec {
+    pub topic: str,
+    pub channel: OutboxChannel,
+    pub live_money_or_comms: bool = false,
+}
+
+@derive(Eq, Show)
+pub struct WorkflowInterruptSpec {
+    pub ceiling_key: str = "",
+    pub cost_key: str = "",
+}
+
+@derive(Eq, Show)
+pub struct WorkflowTransitionSpec {
+    pub interrupt: Option<WorkflowInterruptSpec> = .None,
+    pub editable_metadata_keys: Vec<str> = [],
+    pub from: str,
+    pub action: str,
+    pub to: str,
+    pub guard: Option<GuardExpr> = .None,
+    pub allowed_roles: Vec<str>,
+    pub by_clock: bool = false,
+    pub forbid_same_actor_as: Vec<str> = [],
+    pub bumps_version: bool = false,
+    pub counts_as_revision: bool = false,
+    pub counts_as_retry: bool = false,
+    pub allowed_while_held: bool = false,
+    pub requires_money_approval: bool = false,
+    pub outbox: Vec<WorkflowOutboxSpec> = [],
+    pub label: str = "",
+}
+
+@derive(Eq, Show)
+pub struct WorkflowDeadlineSpec {
+    pub state: str,
+    pub after_ms: i64,
+    pub action: str,
+}
+
+@derive(Eq, Show)
+pub struct WorkflowSpec {
+    pub spec_version: u32 = 1u32,
+    pub num: u64,
+    pub id: str,
+    pub name: str,
+    pub category: WorkflowCategory,
+    pub maturity: WorkflowMaturity,
+    pub risk_family: WorkflowRiskFamily,
+    pub summary: str,
+    pub custom_invariants: Vec<CustomInvariantSpec> = [],
+    pub formal_metadata: Option<Map<str, str>> = .None,
+    pub reminders: Vec<WorkflowReminderSpec> = [],
+    pub state_parents: Map<str, str> = Map.new(),
+    pub states: Vec<str>,
+    pub initial_state: str,
+    pub terminal_states: Vec<str>,
+    pub approval_terminal_states: Vec<str> = [],
+    pub roles: Vec<str>,
+    pub transitions: Vec<WorkflowTransitionSpec>,
+    pub deadlines: Vec<WorkflowDeadlineSpec> = [],
+    pub policy: WorkflowPolicy = WorkflowPolicy {},
+}
+
+pub struct WorkflowInstance {
+    pub reminder_offset_ms: i64 = 0i64,
+    pub spec_version: u32 = 1u32,
+    pub terminal: bool = false,
+    pub money_gated: bool = false,
+    pub forked_from_id: Option<str> = .None,
+    pub forked_from_seq: Option<i64> = .None,
+    pub id: str,
+    pub project_id: str,
+    pub workflow_id: str,
+    pub state: str,
+    pub rev: i64,
+    pub version: i64,
+    pub revisions_used: i64,
+    pub retries_used: i64,
+    pub due_at: Option<i64>,
+    pub held_at: Option<i64>,
+    pub hold_reason: Option<str>,
+    pub is_test_mode: bool,
+    pub actors_by_action: Map<str, str>,
+    pub metadata: Map<str, str>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+@derive(Eq, Show)
+pub struct WorkflowEvent {
+    pub spec_version: u32 = 1u32,
+    pub replay_json: Option<str> = .None,
+    pub patch_diff_json: Option<str> = .None,
+    pub seq: i64,
+    pub instance_id: str,
+    pub project_id: str,
+    pub workflow_id: str,
+    pub from_state: Option<str>,
+    pub to_state: str,
+    pub action: str,
+    pub actor_id: str,
+    pub actor_role: str,
+    pub rev: i64,
+    pub version: i64,
+    pub idempotency_key: str,
+    pub note: Option<str>,
+    pub by_clock: bool,
+    pub at: i64,
+}
+
+@derive(Eq, Show)
+pub struct WorkflowOutboxItem {
+    pub id: str,
+    pub project_id: str,
+    pub instance_id: str,
+    pub workflow_id: str,
+    pub topic: str,
+    pub channel: OutboxChannel,
+    pub is_test_mode: bool,
+    pub payload_json: str,
+    pub status: OutboxStatus,
+    pub attempts: i64,
+    pub max_attempts: i64,
+    pub next_attempt_at: i64,
+    pub last_error: Option<str>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+@derive(Eq, Show)
+pub struct StoredIdempotency {
+    pub instance_id: str,
+    pub rev: i64,
+    pub event_seq: i64,
+    pub outbox_ids: Vec<str>,
+    pub request_hash: str,
+}
+
+pub struct CreateInstanceRequest {
+    pub id: str,
+    pub project_id: str,
+    pub actor_id: str,
+    pub actor_role: str,
+    pub idempotency_key: str,
+    pub now_ms: i64,
+    pub is_test_mode: bool = false,
+    pub note: Option<str> = .None,
+    pub metadata: Map<str, str> = Map.new(),
+}
+
+pub struct TransitionRequest {
+    pub instance_id: str,
+    pub project_id: str,
+    pub action: str,
+    pub actor_id: str,
+    pub actor_role: str,
+    pub idempotency_key: str,
+    pub expected_rev: i64,
+    pub expected_version: Option<i64> = .None,
+    pub now_ms: i64,
+    pub money_approved: bool = false,
+    pub note: Option<str> = .None,
+    pub metadata_patch: Map<str, str> = Map.new(),
+}
+
+@derive(Eq, Show)
+pub struct HoldRequest {
+    pub instance_id: str,
+    pub project_id: str,
+    pub actor_id: str,
+    pub actor_role: str,
+    pub idempotency_key: str,
+    pub expected_rev: i64,
+    pub hold: bool,
+    pub reason: Option<str> = .None,
+    pub now_ms: i64,
+}
+
+pub struct TransitionResult {
+    pub instance: WorkflowInstance,
+    pub event: WorkflowEvent,
+    pub outbox_enqueued: Vec<WorkflowOutboxItem>,
+    pub settled_count: u64,
+    pub replayed: bool,
+}
+
+@derive(Eq, Show)
+pub struct AvailableAction {
+    pub action: str,
+    pub label: str,
+    pub to_state: str,
+    pub requires_version_match: bool,
+    pub requires_money_approval: bool,
+}
+
+@derive(Eq, Show)
+pub struct OutboxDeliveryOutcome {
+    pub delivered: u64,
+    pub retried: u64,
+    pub dead_lettered: u64,
+}
+
+@derive(Eq, Show)
+pub struct PolicyValidationIssue {
+    pub code: str,
+    pub violation: str,
+    pub why: str,
+    pub fix: str,
+}

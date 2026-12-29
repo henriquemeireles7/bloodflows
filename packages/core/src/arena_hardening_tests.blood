@@ -1,0 +1,530 @@
+namespace bloodflows.core
+
+// ---------------------------------------------------------------------------
+// Ten-Rounds Security & Bug-Back Regression Tests for Fixed-Arena Engine
+// ---------------------------------------------------------------------------
+
+priv fn hb(s: str) -> Vec<u8> {
+    std.bytes.of_str(s)
+}
+
+priv fn repeat_char(ch: str, n: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let byte = ch.byte(0u64)
+    for _ in 0u64..n {
+        out.push(byte)
+    }
+    out
+}
+
+priv fn recompute_bfc1_checksum(mut pack: Vec<u8>) {
+    let total = pack.len()
+    let sum = fnv1a_32(pack.view_of(), 16u64, total)
+    pack[12u64] = (sum & 0xFFu32).to_u8()
+    pack[13u64] = ((sum >> 8u32) & 0xFFu32).to_u8()
+    pack[14u64] = ((sum >> 16u32) & 0xFFu32).to_u8()
+    pack[15u64] = ((sum >> 24u32) & 0xFFu32).to_u8()
+}
+
+priv fn cyclic_pingpong_spec() -> WorkflowSpec {
+    WorkflowSpec {
+        num: 90u64,
+        id: "pingpong",
+        name: "Ping Pong",
+        category: .ContentAsync,
+        maturity: .Blueprint,
+        risk_family: .Standard,
+        summary: "Cyclic hold-enabled workflow for arena capacity tests.",
+        states: ["s0", "s1", "done"],
+        initial_state: "s0",
+        terminal_states: ["done"],
+        approval_terminal_states: [],
+        roles: ["worker", "finance", "system"],
+        transitions: [
+            WorkflowTransitionSpec { from: "s0", action: "ping", to: "s1", allowed_roles: ["worker"] },
+            WorkflowTransitionSpec { from: "s1", action: "pong", to: "s0", allowed_roles: ["worker"] },
+            WorkflowTransitionSpec { from: "s0", action: "finish", to: "done", allowed_roles: ["worker"] },
+            WorkflowTransitionSpec { from: "s1", action: "finish", to: "done", allowed_roles: ["worker"] },
+        ],
+        deadlines: [],
+        policy: WorkflowPolicy { allow_cycles: true, freeze_on_payment_hold: true },
+    }
+}
+
+priv fn clock_outbox_spec() -> WorkflowSpec {
+    WorkflowSpec {
+        num: 91u64,
+        id: "clock_ob",
+        name: "Clock Outbox",
+        category: .MoneyCommerce,
+        maturity: .Blueprint,
+        risk_family: .Async,
+        summary: "Workflow with outbox on both clock deadline and user transition.",
+        states: ["open", "escalated", "closed"],
+        initial_state: "open",
+        terminal_states: ["closed"],
+        approval_terminal_states: [],
+        roles: ["worker", "finance", "system"],
+        transitions: [
+            WorkflowTransitionSpec {
+                from: "open",
+                action: "escalate",
+                to: "escalated",
+                allowed_roles: ["system"],
+                by_clock: true,
+                outbox: [WorkflowOutboxSpec { topic: "clock.escalated", channel: .Webhook }],
+            },
+            WorkflowTransitionSpec {
+                from: "escalated",
+                action: "close",
+                to: "closed",
+                allowed_roles: ["worker"],
+                outbox: [WorkflowOutboxSpec { topic: "user.closed", channel: .Email }],
+            },
+            WorkflowTransitionSpec {
+                from: "open",
+                action: "close",
+                to: "closed",
+                allowed_roles: ["worker"],
+                outbox: [WorkflowOutboxSpec { topic: "user.closed", channel: .Email }],
+            },
+        ],
+        deadlines: [WorkflowDeadlineSpec { state: "open", after_ms: 1000i64, action: "escalate" }],
+        policy: WorkflowPolicy { freeze_on_payment_hold: true },
+    }
+}
+
+// P0-1: Idempotency capacity exhaustion fails closed without overwriting slot 0; replays still pass
+test "hardening P0-1: idempotency table fails closed at 64 without overwriting slot 0" {
+    let specs: Vec<WorkflowSpec> = [cyclic_pingpong_spec()]
+    let pack = encode_catalog_pack(specs.view_of(), [false])
+    let cat = pack.view_of()
+    let arena = std.bytes.Bytes.zeroed(ARENA_SIZE)
+
+    assert arena_init(cat, mut arena.slice_mut(0u64, ARENA_SIZE), 0u32, hb("proj-p0"), hb("i-1"), hb("u1"), 0u32, hb("k-init"), 100u64, 1u32, hb("")) == ERR_OK
+    for i in 1u32..64u32 {
+        let act = if (i % 2u32) == 1u32 { 0u32 } else { 1u32 }
+        let key = hb("k-step-$i")
+        let rc = arena_step(cat, mut arena.slice_mut(0u64, ARENA_SIZE), hb("proj-p0"), hb("i-1"), act, hb("u1"), 0u32, key.view_of(), i, 0u32, 100u64 + i.to_u64(), 0u32, hb(""))
+        assert rc == ERR_OK
+    }
+    assert rd32(arena.view_range(0u64, ARENA_SIZE), HDR_IDEM_COUNT) == 64u32
+    assert rd32(arena.view_range(0u64, ARENA_SIZE), HDR_REV) == 64u32
+
+    // 65th distinct key in arena_step MUST fail closed with ERR_STORAGE_ERROR
+    assert arena_step(cat, mut arena.slice_mut(0u64, ARENA_SIZE), hb("proj-p0"), hb("i-1"), 1u32, hb("u1"), 0u32, hb("k-overflow"), 64u32, 0u32, 200u64, 0u32, hb("")) == ERR_STORAGE_ERROR
+    assert rd32(arena.view_range(0u64, ARENA_SIZE), HDR_IDEM_COUNT) == 64u32
+    assert rd32(arena.view_range(0u64, ARENA_SIZE), HDR_REV) == 64u32
+
+    // 65th distinct key in arena_hold MUST also fail closed with ERR_STORAGE_ERROR
+    assert arena_hold(cat, mut arena.slice_mut(0u64, ARENA_SIZE), hb("proj-p0"), hb("i-1"), hb("fin"), hb("finance"), hb("k-hold-ovf"), 64u32, 1u32, hb("dispute"), 200u64) == ERR_STORAGE_ERROR
+    assert (rd32(arena.view_range(0u64, ARENA_SIZE), HDR_FLAGS) & FLAG_HELD) == 0u32
+
+    // Existing slot 0 ("k-init") was NEVER overwritten and replays cleanly!
+    assert arena_init(cat, mut arena.slice_mut(0u64, ARENA_SIZE), 0u32, hb("proj-p0"), hb("i-1"), hb("u1"), 0u32, hb("k-init"), 100u64, 1u32, hb("")) == ERR_OK
+    assert (rd32(arena.view_range(0u64, ARENA_SIZE), HDR_FLAGS) & FLAG_LAST_REPLAYED) != 0u32
+    // Existing step key ("k-step-1") replays cleanly even at capacity 64!
+    assert arena_step(cat, mut arena.slice_mut(0u64, ARENA_SIZE), hb("proj-p0"), hb("i-1"), 0u32, hb("u1"), 0u32, hb("k-step-1"), 1u32, 0u32, 101u64, 0u32, hb("")) == ERR_OK
+    assert (rd32(arena.view_range(0u64, ARENA_SIZE), HDR_FLAGS) & FLAG_LAST_REPLAYED) != 0u32
+}
+
+// P0-2: Atomic capacity pre-check for events (128) & outbox (64) before clock hops or user mutation
+test "hardening P0-2: atomic event and outbox capacity pre-checks prevent partial clock hops" {
+    let specs: Vec<WorkflowSpec> = [clock_outbox_spec()]
+    let pack = encode_catalog_pack(specs.view_of(), [false])
+    let cat = pack.view_of()
+    let arena = std.bytes.Bytes.zeroed(ARENA_SIZE)
+
+    assert arena_init(cat, mut arena.slice_mut(0u64, ARENA_SIZE), 0u32, hb("proj-cap"), hb("c-1"), hb("u1"), 0u32, hb("k0"), 100u64, 1u32, hb("")) == ERR_OK
+
+    // Set HDR_EVENT_COUNT = 127; step at t=2000 needs 1 clock hop + 1 user event = 2 > 1 remaining
+    wr32(mut arena.slice_mut(0u64, ARENA_SIZE), HDR_EVENT_COUNT, 127u32)
+    assert arena_step(cat, mut arena.slice_mut(0u64, ARENA_SIZE), hb("proj-cap"), hb("c-1"), 1u32, hb("u1"), 0u32, hb("k-ev"), 2u32, 0u32, 2000u64, 0u32, hb("")) == ERR_STORAGE_ERROR
+    assert rd32(arena.view_range(0u64, ARENA_SIZE), HDR_STATE_IDX) == 0u32
+    assert rd32(arena.view_range(0u64, ARENA_SIZE), HDR_REV) == 1u32
+    assert rd32(arena.view_range(0u64, ARENA_SIZE), HDR_EVENT_COUNT) == 127u32
+    assert rd32(arena.view_range(0u64, ARENA_SIZE), HDR_OUTBOX_COUNT) == 0u32
+
+    // Same for arena_hold with overdue clock hop needing 2 events when only 1 slot left
+    assert arena_hold(cat, mut arena.slice_mut(0u64, ARENA_SIZE), hb("proj-cap"), hb("c-1"), hb("fin"), hb("finance"), hb("k-hev"), 2u32, 1u32, hb("hold"), 2000u64) == ERR_STORAGE_ERROR
+    assert rd32(arena.view_range(0u64, ARENA_SIZE), HDR_STATE_IDX) == 0u32
+    assert rd32(arena.view_range(0u64, ARENA_SIZE), HDR_REV) == 1u32
+
+    // Set HDR_EVENT_COUNT = 128; arena_settle at t=2000 needs 1 event -> fails atomically
+    wr32(mut arena.slice_mut(0u64, ARENA_SIZE), HDR_EVENT_COUNT, 128u32)
+    assert arena_settle(cat, mut arena.slice_mut(0u64, ARENA_SIZE), 2000u64) == ERR_STORAGE_ERROR
+    assert rd32(arena.view_range(0u64, ARENA_SIZE), HDR_STATE_IDX) == 0u32
+    assert rd32(arena.view_range(0u64, ARENA_SIZE), HDR_REV) == 1u32
+
+    // Restore event count, set HDR_OUTBOX_COUNT = 63; step at t=2000 needs 2 outboxes (clock + user) > 1 left
+    wr32(mut arena.slice_mut(0u64, ARENA_SIZE), HDR_EVENT_COUNT, 1u32)
+    wr32(mut arena.slice_mut(0u64, ARENA_SIZE), HDR_OUTBOX_COUNT, 63u32)
+    assert arena_step(cat, mut arena.slice_mut(0u64, ARENA_SIZE), hb("proj-cap"), hb("c-1"), 1u32, hb("u1"), 0u32, hb("k-ob"), 2u32, 0u32, 2000u64, 0u32, hb("")) == ERR_STORAGE_ERROR
+    assert rd32(arena.view_range(0u64, ARENA_SIZE), HDR_STATE_IDX) == 0u32
+    assert rd32(arena.view_range(0u64, ARENA_SIZE), HDR_REV) == 1u32
+    assert rd32(arena.view_range(0u64, ARENA_SIZE), HDR_OUTBOX_COUNT) == 63u32
+
+    // HDR_OUTBOX_COUNT = 64; arena_settle with outbox hop fails atomically
+    wr32(mut arena.slice_mut(0u64, ARENA_SIZE), HDR_OUTBOX_COUNT, 64u32)
+    assert arena_settle(cat, mut arena.slice_mut(0u64, ARENA_SIZE), 2000u64) == ERR_STORAGE_ERROR
+    assert rd32(arena.view_range(0u64, ARENA_SIZE), HDR_STATE_IDX) == 0u32
+    assert rd32(arena.view_range(0u64, ARENA_SIZE), HDR_REV) == 1u32
+}
+
+// P0-3: Caller-owned arena bounds, outbox guards, corrupted state_idx, u32 overflow, clamped reads
+test "hardening P0-3: caller-owned arena corruption, outbox guards, and checked overflow" {
+    let specs: Vec<WorkflowSpec> = [sample_approval_spec()]
+    let pack = encode_catalog_pack(specs.view_of(), [false])
+    let cat = pack.view_of()
+    let arena = std.bytes.Bytes.zeroed(ARENA_SIZE)
+
+    assert arena_init(cat, mut arena.slice_mut(0u64, ARENA_SIZE), 0u32, hb("proj-b"), hb("b-1"), hb("Alice"), 0u32, hb("k0"), 500u64, 1u32, hb("")) == ERR_OK
+    assert arena_step(cat, mut arena.slice_mut(0u64, ARENA_SIZE), hb("proj-b"), hb("b-1"), 0u32, hb("Alice"), 0u32, hb("k1"), 1u32, 1u32, 600u64, 0u32, hb("")) == ERR_OK
+
+    // Outbox bounds: corrupted HDR_OUTBOX_COUNT=200 must STILL reject idx >= OUTBOX_CAP (64)
+    wr32(mut arena.slice_mut(0u64, ARENA_SIZE), HDR_OUTBOX_COUNT, 200u32)
+    assert arena_outbox_deliver(mut arena.slice_mut(0u64, ARENA_SIZE), 64u32, 700u64, 1u32, hb("")) == ERR_NOT_FOUND
+    wr32(mut arena.slice_mut(0u64, ARENA_SIZE), HDR_OUTBOX_COUNT, 1u32)
+
+    // Outbox clock regression, PII/secret, invalid UTF-8, and attempts>=5 guard
+    assert arena_outbox_deliver(mut arena.slice_mut(0u64, ARENA_SIZE), 0u32, 599u64, 0u32, hb("err")) == ERR_CLOCK_REGRESSION
+    assert arena_outbox_deliver(mut arena.slice_mut(0u64, ARENA_SIZE), 0u32, 700u64, 0u32, hb("token=abc123")) == ERR_PII_OR_SECRET
+    let bad_utf8: Vec<u8> = [0xFFu8, 0xFEu8]
+    assert arena_outbox_deliver(mut arena.slice_mut(0u64, ARENA_SIZE), 0u32, 700u64, 0u32, bad_utf8.view_of()) == ERR_INVALID_INPUT
+    assert rd(arena.view_range(0u64, ARENA_SIZE), OUTBOX_OFF + 7u64) == 0u8
+    wr(mut arena.slice_mut(0u64, ARENA_SIZE), OUTBOX_OFF + 7u64, 5u8)
+    assert arena_outbox_deliver(mut arena.slice_mut(0u64, ARENA_SIZE), 0u32, 700u64, 0u32, hb("err")) == ERR_TRANSITION_NOT_ALLOWED
+
+    // Corrupted HDR_STATE_IDX >= sc must fail cleanly without shift traps
+    wr32(mut arena.slice_mut(0u64, ARENA_SIZE), HDR_STATE_IDX, 99u32)
+    assert arena_step(cat, mut arena.slice_mut(0u64, ARENA_SIZE), hb("proj-b"), hb("b-1"), 2u32, hb("Bob"), 1u32, hb("k2"), 2u32, 2u32, 700u64, 1u32, hb("")) == ERR_STORAGE_ERROR
+    assert arena_settle(cat, mut arena.slice_mut(0u64, ARENA_SIZE), 700u64) == ERR_STORAGE_ERROR
+    assert arena_hold(cat, mut arena.slice_mut(0u64, ARENA_SIZE), hb("proj-b"), hb("b-1"), hb("fin"), hb("finance"), hb("kh"), 2u32, 1u32, hb("h"), 700u64) == ERR_STORAGE_ERROR
+    assert arena_available_actions_mask(cat, arena.view_range(0u64, ARENA_SIZE), hb("Bob"), 1u32, 700u64) == 0u32
+    wr32(mut arena.slice_mut(0u64, ARENA_SIZE), HDR_STATE_IDX, 1u32)
+
+    // Rev & version overflow guard (>= 0xFFFF_FFF0)
+    wr32(mut arena.slice_mut(0u64, ARENA_SIZE), HDR_REV, 0xFFFF_FFF0u32)
+    assert arena_settle(cat, mut arena.slice_mut(0u64, ARENA_SIZE), 700u64) == ERR_STORAGE_ERROR
+    assert arena_step(cat, mut arena.slice_mut(0u64, ARENA_SIZE), hb("proj-b"), hb("b-1"), 2u32, hb("Bob"), 1u32, hb("k3"), 0xFFFF_FFF0u32, 2u32, 700u64, 1u32, hb("")) == ERR_STORAGE_ERROR
+    wr32(mut arena.slice_mut(0u64, ARENA_SIZE), HDR_REV, 2u32)
+    wr32(mut arena.slice_mut(0u64, ARENA_SIZE), HDR_VERSION, 0xFFFF_FFF0u32)
+    assert arena_settle(cat, mut arena.slice_mut(0u64, ARENA_SIZE), 700u64) == ERR_STORAGE_ERROR
+    wr32(mut arena.slice_mut(0u64, ARENA_SIZE), HDR_VERSION, 2u32)
+
+    // Corrupted length bytes in fixed slots must be clamped safely in snapshot & checksum
+    wr(mut arena.slice_mut(0u64, ARENA_SIZE), EVENTS_OFF + 24u64, 250u8)
+    wr(mut arena.slice_mut(0u64, ARENA_SIZE), OUTBOX_OFF + 24u64, 250u8)
+    wr(mut arena.slice_mut(0u64, ARENA_SIZE), ACTORS_OFF + ACTOR_SLOT_CREATE * ACTORS_STRIDE, 250u8)
+    let jout = std.bytes.Bytes.zeroed(16384u64)
+    let jn = arena_snapshot_json(cat, arena.view_range(0u64, ARENA_SIZE), mut jout.slice_mut(0u64, 16384u64))
+    assert jn > 0u32
+    assert arena_checksum(arena.view_range(0u64, ARENA_SIZE)) != 0u32
+}
+
+// P0-4: Formal verifier BFS overflow fails closed & malformed BFC1 never traps
+test "hardening P0-4: formal verifier fails closed on BFS overflow and malformed transitions" {
+    let states: Vec<str> = [
+        "s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7",
+        "s8", "s9", "s10", "s11", "s12", "s13", "s14", "done",
+    ]
+    let trs: Vec<WorkflowTransitionSpec> = []
+    for i in 0u64..14u64 {
+        trs.push(WorkflowTransitionSpec {
+            from: states[i].clone(),
+            action: "next",
+            to: states[i + 1u64].clone(),
+            allowed_roles: ["worker"],
+        })
+    }
+    trs.push(WorkflowTransitionSpec {
+        from: "s14",
+        action: "revise",
+        to: "s0",
+        allowed_roles: ["worker"],
+        counts_as_revision: true,
+    })
+    trs.push(WorkflowTransitionSpec {
+        from: "s14",
+        action: "finish",
+        to: "done",
+        allowed_roles: ["worker"],
+    })
+    let big_spec = WorkflowSpec {
+        num: 92u64,
+        id: "big_bfs",
+        name: "Big BFS",
+        category: .ContentAsync,
+        maturity: .Blueprint,
+        risk_family: .Standard,
+        summary: "Valid workflow exceeding 384 BFS configs.",
+        states,
+        initial_state: "s0",
+        terminal_states: ["done"],
+        approval_terminal_states: [],
+        roles: ["worker"],
+        transitions: trs,
+        deadlines: [],
+        policy: WorkflowPolicy { max_revisions: .Some(63i64), freeze_on_payment_hold: true },
+    }
+    let specs: Vec<WorkflowSpec> = [big_spec, sample_approval_spec()]
+    let pack = encode_catalog_pack(specs.view_of(), [false, false])
+    let arena = std.bytes.Bytes.zeroed(ARENA_SIZE)
+
+    // >384 configs MUST fail closed (return 0, FLAG_FORMAL_OK cleared, BFS theorem bits cleared)
+    assert arena_formal_verify(pack.view_of(), mut arena.slice_mut(0u64, ARENA_SIZE), 0u32) == 0u32
+    assert (rd32(arena.view_range(0u64, ARENA_SIZE), HDR_FLAGS) & FLAG_FORMAL_OK) == 0u32
+    let pmask = rd32(arena.view_range(0u64, ARENA_SIZE), HDR_FORMAL_PASSED_MASK)
+    assert (pmask & 190u32) == 0u32
+
+    // Malformed BFC1 transition to_s = 99 (>= sc) must bail at T0 before BFS/T3/T6/T8
+    let bad = pack.clone()
+    let rec1 = catalog_wf_off(bad.view_of(), 1u32)
+    let tr0 = rec_tr_off(bad.view_of(), rec1, 0u32)
+    bad[tr0 + 1u64] = 99u8
+    recompute_bfc1_checksum(mut bad)
+    assert arena_formal_verify(bad.view_of(), mut arena.slice_mut(0u64, ARENA_SIZE), 1u32) == 0u32
+    assert rd32(arena.view_range(0u64, ARENA_SIZE), HDR_FORMAL_PASSED_MASK) == 0u32
+    assert rd32(arena.view_range(0u64, ARENA_SIZE), HDR_FORMAL_EXPLORED_CONFIGS) == 0u32
+}
+
+// P1-3: Hostile BFC1 trailing bytes, invalid record fields, and summary JSON error propagation
+test "hardening P1-3: hostile BFC1 trailing bytes and out-of-bounds record offsets rejected" {
+    let specs: Vec<WorkflowSpec> = [sample_approval_spec(), cyclic_pingpong_spec()]
+    let pack = encode_catalog_pack(specs.view_of(), [false, false])
+    assert catalog_is_valid(pack.view_of())
+
+    // Trailing unchecksummed byte MUST be rejected
+    let with_tail = pack.clone()
+    with_tail.push(0x41u8)
+    assert !catalog_header_ok(with_tail.view_of())
+    assert !catalog_is_valid(with_tail.view_of())
+
+    // Invalid init_s >= sc MUST be rejected
+    let bad_init = pack.clone()
+    let rec0 = catalog_wf_off(bad_init.view_of(), 0u32)
+    bad_init[rec0 + 9u64] = 16u8
+    assert catalog_wf_off(bad_init.view_of(), 0u32) == 0u64
+
+    // Out-of-bounds id_off MUST be rejected and propagate 0 from arena_catalog_summary_json
+    let bad_id = pack.clone()
+    let rec1 = catalog_wf_off(bad_id.view_of(), 1u32)
+    bad_id[rec1 + 18u64] = 0xFFu8
+    bad_id[rec1 + 19u64] = 0xFFu8
+    assert catalog_wf_off(bad_id.view_of(), 1u32) == 0u64
+    let out = std.bytes.Bytes.zeroed(16384u64)
+    assert arena_catalog_summary_json(bad_id.view_of(), mut out.slice_mut(0u64, 16384u64)) == 0u32
+}
+
+// P1-4: arena_init protects existing instance across workflow switches with same identity
+test "hardening P1-4: arena_init rejects cross-workflow overwrite for existing instance identity" {
+    let specs: Vec<WorkflowSpec> = [sample_approval_spec(), cyclic_pingpong_spec()]
+    let pack = encode_catalog_pack(specs.view_of(), [false, false])
+    let cat = pack.view_of()
+    let arena = std.bytes.Bytes.zeroed(ARENA_SIZE)
+
+    assert arena_init(cat, mut arena.slice_mut(0u64, ARENA_SIZE), 0u32, hb("proj-x"), hb("same-id"), hb("Alice"), 0u32, hb("k1"), 100u64, 1u32, hb("")) == ERR_OK
+    assert rd32(arena.view_range(0u64, ARENA_SIZE), HDR_WF_IDX) == 0u32
+
+    // Same (project_id, instance_id) on different wf_idx MUST fail closed with ERR_ALREADY_EXISTS
+    assert arena_init(cat, mut arena.slice_mut(0u64, ARENA_SIZE), 1u32, hb("proj-x"), hb("same-id"), hb("Alice"), 0u32, hb("k2"), 110u64, 1u32, hb("")) == ERR_ALREADY_EXISTS
+    assert rd32(arena.view_range(0u64, ARENA_SIZE), HDR_WF_IDX) == 0u32
+    assert rd32(arena.view_range(0u64, ARENA_SIZE), HDR_REV) == 1u32
+
+    // Different instance_id cleanly re-initializes arena for wf_idx = 1
+    assert arena_init(cat, mut arena.slice_mut(0u64, ARENA_SIZE), 1u32, hb("proj-x"), hb("new-id"), hb("Alice"), 0u32, hb("k3"), 120u64, 1u32, hb("")) == ERR_OK
+    assert rd32(arena.view_range(0u64, ARENA_SIZE), HDR_WF_IDX) == 1u32
+}
+
+// P1-5: Fail-closed JSON overflow detection & strict UTF-8 note/reason validation
+test "hardening P1-5: JSON serializers fail closed on short buffers and notes enforce valid UTF-8" {
+    let specs: Vec<WorkflowSpec> = [sample_approval_spec()]
+    let pack = encode_catalog_pack(specs.view_of(), [false])
+    let cat = pack.view_of()
+    let arena = std.bytes.Bytes.zeroed(ARENA_SIZE)
+
+    // Invalid UTF-8 rejected; valid multibyte UTF-8 accepted
+    let bad_u1: Vec<u8> = [0x80u8]
+    let bad_u2: Vec<u8> = [0xC0u8, 0xAFu8]
+    let bad_u3: Vec<u8> = [0xEDu8, 0xA0u8, 0x80u8]
+    assert arena_init(cat, mut arena.slice_mut(0u64, ARENA_SIZE), 0u32, hb("proj-u"), hb("u-1"), hb("Alice"), 0u32, hb("k0"), 100u64, 1u32, bad_u1.view_of()) == ERR_INVALID_INPUT
+    assert arena_init(cat, mut arena.slice_mut(0u64, ARENA_SIZE), 0u32, hb("proj-u"), hb("u-1"), hb("Alice"), 0u32, hb("k0"), 100u64, 1u32, bad_u2.view_of()) == ERR_INVALID_INPUT
+    assert arena_init(cat, mut arena.slice_mut(0u64, ARENA_SIZE), 0u32, hb("proj-u"), hb("u-1"), hb("Alice"), 0u32, hb("k0"), 100u64, 1u32, bad_u3.view_of()) == ERR_INVALID_INPUT
+    assert arena_init(cat, mut arena.slice_mut(0u64, ARENA_SIZE), 0u32, hb("proj-u"), hb("u-1"), hb("Alice"), 0u32, hb("k0"), 100u64, 1u32, hb("ok café")) == ERR_OK
+    assert arena_hold(cat, mut arena.slice_mut(0u64, ARENA_SIZE), hb("proj-u"), hb("u-1"), hb("fin"), hb("finance"), hb("kh"), 1u32, 1u32, bad_u1.view_of(), 110u64) == ERR_INVALID_INPUT
+
+    // Exact-size succeeds, exact-size - 1 returns 0 (never truncated half-JSON!)
+    let big = std.bytes.Bytes.zeroed(16384u64)
+    let sum_len = arena_catalog_summary_json(cat, mut big.slice_mut(0u64, 16384u64)).to_u64()
+    assert sum_len > 20u64
+    assert arena_catalog_summary_json(cat, mut big.slice_mut(0u64, sum_len - 1u64)) == 0u32
+    assert arena_catalog_summary_json(cat, mut big.slice_mut(0u64, sum_len)) == sum_len.to_u32()
+
+    let spec_len = arena_workflow_spec_json(cat, 0u32, mut big.slice_mut(0u64, 16384u64)).to_u64()
+    assert spec_len > 20u64
+    assert arena_workflow_spec_json(cat, 0u32, mut big.slice_mut(0u64, spec_len - 1u64)) == 0u32
+    assert arena_workflow_spec_json(cat, 0u32, mut big.slice_mut(0u64, spec_len)) == spec_len.to_u32()
+
+    let snap_len = arena_snapshot_json(cat, arena.view_range(0u64, ARENA_SIZE), mut big.slice_mut(0u64, 16384u64)).to_u64()
+    assert snap_len > 20u64
+    assert arena_snapshot_json(cat, arena.view_range(0u64, ARENA_SIZE), mut big.slice_mut(0u64, snap_len - 1u64)) == 0u32
+    assert arena_snapshot_json(cat, arena.view_range(0u64, ARENA_SIZE), mut big.slice_mut(0u64, snap_len)) == snap_len.to_u32()
+}
+
+// P1-6: Formal verifier T0 strengthened checks & T6 undeclared-bit SoD masking
+test "hardening P1-6: formal T0 policy/deadline/duplicate checks and T6 declared-action mask" {
+    let base = sample_approval_spec()
+    let bad_sod_spec = WorkflowSpec {
+        id: "bad_sod_bit",
+        states: ["draft", "approved"],
+        initial_state: "draft",
+        terminal_states: ["approved"],
+        approval_terminal_states: ["approved"],
+        transitions: [WorkflowTransitionSpec { from: "draft", action: "approve", to: "approved", allowed_roles: ["approver"] }],
+        deadlines: [],
+        policy: WorkflowPolicy { allow_self_approval: false },
+        ..base.clone()
+    }
+    let specs: Vec<WorkflowSpec> = [base, bad_sod_spec]
+    let pack = encode_catalog_pack(specs.view_of(), [false, false])
+    let arena = std.bytes.Bytes.zeroed(ARENA_SIZE)
+    assert arena_formal_verify(pack.view_of(), mut arena.slice_mut(0u64, ARENA_SIZE), 0u32) == 1u32
+
+    // T0: max_revisions = 64 rejected
+    let t_mrev = pack.clone()
+    let r0 = catalog_wf_off(t_mrev.view_of(), 0u32)
+    t_mrev[r0 + 7u64] = 64u8
+    assert arena_formal_verify(t_mrev.view_of(), mut arena.slice_mut(0u64, ARENA_SIZE), 0u32) == 0u32
+
+    // T0: deadline on terminal state (state 2 = approved) rejected
+    let t_dl_term = pack.clone()
+    let s2 = rec_state_off(t_dl_term.view_of(), r0, 2u32)
+    t_dl_term[s2 + 2u64] = 4u8
+    assert arena_formal_verify(t_dl_term.view_of(), mut arena.slice_mut(0u64, ARENA_SIZE), 0u32) == 0u32
+
+    // T0: deadline after_ms == 0 rejected
+    let t_dl_zero = pack.clone()
+    let s1 = rec_state_off(t_dl_zero.view_of(), r0, 1u32)
+    for k in 0u64..8u64 {
+        t_dl_zero[s1 + 4u64 + k] = 0u8
+    }
+    assert arena_formal_verify(t_dl_zero.view_of(), mut arena.slice_mut(0u64, ARENA_SIZE), 0u32) == 0u32
+
+    // T0: duplicate (from, action_idx) transition rejected
+    let t_dup = pack.clone()
+    let tr1 = rec_tr_off(t_dup.view_of(), r0, 1u32)
+    let tr2 = rec_tr_off(t_dup.view_of(), r0, 2u32)
+    t_dup[tr2] = t_dup[tr1]
+    t_dup[tr2 + 2u64] = t_dup[tr1 + 2u64]
+    assert arena_formal_verify(t_dup.view_of(), mut arena.slice_mut(0u64, ARENA_SIZE), 0u32) == 0u32
+
+    // T6: bogus undeclared action bit (1 << 25) in forbid_same_actor_mask must NOT satisfy SoD!
+    let t_bogus_sod = pack.clone()
+    let r1 = catalog_wf_off(t_bogus_sod.view_of(), 1u32)
+    let tr_app = rec_tr_off(t_bogus_sod.view_of(), r1, 0u32)
+    let bogus: u32 = 1u32 << 25u32
+    t_bogus_sod[tr_app + 12u64] = (bogus & 0xFFu32).to_u8()
+    t_bogus_sod[tr_app + 13u64] = ((bogus >> 8u32) & 0xFFu32).to_u8()
+    t_bogus_sod[tr_app + 14u64] = ((bogus >> 16u32) & 0xFFu32).to_u8()
+    t_bogus_sod[tr_app + 15u64] = ((bogus >> 24u32) & 0xFFu32).to_u8()
+    assert arena_formal_verify(t_bogus_sod.view_of(), mut arena.slice_mut(0u64, ARENA_SIZE), 1u32) == 0u32
+    assert (rd32(arena.view_range(0u64, ARENA_SIZE), HDR_FORMAL_PASSED_MASK) & 64u32) == 0u32
+}
+
+// P1-7: Checked BFC1 catalog encoder rejects specs exceeding binary limits
+test "hardening P1-7: encode_catalog_pack_checked rejects specs exceeding BFC1 bounds" {
+    let base = sample_approval_spec()
+    assert encode_catalog_pack_checked([base.clone()], [false]) is .Ok(_)
+
+    // 17 states
+    let s17: Vec<str> = []
+    for i in 0u64..17u64 { s17.push("st_$i") }
+    let bad_states = WorkflowSpec { states: s17, ..base.clone() }
+    assert encode_catalog_pack_checked([bad_states.clone()], [false]) is .Err(_)
+    assert encode_catalog_pack([bad_states], [false]).is_empty()
+
+    // 9 roles
+    let r9: Vec<str> = []
+    for i in 0u64..9u64 { r9.push("role_$i") }
+    assert encode_catalog_pack_checked([WorkflowSpec { roles: r9, ..base.clone() }], [false]) is .Err(_)
+
+    // 32 distinct actions (exceeds 31)
+    let tr32: Vec<WorkflowTransitionSpec> = []
+    for i in 0u64..32u64 {
+        tr32.push(WorkflowTransitionSpec { from: "draft", action: "act_$i", to: "approved", allowed_roles: ["creator"] })
+    }
+    assert encode_catalog_pack_checked([WorkflowSpec { transitions: tr32, ..base.clone() }], [false]) is .Err(_)
+
+    // 64 transitions fit; 65 transitions exceed BFC1_MAX_TRANSITIONS
+    let tr64: Vec<WorkflowTransitionSpec> = []
+    for _ in 0u64..64u64 {
+        tr64.push(WorkflowTransitionSpec { from: "draft", action: "submit", to: "approved", allowed_roles: ["creator"] })
+    }
+    assert encode_catalog_pack_checked([WorkflowSpec { transitions: tr64, ..base.clone() }], [false]) is .Ok(_)
+
+    let tr65: Vec<WorkflowTransitionSpec> = []
+    for _ in 0u64..65u64 {
+        tr65.push(WorkflowTransitionSpec { from: "draft", action: "submit", to: "approved", allowed_roles: ["creator"] })
+    }
+    assert encode_catalog_pack_checked([WorkflowSpec { transitions: tr65, ..base.clone() }], [false]) is .Err(_)
+
+    // 2 outbox items on one transition
+    let ob2 = WorkflowTransitionSpec {
+        from: "draft",
+        action: "submit",
+        to: "approved",
+        allowed_roles: ["creator"],
+        outbox: [
+            WorkflowOutboxSpec { topic: "a", channel: .Email },
+            WorkflowOutboxSpec { topic: "b", channel: .Webhook },
+        ],
+    }
+    assert encode_catalog_pack_checked([WorkflowSpec { transitions: [ob2], ..base.clone() }], [false]) is .Err(_)
+
+    // max_revisions = 64 & max_retries = -1
+    assert encode_catalog_pack_checked([WorkflowSpec { policy: WorkflowPolicy { max_revisions: .Some(64i64) }, ..base.clone() }], [false]) is .Err(_)
+    assert encode_catalog_pack_checked([WorkflowSpec { policy: WorkflowPolicy { max_retries: .Some(-1i64) }, ..base }], [false]) is .Err(_)
+}
+
+// P2-3: Failed calls preserve FLAG_LAST_REPLAYED, HDR_LAST_SETTLED_COUNT & checksum; aligned ID caps
+test "hardening P2-3: failed calls never mutate header/checksum and identifier caps align with slots" {
+    let specs: Vec<WorkflowSpec> = [sample_approval_spec()]
+    let pack = encode_catalog_pack(specs.view_of(), [false])
+    let cat = pack.view_of()
+    let arena = std.bytes.Bytes.zeroed(ARENA_SIZE)
+
+    // Aligned identifier caps: 63 accepted / 64 rejected; idem 110 accepted / 111 rejected
+    let p63 = repeat_char("p", 63u64)
+    let p64 = repeat_char("p", 64u64)
+    let i63 = repeat_char("i", 63u64)
+    let i64 = repeat_char("i", 64u64)
+    let a63 = repeat_char("a", 63u64)
+    let a64 = repeat_char("a", 64u64)
+    let k110 = repeat_char("k", 110u64)
+    let k111 = repeat_char("k", 111u64)
+
+    assert arena_init(cat, mut arena.slice_mut(0u64, ARENA_SIZE), 0u32, p64.view_of(), i63.view_of(), a63.view_of(), 0u32, k110.view_of(), 100u64, 1u32, hb("")) == ERR_INVALID_INPUT
+    assert arena_init(cat, mut arena.slice_mut(0u64, ARENA_SIZE), 0u32, p63.view_of(), i64.view_of(), a63.view_of(), 0u32, k110.view_of(), 100u64, 1u32, hb("")) == ERR_INVALID_INPUT
+    assert arena_init(cat, mut arena.slice_mut(0u64, ARENA_SIZE), 0u32, p63.view_of(), i63.view_of(), a64.view_of(), 0u32, k110.view_of(), 100u64, 1u32, hb("")) == ERR_INVALID_INPUT
+    assert arena_init(cat, mut arena.slice_mut(0u64, ARENA_SIZE), 0u32, p63.view_of(), i63.view_of(), a63.view_of(), 0u32, k111.view_of(), 100u64, 1u32, hb("")) == ERR_INVALID_INPUT
+    assert arena_init(cat, mut arena.slice_mut(0u64, ARENA_SIZE), 0u32, p63.view_of(), i63.view_of(), a63.view_of(), 0u32, k110.view_of(), 100u64, 1u32, hb("")) == ERR_OK
+
+    // Replay sets FLAG_LAST_REPLAYED
+    assert arena_init(cat, mut arena.slice_mut(0u64, ARENA_SIZE), 0u32, p63.view_of(), i63.view_of(), a63.view_of(), 0u32, k110.view_of(), 100u64, 1u32, hb("")) == ERR_OK
+    let flags_before = rd32(arena.view_range(0u64, ARENA_SIZE), HDR_FLAGS)
+    assert (flags_before & FLAG_LAST_REPLAYED) != 0u32
+    let chk_before = arena_checksum(arena.view_range(0u64, ARENA_SIZE))
+
+    // Failed step, hold, and settle MUST NOT clear FLAG_LAST_REPLAYED or change checksum!
+    assert arena_step(cat, mut arena.slice_mut(0u64, ARENA_SIZE), p63.view_of(), i63.view_of(), 0u32, a63.view_of(), 0u32, hb("bad-rev"), 99u32, 1u32, 120u64, 0u32, hb("")) == ERR_STALE_REVISION
+    assert rd32(arena.view_range(0u64, ARENA_SIZE), HDR_FLAGS) == flags_before
+    assert arena_checksum(arena.view_range(0u64, ARENA_SIZE)) == chk_before
+
+    assert arena_hold(cat, mut arena.slice_mut(0u64, ARENA_SIZE), p63.view_of(), i63.view_of(), hb("fin"), hb("finance"), hb("bad-h"), 99u32, 1u32, hb("h"), 120u64) == ERR_STALE_REVISION
+    assert rd32(arena.view_range(0u64, ARENA_SIZE), HDR_FLAGS) == flags_before
+    assert arena_checksum(arena.view_range(0u64, ARENA_SIZE)) == chk_before
+
+    assert arena_settle(cat, mut arena.slice_mut(0u64, ARENA_SIZE), 50u64) == ERR_CLOCK_REGRESSION
+    assert rd32(arena.view_range(0u64, ARENA_SIZE), HDR_FLAGS) == flags_before
+    assert arena_checksum(arena.view_range(0u64, ARENA_SIZE)) == chk_before
+}

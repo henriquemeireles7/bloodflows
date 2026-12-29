@@ -1,0 +1,35 @@
+namespace bloodflows.core
+
+/// Result of a safe 3-way JSON object merge for concurrent workflow contexts.
+@derive(Eq, Show)
+pub struct ContextMergeResult {
+    pub ok: bool
+    pub merged_json: str
+    pub conflicts: Vec<str>
+}
+
+/// Safely merges two concurrent workflow context JSON objects (`ours_json`, `theirs_json`)
+/// against their common ancestor (`base_json`) using `clot.lib.structured.json_merge_3way`.
+/// Fails closed (`ok == false`) on conflicting edits, invalid JSON, or payloads above `MAX_PAYLOAD_BYTES`.
+pub fn merge_workflow_context_3way(
+    base_json: str,
+    ours_json: str,
+    theirs_json: str,
+) -> ContextMergeResult {
+    if base_json.len() > MAX_PAYLOAD_BYTES
+        || ours_json.len() > MAX_PAYLOAD_BYTES
+        || theirs_json.len() > MAX_PAYLOAD_BYTES
+    {
+        return ContextMergeResult {
+            ok: false,
+            merged_json: "",
+            conflicts: ["payload_too_large"],
+        }
+    }
+    let res = clot.lib.structured.json_merge_3way(base_json, ours_json, theirs_json)
+    ContextMergeResult {
+        ok: res.ok,
+        merged_json: res.merged,
+        conflicts: res.conflicts,
+    }
+}

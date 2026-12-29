@@ -1,0 +1,17 @@
+namespace bloodflows.adapters
+
+// Slack's native confirmation box precedes dispatch of the button action.
+pub fn to_slack_block_kit_json(title: str, token: str) -> str {
+    let heading = std.json.encode(title)
+    let grant = std.json.encode(token)
+    let btn = "{\"type\":\"button\",\"action_id\":\"bf_approve\",\"value\":$grant,\"text\":{\"type\":\"plain_text\",\"text\":\"Approve\"},\"confirm\":{\"title\":{\"type\":\"plain_text\",\"text\":\"Confirm approval\"},\"text\":{\"type\":\"plain_text\",\"text\":$heading},\"confirm\":{\"type\":\"plain_text\",\"text\":\"Approve\"},\"deny\":{\"type\":\"plain_text\",\"text\":\"Cancel\"}}}"
+    "{\"text\":\"Approval requested\",\"blocks\":[{\"type\":\"section\",\"text\":{\"type\":\"plain_text\",\"text\":$heading}},{\"type\":\"actions\",\"elements\":[$btn]}]}"
+}
+
+pub fn email_confirmation_page() -> str {
+    "<!doctype html><meta charset=\"utf-8\"><meta name=\"referrer\" content=\"no-referrer\"><title>Review request</title><form method=\"post\" action=\"/v1/waitpoints/confirm\"><input type=\"hidden\" name=\"grant\"><button disabled name=\"confirm\" value=\"yes\">Confirm approval</button></form><script src=\"/v1/waitpoints/review.js\"></script>"
+}
+
+pub fn email_confirmation_script() -> str {
+    "const t=location.hash.slice(1);history.replaceState(null,'',location.pathname);if(t.startsWith('bf_wp_')){document.querySelector('[name=grant]').value=t;document.querySelector('button').disabled=false}"
+}

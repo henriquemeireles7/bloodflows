@@ -1,0 +1,390 @@
+namespace bloodflows.core
+
+priv fn b(s: str) -> Vec<u8> {
+    std.bytes.of_str(s)
+}
+
+priv fn assert_valid_json_slice(buf: std.bytes.Bytes, n: u32) -> str {
+    assert n > 0u32
+    let s = std.text.from_utf8_lossy(buf.view_range(0u64, n.to_u64()))
+    let cur = std.json.Cursor.new(s)
+    let ok = try {
+        let raw = cur.raw()?
+        raw.len == s.len()
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    assert ok
+    s
+}
+
+priv fn retry_demo_spec() -> WorkflowSpec {
+    WorkflowSpec {
+        num: 2u64,
+        id: "retry_job",
+        name: "Retry Job",
+        category: .ContentAsync,
+        maturity: .Blueprint,
+        risk_family: .Async,
+        summary: "Async retryable job workflow.",
+        states: ["queued", "running", "succeeded", "failed"],
+        initial_state: "queued",
+        terminal_states: ["succeeded", "failed"],
+        approval_terminal_states: [],
+        roles: ["worker", "system"],
+        transitions: [
+            WorkflowTransitionSpec { from: "queued", action: "start", to: "running", allowed_roles: ["worker"] },
+            WorkflowTransitionSpec { from: "running", action: "retry", to: "queued", allowed_roles: ["worker"], counts_as_retry: true },
+            WorkflowTransitionSpec { from: "running", action: "succeed", to: "succeeded", allowed_roles: ["worker"] },
+            WorkflowTransitionSpec { from: "running", action: "fail_job", to: "failed", allowed_roles: ["worker", "system"] },
+        ],
+        deadlines: [],
+        policy: WorkflowPolicy { max_retries: .Some(1i64) },
+    }
+}
+
+test "arena catalog encode round-trip, checksum tamper check, and JSON validity" {
+    let specs: Vec<WorkflowSpec> = [sample_approval_spec(), retry_demo_spec()]
+    let presets: Vec<bool> = [false, true]
+    let pack = encode_catalog_pack(specs.view_of(), presets.view_of())
+    let cat = pack.view_of()
+    assert catalog_is_valid(cat)
+    assert catalog_wf_count(cat) == 2u32
+    assert catalog_wf_off(cat, 0u32) >= 24u64
+    assert catalog_wf_off(cat, 1u32) > catalog_wf_off(cat, 0u32)
+    assert catalog_wf_off(cat, 2u32) == 0u64
+
+    // Tampering a byte invalidates the FNV-1a checksum
+    let tampered = pack.clone()
+    tampered[20u64] = tampered[20u64] ^ 1u8
+    assert !catalog_is_valid(tampered.view_of())
+
+    // Catalog summary JSON and workflow spec JSON parse cleanly via std.json
+    let out = std.bytes.Bytes.zeroed(16384u64)
+    let n_sum = arena_catalog_summary_json(cat, mut out.slice_mut(0u64, 16384u64))
+    let sum_s = assert_valid_json_slice(out, n_sum)
+    assert sum_s.contains("\"id\":\"approval_demo\"")
+    assert sum_s.contains("\"id\":\"retry_job\"")
+    assert sum_s.contains("\"is_preset\":true")
+    assert sum_s.contains("\"deadline_count\":1")
+
+    let n_spec = arena_workflow_spec_json(cat, 0u32, mut out.slice_mut(0u64, 16384u64))
+    let spec_s = assert_valid_json_slice(out, n_spec)
+    assert spec_s.contains("\"outbox_topic\":\"approval.approved\"")
+    assert spec_s.contains("\"outbox_channel\":\"ledger\"")
+    assert spec_s.contains("\"outbox_live\":true")
+    assert spec_s.contains("\"max_revisions\":1")
+    assert spec_s.contains("\"max_retries\":null")
+}
+
+test "arena_init, arena_step: locks, idempotency replay/conflict, SoD, money gate, PII, error buffer" {
+    let specs: Vec<WorkflowSpec> = [sample_approval_spec()]
+    let pack = encode_catalog_pack(specs.view_of(), [false])
+    let cat = pack.view_of()
+    let arena = std.bytes.Bytes.zeroed(ARENA_SIZE)
+    let err_buf = std.bytes.Bytes.zeroed(512u64)
+
+    // Invalid project_id rejected
+    assert arena_init(cat, mut arena.slice_mut(0u64, ARENA_SIZE), 0u32, b("BAD_PROJ"), b("wf-1"), b("Alice"), 0u32, b("k0"), 100u64, 1u32, b("")) == ERR_INVALID_INPUT
+    let elen = arena_last_error(arena.view_range(0u64, ARENA_SIZE), mut err_buf.slice_mut(0u64, 512u64))
+    assert elen > 0u32
+
+    // PII/secret in note rejected
+    assert arena_init(cat, mut arena.slice_mut(0u64, ARENA_SIZE), 0u32, b("proj-alpha"), b("wf-1"), b("Alice"), 0u32, b("k0"), 100u64, 1u32, b("token=abc123")) == ERR_PII_OR_SECRET
+    assert arena_init(cat, mut arena.slice_mut(0u64, ARENA_SIZE), 0u32, b("proj-alpha"), b("wf-1"), b("Alice"), 0u32, b("k0"), 100u64, 1u32, b("Bearer secret-val")) == ERR_PII_OR_SECRET
+
+    // Clean init succeeds (role 0=creator)
+    assert arena_init(cat, mut arena.slice_mut(0u64, ARENA_SIZE), 0u32, b("proj-alpha"), b("wf-1"), b("Alice"), 0u32, b("k-init"), 100u64, 1u32, b("created cleanly")) == ERR_OK
+    assert rd32(arena.view_range(0u64, ARENA_SIZE), HDR_REV) == 1u32
+    assert rd32(arena.view_range(0u64, ARENA_SIZE), HDR_ALLOC_COUNT) == 0u32
+
+    // Init idempotency replay succeeds with 0 new events; conflict rejected
+    assert arena_init(cat, mut arena.slice_mut(0u64, ARENA_SIZE), 0u32, b("proj-alpha"), b("wf-1"), b("Alice"), 0u32, b("k-init"), 100u64, 1u32, b("created cleanly")) == ERR_OK
+    assert (rd32(arena.view_range(0u64, ARENA_SIZE), HDR_FLAGS) & FLAG_LAST_REPLAYED) != 0u32
+    assert rd32(arena.view_range(0u64, ARENA_SIZE), HDR_EVENT_COUNT) == 1u32
+    assert arena_init(cat, mut arena.slice_mut(0u64, ARENA_SIZE), 0u32, b("proj-alpha"), b("wf-1"), b("Alice"), 0u32, b("k-init"), 100u64, 0u32, b("created cleanly")) == ERR_IDEMPOTENCY_CONFLICT
+    assert arena_init(cat, mut arena.slice_mut(0u64, ARENA_SIZE), 0u32, b("proj-alpha"), b("wf-1"), b("Alice"), 0u32, b("k-init-2"), 100u64, 1u32, b("created cleanly")) == ERR_ALREADY_EXISTS
+
+    // Tenant isolation
+    assert arena_step(cat, mut arena.slice_mut(0u64, ARENA_SIZE), b("proj-beta"), b("wf-1"), 0u32, b("Alice"), 0u32, b("s-x"), 1u32, 1u32, 110u64, 0u32, b("")) == ERR_NOT_FOUND
+
+    // Optimistic version & rev locks (action 0=submit)
+    assert arena_step(cat, mut arena.slice_mut(0u64, ARENA_SIZE), b("proj-alpha"), b("wf-1"), 0u32, b("Alice"), 0u32, b("s-mv"), 1u32, 0u32, 110u64, 0u32, b("")) == ERR_STALE_VERSION
+    assert arena_step(cat, mut arena.slice_mut(0u64, ARENA_SIZE), b("proj-alpha"), b("wf-1"), 0u32, b("Alice"), 0u32, b("s-sr"), 9u32, 1u32, 110u64, 0u32, b("")) == ERR_STALE_REVISION
+
+    // Clock regression blocked
+    assert arena_step(cat, mut arena.slice_mut(0u64, ARENA_SIZE), b("proj-alpha"), b("wf-1"), 0u32, b("Alice"), 0u32, b("s-clk"), 1u32, 1u32, 50u64, 0u32, b("")) == ERR_CLOCK_REGRESSION
+
+    // Submit succeeds -> state 1 (in_review), rev 2, version 2, due_at 1110, 1 outbox
+    assert arena_step(cat, mut arena.slice_mut(0u64, ARENA_SIZE), b("proj-alpha"), b("wf-1"), 0u32, b("Alice"), 0u32, b("s-1"), 1u32, 1u32, 110u64, 0u32, b("ready")) == ERR_OK
+    assert rd32(arena.view_range(0u64, ARENA_SIZE), HDR_STATE_IDX) == 1u32
+    assert rd32(arena.view_range(0u64, ARENA_SIZE), HDR_REV) == 2u32
+    assert rd32(arena.view_range(0u64, ARENA_SIZE), HDR_VERSION) == 2u32
+    assert rd64(arena.view_range(0u64, ARENA_SIZE), HDR_DUE_AT_MS) == 1110u64
+    assert rd32(arena.view_range(0u64, ARENA_SIZE), HDR_OUTBOX_COUNT) == 1u32
+
+    // Idempotency replay & conflict on step
+    assert arena_step(cat, mut arena.slice_mut(0u64, ARENA_SIZE), b("proj-alpha"), b("wf-1"), 0u32, b("Alice"), 0u32, b("s-1"), 1u32, 1u32, 110u64, 0u32, b("ready")) == ERR_OK
+    assert (rd32(arena.view_range(0u64, ARENA_SIZE), HDR_FLAGS) & FLAG_LAST_REPLAYED) != 0u32
+    assert rd32(arena.view_range(0u64, ARENA_SIZE), HDR_EVENT_COUNT) == 2u32
+    assert arena_step(cat, mut arena.slice_mut(0u64, ARENA_SIZE), b("proj-alpha"), b("wf-1"), 0u32, b("Alice"), 0u32, b("s-1"), 1u32, 1u32, 110u64, 0u32, b("changed")) == ERR_IDEMPOTENCY_CONFLICT
+
+    // Money gate fail-closed (action 2=approve, role 1=approver, role 3=system)
+    assert arena_step(cat, mut arena.slice_mut(0u64, ARENA_SIZE), b("proj-alpha"), b("wf-1"), 2u32, b("Bob"), 1u32, b("a-1"), 2u32, 2u32, 120u64, 0u32, b("")) == ERR_MONEY_GATE_BLOCKED
+    assert arena_step(cat, mut arena.slice_mut(0u64, ARENA_SIZE), b("proj-alpha"), b("wf-1"), 2u32, b("bot-1"), 3u32, b("a-2"), 2u32, 2u32, 120u64, 1u32, b("")) == ERR_MONEY_GATE_BLOCKED
+
+    // Separation of duties (case-insensitive alice vs Alice)
+    assert arena_step(cat, mut arena.slice_mut(0u64, ARENA_SIZE), b("proj-alpha"), b("wf-1"), 2u32, b("alice"), 1u32, b("a-3"), 2u32, 2u32, 120u64, 1u32, b("")) == ERR_SEPARATION_OF_DUTIES
+
+    // Available actions mask: Bob (approver=1) sees request_changes(1), approve(2), reject(3); Alice does not see approve(2)
+    let bob_mask = arena_available_actions_mask(cat, arena.view_range(0u64, ARENA_SIZE), b("Bob"), 1u32, 120u64)
+    assert (bob_mask & (1u32 << 2u32)) != 0u32
+    let alice_mask = arena_available_actions_mask(cat, arena.view_range(0u64, ARENA_SIZE), b("alice"), 1u32, 120u64)
+    assert (alice_mask & (1u32 << 2u32)) == 0u32
+
+    // Bob approves with money_approved=1 -> state 2 (approved), terminal + approval_terminal
+    assert arena_step(cat, mut arena.slice_mut(0u64, ARENA_SIZE), b("proj-alpha"), b("wf-1"), 2u32, b("Bob"), 1u32, b("a-ok"), 2u32, 2u32, 130u64, 1u32, b("approved")) == ERR_OK
+    let flags = rd32(arena.view_range(0u64, ARENA_SIZE), HDR_FLAGS)
+    assert (flags & FLAG_TERMINAL) != 0u32 && (flags & FLAG_APPROVAL_TERMINAL) != 0u32
+    assert arena_checksum(arena.view_range(0u64, ARENA_SIZE)) != 0u32
+
+    // Snapshot JSON parses cleanly
+    let jout = std.bytes.Bytes.zeroed(16384u64)
+    let jn = arena_snapshot_json(cat, arena.view_range(0u64, ARENA_SIZE), mut jout.slice_mut(0u64, 16384u64))
+    let js = assert_valid_json_slice(jout, jn)
+    assert js.contains("\"project_id\":\"proj-alpha\"")
+    assert js.contains("\"is_approval_terminal\":true")
+    assert js.contains("\"alloc_count\":0")
+    assert js.contains("\"action\":\"__create__\"")
+    assert js.contains("\"topic\":\"approval.approved\"")
+}
+
+test "arena_hold freeze/release deadline extension, clock settle, revision/retry caps, and outbox DLQ" {
+    let specs: Vec<WorkflowSpec> = [sample_approval_spec(), retry_demo_spec()]
+    let pack = encode_catalog_pack(specs.view_of(), [false, false])
+    let cat = pack.view_of()
+    let arena = std.bytes.Bytes.zeroed(ARENA_SIZE)
+
+    assert arena_init(cat, mut arena.slice_mut(0u64, ARENA_SIZE), 0u32, b("proj-h"), b("h-1"), b("Alice"), 0u32, b("c1"), 100u64, 0u32, b("")) == ERR_OK
+    // Unheld release blocked
+    assert arena_hold(cat, mut arena.slice_mut(0u64, ARENA_SIZE), b("proj-h"), b("h-1"), b("fin"), b("finance"), b("hr0"), 1u32, 0u32, b(""), 110u64) == ERR_TRANSITION_NOT_ALLOWED
+    // Unauthorized role blocked
+    assert arena_hold(cat, mut arena.slice_mut(0u64, ARENA_SIZE), b("proj-h"), b("h-1"), b("Alice"), b("creator"), b("hr1"), 1u32, 1u32, b("dispute"), 110u64) == ERR_ROLE_FORBIDDEN
+
+    // Submit at t=200 -> due_at = 1200
+    assert arena_step(cat, mut arena.slice_mut(0u64, ARENA_SIZE), b("proj-h"), b("h-1"), 0u32, b("Alice"), 0u32, b("s1"), 1u32, 1u32, 200u64, 0u32, b("")) == ERR_OK
+    assert rd64(arena.view_range(0u64, ARENA_SIZE), HDR_DUE_AT_MS) == 1200u64
+
+    // Revision cap (max_revisions = 1): request_changes(1) succeeds once, second time GuardFailed
+    assert arena_step(cat, mut arena.slice_mut(0u64, ARENA_SIZE), b("proj-h"), b("h-1"), 1u32, b("Bob"), 1u32, b("rc1"), 2u32, 2u32, 250u64, 0u32, b("fix")) == ERR_OK
+    assert arena_step(cat, mut arena.slice_mut(0u64, ARENA_SIZE), b("proj-h"), b("h-1"), 0u32, b("Alice"), 0u32, b("s2"), 3u32, 2u32, 300u64, 0u32, b("")) == ERR_OK
+    assert arena_step(cat, mut arena.slice_mut(0u64, ARENA_SIZE), b("proj-h"), b("h-1"), 1u32, b("Bob"), 1u32, b("rc2"), 4u32, 3u32, 350u64, 0u32, b("fix2")) == ERR_GUARD_FAILED
+    assert rd64(arena.view_range(0u64, ARENA_SIZE), HDR_DUE_AT_MS) == 1300u64
+
+    // Place payment hold at t=500; double-hold rejected with PaymentHeld
+    assert arena_hold(cat, mut arena.slice_mut(0u64, ARENA_SIZE), b("proj-h"), b("h-1"), b("fin"), b("finance"), b("h1"), 4u32, 1u32, b("chargeback"), 500u64) == ERR_OK
+    assert arena_hold(cat, mut arena.slice_mut(0u64, ARENA_SIZE), b("proj-h"), b("h-1"), b("fin"), b("finance"), b("h2"), 5u32, 1u32, b("dup"), 550u64) == ERR_PAYMENT_HELD
+
+    // Approve blocked while held; clock settle at t=1500 frozen
+    assert arena_step(cat, mut arena.slice_mut(0u64, ARENA_SIZE), b("proj-h"), b("h-1"), 2u32, b("Bob"), 1u32, b("ap-h"), 5u32, 3u32, 1500u64, 1u32, b("")) == ERR_PAYMENT_HELD
+    assert arena_settle(cat, mut arena.slice_mut(0u64, ARENA_SIZE), 1500u64) == ERR_OK
+    assert rd32(arena.view_range(0u64, ARENA_SIZE), HDR_STATE_IDX) == 1u32
+
+    // Release hold at t=1500 -> due_at extends by (1500 - 500) = 1000 -> 2300
+    assert arena_hold(cat, mut arena.slice_mut(0u64, ARENA_SIZE), b("proj-h"), b("h-1"), b("fin"), b("finance"), b("hr-ok"), 5u32, 0u32, b(""), 1500u64) == ERR_OK
+    assert rd64(arena.view_range(0u64, ARENA_SIZE), HDR_DUE_AT_MS) == 2300u64
+
+    // Clock settle at t=2300 expires workflow deterministically -> state 4 (expired)
+    assert arena_settle(cat, mut arena.slice_mut(0u64, ARENA_SIZE), 2300u64) == ERR_OK
+    assert rd32(arena.view_range(0u64, ARENA_SIZE), HDR_STATE_IDX) == 4u32
+    assert rd32(arena.view_range(0u64, ARENA_SIZE), HDR_LAST_SETTLED_COUNT) == 1u32
+
+    // Outbox delivery, exponential backoff retry, and DLQ at 5 attempts
+    assert arena_outbox_deliver(mut arena.slice_mut(0u64, ARENA_SIZE), 0u32, 2400u64, 1u32, b("")) == ERR_OK
+    assert rd(arena.view_range(0u64, ARENA_SIZE), OUTBOX_OFF + 5u64) == 1u8
+    // Item 1 fails 5 times -> backoff 1000, 2000, 4000, 8000, then DeadLetter
+    assert arena_outbox_deliver(mut arena.slice_mut(0u64, ARENA_SIZE), 1u32, 2400u64, 0u32, b("timeout")) == ERR_OK
+    assert rd64(arena.view_range(0u64, ARENA_SIZE), OUTBOX_OFF + OUTBOX_STRIDE + 16u64) == 3400u64
+    assert arena_outbox_deliver(mut arena.slice_mut(0u64, ARENA_SIZE), 1u32, 3400u64, 0u32, b("timeout")) == ERR_OK
+    assert rd64(arena.view_range(0u64, ARENA_SIZE), OUTBOX_OFF + OUTBOX_STRIDE + 16u64) == 5400u64
+    assert arena_outbox_deliver(mut arena.slice_mut(0u64, ARENA_SIZE), 1u32, 5400u64, 0u32, b("timeout")) == ERR_OK
+    assert arena_outbox_deliver(mut arena.slice_mut(0u64, ARENA_SIZE), 1u32, 9400u64, 0u32, b("timeout")) == ERR_OK
+    assert rd(arena.view_range(0u64, ARENA_SIZE), OUTBOX_OFF + OUTBOX_STRIDE + 5u64) == 0u8
+    assert arena_outbox_deliver(mut arena.slice_mut(0u64, ARENA_SIZE), 1u32, 17400u64, 0u32, b("timeout")) == ERR_OK
+    assert rd(arena.view_range(0u64, ARENA_SIZE), OUTBOX_OFF + OUTBOX_STRIDE + 5u64) == 2u8
+
+    // Retry cap on workflow 1 (max_retries = 1)
+    assert arena_init(cat, mut arena.slice_mut(0u64, ARENA_SIZE), 1u32, b("proj-r"), b("r-1"), b("w1"), 0u32, b("rc-init"), 100u64, 0u32, b("")) == ERR_OK
+    assert arena_step(cat, mut arena.slice_mut(0u64, ARENA_SIZE), b("proj-r"), b("r-1"), 0u32, b("w1"), 0u32, b("rs1"), 1u32, 0u32, 110u64, 0u32, b("")) == ERR_OK
+    assert arena_step(cat, mut arena.slice_mut(0u64, ARENA_SIZE), b("proj-r"), b("r-1"), 1u32, b("w1"), 0u32, b("rr1"), 2u32, 0u32, 120u64, 0u32, b("")) == ERR_OK
+    assert arena_step(cat, mut arena.slice_mut(0u64, ARENA_SIZE), b("proj-r"), b("r-1"), 0u32, b("w1"), 0u32, b("rs2"), 3u32, 0u32, 130u64, 0u32, b("")) == ERR_OK
+    assert arena_step(cat, mut arena.slice_mut(0u64, ARENA_SIZE), b("proj-r"), b("r-1"), 1u32, b("w1"), 0u32, b("rr2"), 4u32, 0u32, 140u64, 0u32, b("")) == ERR_GUARD_FAILED
+}
+
+test "arena_formal_verify passes valid specs and catches deadlock, clock-approval, and hold-bypass" {
+    let base = sample_approval_spec()
+    let deadlock_spec = WorkflowSpec {
+        id: "bad_deadlock",
+        states: ["draft", "stuck", "done"],
+        initial_state: "draft",
+        terminal_states: ["done"],
+        approval_terminal_states: [],
+        transitions: [
+            WorkflowTransitionSpec { from: "draft", action: "go", to: "stuck", allowed_roles: ["creator"] },
+        ],
+        deadlines: [],
+        policy: WorkflowPolicy {},
+        ..base.clone()
+    }
+    let clock_appr_spec = WorkflowSpec {
+        id: "bad_clock_appr",
+        states: ["pending", "approved"],
+        initial_state: "pending",
+        terminal_states: ["approved"],
+        approval_terminal_states: ["approved"],
+        transitions: [
+            WorkflowTransitionSpec { from: "pending", action: "auto_ok", to: "approved", allowed_roles: ["system"], by_clock: true },
+        ],
+        deadlines: [],
+        policy: WorkflowPolicy { requires_explicit_approval: true, allow_self_approval: true },
+        ..base.clone()
+    }
+    let hold_bypass_spec = WorkflowSpec {
+        id: "bad_hold_bypass",
+        states: ["pending", "approved"],
+        initial_state: "pending",
+        terminal_states: ["approved"],
+        approval_terminal_states: ["approved"],
+        transitions: [
+            WorkflowTransitionSpec {
+                from: "pending",
+                action: "approve",
+                to: "approved",
+                allowed_roles: ["approver"],
+                allowed_while_held: true,
+                forbid_same_actor_as: ["__create__"],
+            },
+        ],
+        deadlines: [],
+        policy: WorkflowPolicy { freeze_on_payment_hold: true, allow_self_approval: false },
+        ..base.clone()
+    }
+
+    let specs: Vec<WorkflowSpec> = [base, deadlock_spec, clock_appr_spec, hold_bypass_spec]
+    let pack = encode_catalog_pack(specs.view_of(), [false, false, false, false])
+    let cat = pack.view_of()
+    let arena = std.bytes.Bytes.zeroed(ARENA_SIZE)
+
+    assert arena_formal_verify(cat, mut arena.slice_mut(0u64, ARENA_SIZE), 0u32) == 1u32
+    assert rd32(arena.view_range(0u64, ARENA_SIZE), HDR_FORMAL_PASSED_MASK) == 511u32
+    assert rd32(arena.view_range(0u64, ARENA_SIZE), HDR_FORMAL_EXPLORED_CONFIGS) > 0u32
+
+    assert arena_formal_verify(cat, mut arena.slice_mut(0u64, ARENA_SIZE), 1u32) == 0u32
+    let m1 = rd32(arena.view_range(0u64, ARENA_SIZE), HDR_FORMAL_PASSED_MASK)
+    assert (m1 & 4u32) == 0u32 && (m1 & 8u32) == 0u32
+
+    assert arena_formal_verify(cat, mut arena.slice_mut(0u64, ARENA_SIZE), 2u32) == 0u32
+    assert (rd32(arena.view_range(0u64, ARENA_SIZE), HDR_FORMAL_PASSED_MASK) & 32u32) == 0u32
+
+    assert arena_formal_verify(cat, mut arena.slice_mut(0u64, ARENA_SIZE), 3u32) == 0u32
+    assert (rd32(arena.view_range(0u64, ARENA_SIZE), HDR_FORMAL_PASSED_MASK) & 128u32) == 0u32
+}
+
+test "arena_formal_verify catches policy contradiction, unreachable state, terminal escape, SoD bypass, and unguarded cycle" {
+    let base = sample_approval_spec()
+    let bad_pol = WorkflowSpec {
+        id: "bad_pol",
+        policy: WorkflowPolicy { requires_explicit_approval: true, on_timeout: .AutoApprove, ..base.policy.clone() },
+        ..base.clone()
+    }
+    let bad_reach = WorkflowSpec {
+        id: "bad_reach",
+        states: ["draft", "done", "orphan"],
+        initial_state: "draft",
+        terminal_states: ["done"],
+        approval_terminal_states: [],
+        transitions: [WorkflowTransitionSpec { from: "draft", action: "finish", to: "done", allowed_roles: ["creator"] }],
+        deadlines: [],
+        policy: WorkflowPolicy {},
+        ..base.clone()
+    }
+    let bad_term_esc = WorkflowSpec {
+        id: "bad_term_esc",
+        states: ["draft", "done"],
+        initial_state: "draft",
+        terminal_states: ["done"],
+        approval_terminal_states: [],
+        transitions: [
+            WorkflowTransitionSpec { from: "draft", action: "finish", to: "done", allowed_roles: ["creator"] },
+            WorkflowTransitionSpec { from: "done", action: "reopen", to: "draft", allowed_roles: ["creator"] },
+        ],
+        deadlines: [],
+        policy: WorkflowPolicy { allow_cycles: true },
+        ..base.clone()
+    }
+    let bad_sod = WorkflowSpec {
+        id: "bad_sod",
+        states: ["draft", "approved"],
+        initial_state: "draft",
+        terminal_states: ["approved"],
+        approval_terminal_states: ["approved"],
+        transitions: [WorkflowTransitionSpec { from: "draft", action: "approve", to: "approved", allowed_roles: ["approver"] }],
+        deadlines: [],
+        policy: WorkflowPolicy { allow_self_approval: false },
+        ..base.clone()
+    }
+    let bad_cycle = WorkflowSpec {
+        id: "bad_cycle",
+        states: ["a", "b", "done"],
+        initial_state: "a",
+        terminal_states: ["done"],
+        approval_terminal_states: [],
+        transitions: [
+            WorkflowTransitionSpec { from: "a", action: "next", to: "b", allowed_roles: ["creator"] },
+            WorkflowTransitionSpec { from: "b", action: "back", to: "a", allowed_roles: ["creator"] },
+            WorkflowTransitionSpec { from: "b", action: "finish", to: "done", allowed_roles: ["creator"] },
+        ],
+        deadlines: [],
+        policy: WorkflowPolicy { allow_cycles: false },
+        ..base
+    }
+    let specs: Vec<WorkflowSpec> = [bad_pol, bad_reach, bad_term_esc, bad_sod, bad_cycle]
+    let pack = encode_catalog_pack(specs.view_of(), [false, false, false, false, false])
+    let cat = pack.view_of()
+    let arena = std.bytes.Bytes.zeroed(ARENA_SIZE)
+
+    assert arena_formal_verify(cat, mut arena.slice_mut(0u64, ARENA_SIZE), 0u32) == 0u32
+    assert (rd32(arena.view_range(0u64, ARENA_SIZE), HDR_FORMAL_PASSED_MASK) & 1u32) == 0u32
+
+    assert arena_formal_verify(cat, mut arena.slice_mut(0u64, ARENA_SIZE), 1u32) == 0u32
+    assert (rd32(arena.view_range(0u64, ARENA_SIZE), HDR_FORMAL_PASSED_MASK) & 2u32) == 0u32
+
+    assert arena_formal_verify(cat, mut arena.slice_mut(0u64, ARENA_SIZE), 2u32) == 0u32
+    assert (rd32(arena.view_range(0u64, ARENA_SIZE), HDR_FORMAL_PASSED_MASK) & 16u32) == 0u32
+
+    assert arena_formal_verify(cat, mut arena.slice_mut(0u64, ARENA_SIZE), 3u32) == 0u32
+    assert (rd32(arena.view_range(0u64, ARENA_SIZE), HDR_FORMAL_PASSED_MASK) & 64u32) == 0u32
+
+    assert arena_formal_verify(cat, mut arena.slice_mut(0u64, ARENA_SIZE), 4u32) == 0u32
+    assert (rd32(arena.view_range(0u64, ARENA_SIZE), HDR_FORMAL_PASSED_MASK) & 256u32) == 0u32
+}
+
+test "arena JSON escaping and overdue hold settlement rejection" {
+    let specs: Vec<WorkflowSpec> = [sample_approval_spec()]
+    let pack = encode_catalog_pack(specs.view_of(), [false])
+    let cat = pack.view_of()
+    let arena = std.bytes.Bytes.zeroed(ARENA_SIZE)
+
+    assert arena_init(cat, mut arena.slice_mut(0u64, ARENA_SIZE), 0u32, b("proj-j"), b("j-1"), b("Alice"), 0u32, b("c1"), 100u64, 1u32, b("quote \"hi\" \\ line\nend")) == ERR_OK
+    let jout = std.bytes.Bytes.zeroed(16384u64)
+    let jn = arena_snapshot_json(cat, arena.view_range(0u64, ARENA_SIZE), mut jout.slice_mut(0u64, 16384u64))
+    let js = assert_valid_json_slice(jout, jn)
+    assert js.contains("quote \\\"hi\\\" \\\\ line\\nend")
+
+    // Submit at t=200 (due_at=1200); attempting hold at t=5000 settles overdue deadline -> terminal -> TransitionNotAllowed
+    assert arena_step(cat, mut arena.slice_mut(0u64, ARENA_SIZE), b("proj-j"), b("j-1"), 0u32, b("Alice"), 0u32, b("s1"), 1u32, 1u32, 200u64, 0u32, b("")) == ERR_OK
+    assert arena_hold(cat, mut arena.slice_mut(0u64, ARENA_SIZE), b("proj-j"), b("j-1"), b("fin"), b("finance"), b("lh1"), 2u32, 1u32, b("late"), 5000u64) == ERR_TRANSITION_NOT_ALLOWED
+    // Transactional atomicity: failed hold did NOT mutate state
+    assert rd32(arena.view_range(0u64, ARENA_SIZE), HDR_STATE_IDX) == 1u32
+    assert rd32(arena.view_range(0u64, ARENA_SIZE), HDR_REV) == 2u32
+}

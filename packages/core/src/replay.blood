@@ -1,0 +1,150 @@
+namespace bloodflows.core
+
+priv fn bad_history() -> WorkflowError {
+    wf_error(.InvalidInput, 422u16, "Workflow history cannot be replayed.", "An event is missing, inconsistent, or from another spec.", "Recover the complete log and matching compiled spec.")
+}
+
+priv fn check_spec_version(compiled: CompiledWorkflow, current: WorkflowInstance) fails { WorkflowError } {
+    if compiled.spec.id != current.workflow_id || current.spec_version != compiled.spec.spec_version {
+        fail wf_error(.StaleVersion, 409u16, "Workflow specification changed.", "This instance is pinned to a different definition.", "Load the pinned spec or migrate first.")
+    }
+}
+
+priv fn replay_create(c: CompiledWorkflow, e: WorkflowEvent) -> WorkflowInstance fails { WorkflowError } {
+    let .Some(raw) = e.replay_json else { fail bad_history() }
+    let .Ok(input) = try std.json.decode<CreateInput>(raw) else { fail bad_history() }
+    let result = evaluate_create(c, CreateInstanceRequest {
+        id: e.instance_id.clone(), project_id: e.project_id.clone(),
+        actor_id: e.actor_id.clone(), actor_role: e.actor_role.clone(),
+        idempotency_key: e.idempotency_key.clone(), now_ms: e.at,
+        is_test_mode: input.test_mode, note: e.note.clone(), metadata: restore_fields(input.fields.view_of()),
+    })?
+    if result.event != e { fail bad_history() }
+    result.instance
+}
+
+priv fn replay_action(c: CompiledWorkflow, current: WorkflowInstance, e: WorkflowEvent) -> WorkflowInstance fails { WorkflowError } {
+    let patch: Map<str, str> = Map.new()
+    if e.patch_diff_json is .Some(raw) {
+        let .Ok(edits) = try std.json.decode<Vec<PatchEdit>>(raw) else { fail bad_history() }
+        for item in edits { patch.insert(item.key.clone(), item.after.clone()) }
+    }
+    let step = evaluate_transition(c, current, TransitionRequest {
+        instance_id: current.id.clone(), project_id: current.project_id.clone(),
+        action: e.action.clone(), actor_id: e.actor_id.clone(), actor_role: e.actor_role.clone(),
+        idempotency_key: e.idempotency_key.clone(), expected_rev: current.rev,
+        expected_version: .Some(current.version), now_ms: e.at, metadata_patch: patch,
+        money_approved: e.replay_json == .Some("true"), note: e.note.clone(),
+    }, [])?
+    if step.event != e { fail bad_history() }
+    step.instance
+}
+
+priv fn replay_step(c: CompiledWorkflow, current: WorkflowInstance, e: WorkflowEvent) -> WorkflowInstance fails { WorkflowError } {
+    if e.by_clock {
+        let .Some(step) = evaluate_clock_step(c, current, e.at, 0u64)? else { fail bad_history() }
+        if step.event != e { fail bad_history() }
+        return step.instance
+    }
+    if e.action == "__hold__" || e.action == "__release_hold__" {
+        let hold = evaluate_hold(c, current, HoldRequest {
+            instance_id: current.id.clone(), project_id: current.project_id.clone(),
+            actor_id: e.actor_id.clone(), actor_role: e.actor_role.clone(),
+            idempotency_key: e.idempotency_key.clone(), expected_rev: current.rev,
+            now_ms: e.at, reason: e.note.clone(), hold: e.action == "__hold__",
+        })?
+        if hold.event != e { fail bad_history() }
+        return hold.instance
+    }
+    replay_action(c, current, e)?
+}
+
+priv fn validate_history(events: [WorkflowEvent], end: u64) -> u64 fails { WorkflowError } {
+    let first = events[0u64]
+    let start = 0u64
+    for i in 0u64..end {
+        let e = events[i]
+        if e.project_id != first.project_id || e.instance_id != first.instance_id || e.workflow_id != first.workflow_id {
+            fail bad_history()
+        }
+        if e.seq != i.to_i64() + 1i64 || e.rev != e.seq { fail bad_history() }
+        if i > 0u64 {
+            let prev = events[i - 1u64]
+            if e.from_state != .Some(prev.to_state) || e.version < prev.version { fail bad_history() }
+            if e.action == "__rewind__" { start = i }
+            if e.spec_version != prev.spec_version {
+                if e.action != "__migrate__" || e.spec_version < prev.spec_version { fail bad_history() }
+                start = i
+            }
+        }
+    }
+    start
+}
+
+/// Replay complete event prefixes, never the truncated log left by archival.
+/// A signed-off version change starts a new checkpoint. Prior definitions are
+/// not executed under the new graph.
+pub fn replay_instance_from_events(
+    compiled: CompiledWorkflow,
+    events: [WorkflowEvent],
+    up_to_seq: Option<i64>,
+) -> WorkflowInstance fails { WorkflowError } {
+    let n = up_to_seq ?? events.len.to_i64()
+    if n < 1i64 || n > events.len.to_i64() { fail bad_history() }
+    let start = validate_history(events, n.to_u64())?
+    let first = events[start]
+    if first.workflow_id != compiled.spec.id || first.spec_version != compiled.spec.spec_version { fail bad_history() }
+    let current = if start > 0u64 || first.action == "__fork__" {
+        restore_checkpoint(compiled, first)?
+    } else {
+        replay_create(compiled, first)?
+    }
+    for i in (start + 1u64)..n.to_u64() {
+        current = replay_step(compiled, current, events[i])?
+    }
+    current
+}
+
+@derive(std.Json)
+priv struct Checkpoint {
+    fields: Vec<EventField>,
+    actors: Vec<EventField>,
+    test_mode: bool,
+    created: i64,
+    revisions: i64,
+    retries: i64,
+    due: Option<i64>,
+    offset: i64,
+    held: Option<i64>,
+    reason: Option<str>,
+    source: Option<str>,
+    seq: Option<i64>,
+}
+
+priv fn encode_checkpoint(i: WorkflowInstance) -> str {
+    std.json.encode(Checkpoint {
+        fields: record_fields(i.metadata), actors: record_fields(i.actors_by_action),
+        test_mode: i.is_test_mode, created: i.created_at,
+        revisions: i.revisions_used, retries: i.retries_used,
+        due: i.due_at, offset: i.reminder_offset_ms, held: i.held_at, reason: i.hold_reason.clone(),
+        source: i.forked_from_id.clone(), seq: i.forked_from_seq,
+    })
+}
+
+priv fn restore_checkpoint(c: CompiledWorkflow, e: WorkflowEvent) -> WorkflowInstance fails { WorkflowError } {
+    let .Some(raw) = e.replay_json else { fail bad_history() }
+    let .Ok(cp) = try std.json.decode<Checkpoint>(raw) else { fail bad_history() }
+    if !c.states.contains(e.to_state) || e.at < cp.created || e.by_clock { fail bad_history() }
+    let inst = WorkflowInstance {
+        id: e.instance_id.clone(), project_id: e.project_id.clone(), workflow_id: e.workflow_id.clone(),
+        state: e.to_state.clone(), rev: e.rev, version: e.version, spec_version: e.spec_version,
+        terminal: c.terminals.contains(e.to_state), money_gated: c.spec.policy.money_gated,
+        revisions_used: cp.revisions, retries_used: cp.retries, due_at: cp.due, reminder_offset_ms: cp.offset,
+        held_at: cp.held, hold_reason: cp.reason.clone(), is_test_mode: cp.test_mode,
+        actors_by_action: restore_fields(cp.actors.view_of()), metadata: restore_fields(cp.fields.view_of()),
+        created_at: cp.created, updated_at: e.at, forked_from_id: cp.source.clone(), forked_from_seq: cp.seq,
+    }
+    if e.action == "__rewind__" && !inst.is_test_mode { fail bad_history() }
+    if raw != encode_checkpoint(inst) { fail bad_history() }
+    inst
+}

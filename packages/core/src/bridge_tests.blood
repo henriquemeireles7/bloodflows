@@ -1,0 +1,37 @@
+namespace bloodflows.core
+
+test "per tenant debounce and throttle never spend two permits or lose latest payload" {
+    let policy = FlowControlPolicy { max_concurrent: 1i64, throttle_limit: 1i64, throttle_period_ms: 10000i64, debounce_window_ms: 5000i64 }
+    let f = TenantFlowControl { policy }
+    for i in 1i64..21i64 {
+        assert (try f.offer("acme", "updates", "$i", i)) is .Ok(.Coalesced)
+    }
+    assert (try f.take_ready("acme","updates",5019i64)) is .Ok(.None)
+    assert (try f.take_ready("acme","updates",5020i64)).ok() == .Some(.Some("20"))
+    assert (try f.take_ready("acme","updates",5020i64)) is .Ok(.None)
+    assert (try f.offer("beta","updates","x",5020i64)) is .Ok(.Coalesced)
+    assert (try f.take_ready("beta","updates",10020i64)) is .Ok(.Some(_))
+    assert (try f.offer("acme","updates","y",5020i64)) is .Ok(.Coalesced)
+    assert (try f.take_ready("acme","updates",10020i64)) is .Ok(.None)
+    assert (try f.complete("acme","updates")) is .Ok(_)
+    assert (try f.take_ready("acme","updates",15019i64)) is .Ok(.None)
+    assert (try f.take_ready("acme","updates",15020i64)) is .Ok(.Some(_))
+}
+
+test "webhook raw bytes, expiry, malformed and wrong audience" {
+    let secret = "0123456789abcdef0123456789abcdef"
+    let .Ok(header) = try sign_webhook("{}",secret,1000i64) else { assert false; return }
+    assert verify_webhook_signature("{}",header,secret,1300i64,300i64)
+    assert !verify_webhook_signature("{ }",header,secret,1300i64,300i64)
+    assert !verify_webhook_signature("{}",header,secret,1301i64,300i64)
+    assert !verify_webhook_signature("{}",header,"",1000i64,300i64)
+    let grant = WaitpointToken {
+        project_id:"acme", handle:"task42", action:"approve", actor_id:"bob", actor_role:"finance",
+        expected_version:1i64, expires_at:1500i64, require_human_confirm:true,
+    }
+    let .Ok(token) = try sign_waitpoint(grant,secret) else { assert false; return }
+    assert (try verify_waitpoint(token,secret,"acme",1499i64)).ok() == .Some(grant)
+    assert (try verify_waitpoint(token,secret,"beta",1499i64)) is .Err(_)
+    assert (try verify_waitpoint(token,secret,"acme",1500i64)) is .Err(_)
+    assert (try verify_waitpoint("$token.",secret,"acme",1499i64)) is .Err(_)
+}

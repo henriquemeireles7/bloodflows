@@ -1,0 +1,64 @@
+namespace bloodflows.adapters
+
+pub struct DeliveryAttempt {
+    pub http_status: i64,
+    pub latency_ms: i64,
+    pub at: i64,
+    pub base_backoff_ms: i64 = 1000i64,
+}
+
+// Reserve before IO. A worker crash makes the item eligible again after
+// the lease. Receivers deduplicate the stable event id across all attempts.
+pub fn claim_webhook(mut s: SqliteWorkflowStore, project: str, item: bloodflows.core.WorkflowOutboxItem, now: i64) -> bool needs { std.sys.Fs } fails { bloodflows.core.WorkflowError } {
+    if item.is_test_mode || item.channel != .Webhook || item.status != .Pending { return false }
+    if now < item.next_attempt_at || now > 9223372036854745807i64 || now < 0i64 { return false }
+    if item.project_id != project || bloodflows.core.is_outbox_tampered(item,project) { return false }
+    let updated = bridge_write(mut s,
+        "UPDATE workflow_outbox SET next_attempt_at=?5 WHERE project_id=?1 AND id=?2 AND attempts=?3 AND payload_json=?4 AND status='pending' AND next_attempt_at<=?6 AND mode='live' AND channel='webhook' AND instance_id=?7 AND workflow_id=?8 AND topic=?9 AND max_attempts=?10 AND next_attempt_at=?11",
+        [txt(project),txt(item.id),num(item.attempts),txt(item.payload_json),num(now+30000i64),num(now),txt(item.instance_id),txt(item.workflow_id),txt(item.topic),num(item.max_attempts),num(item.next_attempt_at)])?
+    updated == 1i64
+}
+
+priv fn finish_delivery(mut s: SqliteWorkflowStore, item: bloodflows.core.WorkflowOutboxItem, r: DeliveryAttempt) needs { std.sys.Fs } fails { bloodflows.core.WorkflowError } {
+    let code = r.http_status
+    let delivered = code >= 200i64 && code < 300i64
+    let live = bridge_rows(mut s,"SELECT max_attempts FROM workflow_outbox WHERE project_id=?1 AND id=?2 AND attempts=?3 AND next_attempt_at=?4 AND status='pending' AND payload_json=?5 AND mode='live' AND channel='webhook' AND instance_id=?6 AND workflow_id=?7 AND topic=?8",
+        [txt(item.project_id),txt(item.id),num(item.attempts),num(r.at+30000i64),txt(item.payload_json),txt(item.instance_id),txt(item.workflow_id),txt(item.topic)])?
+    if live.len() != 1u64 || number(live[0u64],0u64) != item.max_attempts { fail bloodflows.core.wait_conflict() }
+    // Never persist remote response bodies, which may contain secrets or PII.
+    let msg = if code == 0i64 { "Network error" } else { "HTTP $code" }
+    let _ = bridge_write(mut s,
+        "INSERT INTO workflow_outbox_deliveries(project_id,item_id,attempt,at,http_status,latency_ms,snippet) SELECT ?1,?2,coalesce(max(attempt),0)+1,?3,?4,?5,?6 FROM workflow_outbox_deliveries WHERE project_id=?1 AND item_id=?2",
+        [txt(item.project_id),txt(item.id),num(r.at),num(code),num(r.latency_ms),txt(msg)])?
+    let updated = if delivered {
+        bloodflows.core.WorkflowOutboxItem { status:.Delivered,attempts:item.attempts+1i64,last_error:.None,updated_at:r.at,..item.clone() }
+    } else { bloodflows.core.compute_outbox_retry(item,r.at,r.base_backoff_ms,msg) }
+    persist_delivery_result(mut s,updated)?
+}
+
+pub fn record_webhook_delivery(mut s: SqliteWorkflowStore, item: bloodflows.core.WorkflowOutboxItem, r: DeliveryAttempt) needs { std.sys.Fs, std.sys.Clock } fails { bloodflows.core.WorkflowError } {
+    if r.http_status < 0i64 || r.http_status > 599i64 || r.latency_ms < 0i64 { fail bloodflows.core.wait_conflict() }
+    if r.at < 0i64 || r.at > 9223372036854745807i64 || r.base_backoff_ms <= 0i64 { fail bloodflows.core.wait_conflict() }
+    s.begin_immediate()?
+    match try finish_delivery(mut s,item,r) {
+        .Ok(_) => s.commit()?,
+        .Err(e) => { s.rollback(); fail e },
+    }
+}
+
+pub struct DeliveryLog {
+    pub item_id: str,
+    pub at: i64,
+    pub http_status: i64,
+    pub latency_ms: i64,
+}
+
+pub fn recent_deliveries(mut s: SqliteWorkflowStore, project: str) -> Vec<DeliveryLog> needs { std.sys.Fs } fails { bloodflows.core.WorkflowError } {
+    bloodflows.core.assert_valid_project_id(project)?
+    let rows = bridge_rows(mut s,"SELECT item_id,at,http_status,latency_ms FROM workflow_outbox_deliveries WHERE project_id=?1 ORDER BY at DESC,item_id,attempt LIMIT 50",[txt(project)])?
+    let out: Vec<DeliveryLog> = []
+    for row in rows {
+        out.push(DeliveryLog { item_id:field(row,0u64),at:number(row,1u64),http_status:number(row,2u64),latency_ms:number(row,3u64) })
+    }
+    out
+}

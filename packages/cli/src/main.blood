@@ -1,0 +1,148 @@
+namespace bloodflows.cli
+
+pub struct CliOutput {
+    pub exit_code: u8,
+    pub stdout: str,
+    pub stderr: str,
+}
+
+pub fn ok_out(stdout: str) -> CliOutput {
+    CliOutput {
+        exit_code: 0u8,
+        stdout: stdout.clone(),
+        stderr: "",
+    }
+}
+
+pub fn err_out(stderr: str) -> CliOutput {
+    CliOutput {
+        exit_code: 1u8,
+        stdout: "",
+        stderr: stderr.clone(),
+    }
+}
+
+pub fn cli_version() -> str {
+    "bloodflows 0.1.0"
+}
+
+pub fn usage_text() -> str {
+    let out = "bloodflows 0.1.0 — Headless transactional workflow engine & 30 business blueprints\n\n"
+    out.push("USAGE:\n")
+    out.push("  bloodflows <command> [options]\n\n")
+    out.push("CATALOG & VERIFICATION:\n")
+    out.push("  list [--category <cat>] [--json]         List all 30 blueprints + explicit-approval preset\n")
+    out.push("  find <query...> [--json]                 Search blueprints by keyword, state, or risk family\n")
+    out.push("  paths <id> [--json]                      Shortest paths to states and transitions\n")
+    out.push("  graph <id> [--format mermaid|dot]        State diagram with money, SoD and clock marks\n")
+    out.push("  formal <id> --trace-format itf [--require-prior <state> <action>]\n")
+    out.push("  formal [--all | <id>] [--tla <id>] [--json]\n")
+    out.push("                                           Run bounded BFS formal model checker (9 theorems) or export TLA+\n")
+    out.push("  verify [--all | <id>] [--sqlite] [--json]\n")
+    out.push("                                           Run 8-class runtime verification suite\n")
+    out.push("  fork <id> <db> <project> <source> <seq> <rev> <new-id> <actor> <key> <now-ms> --sandbox\n")
+    out.push("  bulk <id> <db> <project> <state> <updated-before-ms> --dry-run\n")
+    out.push("  schedule <next|add|list|disable|delete|tick> [options]  Manage and tick recurring cron schedules\n")
+    out.push("  bench-billing                            Run 90-day offline billing simulation\n")
+    out.push("  doctor [--json]                          Run live engine, money-gate, formal, and registry self-checks\n")
+    out.push("  bench [--runs <N>] [--json]              Run reproducible 6-workload median latency benchmark suite\n")
+    out.push("  registry                                 Print deterministic machine-readable registry.json\n")
+    out.push("  pack-catalog                             Emit deterministic BFC1 packed catalog Blood source\n\n")
+    out.push("MODE B — SHADCN-STYLE SELECTIVE SCAFFOLD:\n")
+    out.push("  init [--out <dir>] [--namespace <ns>] [--force]\n")
+    out.push("                                           Scaffold zero-dep flow_runtime.blood + bloodflows.json\n")
+    out.push("  add <id>... [--out <dir>] [--namespace <ns>] [--force]\n")
+    out.push("                                           Copy customizable <id>.blood blueprints into your project\n\n")
+    out.push("  codegen <id>... [--out <dir>]            Scaffold typed states, roles and transitions\n")
+    out.push("  diff [id...] [--out <dir>]               Compare installed files with the current source\n")
+    out.push("  upgrade --check | --apply [id...]        Refuse local changes unless --force\n")
+    out.push("  add, diff and upgrade accept --registry <local overlay.json>\n")
+    out.push("  mcp                                      Read-only JSON-RPC server over stdio\n")
+    out.push("  dev --db <path> [--port 4173] [--assets <root>]  Inspect SQLite on loopback\n")
+    out.push("  dev --demo [--port 4173] [--assets <root>]       Same, over a fresh temp store of fake data (deleted on Ctrl+C)\n")
+    out.push("OTHER:\n")
+    out.push("  version | --version                      Print CLI version\n")
+    out.push("  help | --help                            Show this help\n")
+    out
+}
+
+pub fn run_cli(args: [str]) -> CliOutput needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if args.len == 0u64 {
+        return ok_out(usage_text())
+    }
+    let cmd = args[0u64]
+    let rest: Vec<str> = []
+    for i in 1u64..args.len {
+        rest.push(args[i].clone())
+    }
+    if cmd == "help" || cmd == "--help" || cmd == "-h" {
+        return ok_out(usage_text())
+    }
+    if cmd == "version" || cmd == "--version" || cmd == "-V" {
+        return ok_out("${cli_version()}\n")
+    }
+    if cmd == "mcp" { return cmd_mcp(rest.view_of()) }
+    if cmd == "list" {
+        return cmd_list(rest.view_of())
+    }
+    if cmd == "find" {
+        return cmd_find(rest.view_of())
+    }
+    if cmd == "paths" { return cmd_paths(rest.view_of()) }
+    if cmd == "graph" { return cmd_graph(rest.view_of()) }
+    if cmd == "formal" {
+        return cmd_policy_formal(rest.view_of())
+    }
+    if cmd == "verify" {
+        return cmd_verify(rest.view_of())
+    }
+    if cmd == "fork" || cmd == "bulk" || cmd == "bench-billing" {
+        return cmd_recovery(cmd, rest.view_of())
+    }
+    if cmd == "schedule" {
+        return cmd_schedule(rest.view_of())
+    }
+    if cmd == "doctor" {
+        return cmd_doctor(rest.view_of())
+    }
+    if cmd == "bench" {
+        return cmd_bench(rest.view_of())
+    }
+    if cmd == "registry" {
+        return cmd_registry()
+    }
+    if cmd == "pack-catalog" {
+        return cmd_pack_catalog()
+    }
+    if is_project_command(cmd) {
+        return project_command(cmd, rest.view_of())
+    }
+    err_out("Unknown command \"$cmd\". Run 'bloodflows --help' for usage.\n")
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() == 1u64 && args[0u64] == "mcp" {
+            let search = bloodflows.blueprints.BlueprintCatalog.new()
+            let specs = spec_cache()
+            let catalogue = cmd_list(["--json"])
+            bloodkit.mcp.run_stdio_loop(workflow_server()) { (name: str, raw: str) -> bloodkit.mcp.McpResponse =>
+                if name == "list_blueprints" { bloodkit.mcp.mcp_ok(catalogue.stdout) } else { dispatch_workflow_tool(search, specs, name, raw) }
+            }
+            return 0u8
+        }
+        let out = if args.len() > 0u64 && args[0u64] == "dev" {
+            cmd_dev(args.view_of()[1u64..args.len()])
+        } else {
+            run_cli(args.view_of())
+        }
+        if !out.stdout.is_empty() {
+            let _ = try std.sys.Stdio.write_out(std.bytes.of_str(out.stdout))
+        }
+        if !out.stderr.is_empty() {
+            let _ = try std.sys.Stdio.write_err_bytes(std.bytes.of_str(out.stderr))
+        }
+        out.exit_code
+    }
+}

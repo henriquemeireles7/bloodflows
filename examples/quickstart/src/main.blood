@@ -1,0 +1,108 @@
+namespace bloodflows_quickstart
+
+priv fn run_demo() -> str fails { bloodflows.core.WorkflowError } {
+    let spec = bloodflows.blueprints.get_workflow_spec("quotation")?
+    let compiled = bloodflows.core.compile_workflow(spec)?
+    let store = bloodflows.core.MemoryWorkflowStore.new()
+
+    let created = bloodflows.core.create_workflow_instance(
+        compiled,
+        mut store,
+        bloodflows.core.CreateInstanceRequest {
+            id: "qt-2026-001",
+            project_id: "acme-studio",
+            actor_id: "seller-1",
+            actor_role: "seller",
+            idempotency_key: "qt-2026-001:create",
+            now_ms: 1_766_500_000_000i64,
+        },
+    )?
+
+    let sent = bloodflows.core.transition_workflow(
+        compiled,
+        mut store,
+        bloodflows.core.TransitionRequest {
+            instance_id: created.instance.id,
+            project_id: "acme-studio",
+            action: "send",
+            actor_id: "seller-1",
+            actor_role: "seller",
+            idempotency_key: "qt-2026-001:send",
+            expected_rev: created.instance.rev,
+            expected_version: .Some(created.instance.version),
+            now_ms: 1_766_500_001_000i64,
+        },
+    )?
+
+    // Prove fail-closed money gate: accepting without explicit human money_approved fails.
+    let gate_code = match try bloodflows.core.transition_workflow(
+        compiled,
+        mut store,
+        bloodflows.core.TransitionRequest {
+            instance_id: sent.instance.id,
+            project_id: "acme-studio",
+            action: "accept",
+            actor_id: "buyer-42",
+            actor_role: "customer",
+            idempotency_key: "qt-2026-001:accept-unapproved",
+            expected_rev: sent.instance.rev,
+            expected_version: .Some(sent.instance.version),
+            now_ms: 1_766_500_030_000i64,
+            money_approved: false,
+        },
+    ) {
+        .Ok(_) => "unexpected_ok"
+        .Err(e) => bloodflows.core.error_code_key(e.code)
+    }
+
+    // Accept with explicit human money_approved: true (separation of duties: buyer != seller).
+    let accepted = bloodflows.core.transition_workflow(
+        compiled,
+        mut store,
+        bloodflows.core.TransitionRequest {
+            instance_id: sent.instance.id,
+            project_id: "acme-studio",
+            action: "accept",
+            actor_id: "buyer-42",
+            actor_role: "customer",
+            idempotency_key: "qt-2026-001:accept",
+            expected_rev: sent.instance.rev,
+            expected_version: .Some(sent.instance.version),
+            now_ms: 1_766_500_060_000i64,
+            money_approved: true,
+        },
+    )?
+
+    // Replaying the same idempotency_key returns the original result without double-firing outbox.
+    let replayed = bloodflows.core.transition_workflow(
+        compiled,
+        mut store,
+        bloodflows.core.TransitionRequest {
+            instance_id: sent.instance.id,
+            project_id: "acme-studio",
+            action: "accept",
+            actor_id: "buyer-42",
+            actor_role: "customer",
+            idempotency_key: "qt-2026-001:accept",
+            expected_rev: sent.instance.rev,
+            expected_version: .Some(sent.instance.version),
+            now_ms: 1_766_500_061_000i64,
+            money_approved: true,
+        },
+    )?
+
+    "money_gate_blocked=${gate_code}\nstate=${accepted.instance.state} rev=${accepted.instance.rev} outbox=${accepted.outbox_enqueued.len()} replayed=${replayed.replayed}"
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    match try run_demo() {
+        .Ok(line) => {
+            let _ = try std.sys.Stdio.write_out(std.bytes.of_str("${line}\n"))
+            0u8
+        }
+        .Err(err) => {
+            let _ = try std.sys.Stdio.write_err_bytes(std.bytes.of_str("error=${bloodflows.core.error_code_key(err.code)}: ${err.violation}\n"))
+            1u8
+        }
+    }
+}
